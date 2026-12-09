@@ -1433,6 +1433,7 @@ name = "hypernet-probe-tun"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hypernet-nics",
 ]
 
 [[package]]

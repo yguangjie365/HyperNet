@@ -23,10 +23,10 @@ type FarProc = *mut c_void;
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetLastError() -> u32;
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
     fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const i8) -> FarProc;
     fn FreeLibrary(h_module: Hmodule) -> i32;
-    fn GetLastError() -> u32;
 }
 
 fn to_wide(s: &OsStr) -> Vec<u16> {
@@ -133,18 +133,19 @@ fn cmd_create(dll_path: &Path, name: &str) -> Result<()> {
     let lib = load(dll_path)?;
     let p = get_proc(&lib, "WintunCreateAdapter")
         .context("无法解析 WintunCreateAdapter")?;
-    // WINTUN_ADAPTER* WintunCreateAdapter(LPCWSTR Name, LPCWSTR TunnelType, const GUID* RequestedGUID, DWORD* LastError)
-    type CreateAdapterFn = unsafe extern "system" fn(*const u16, *const u16, *const c_void, *mut u32) -> *mut c_void;
+    // wintun 0.14: WINTUN_ADAPTER* WintunCreateAdapter(LPCWSTR Name, LPCWSTR TunnelType, const GUID* RequestedGUID)
+    // 0.13 及更早是四参数（末尾多一个 DWORD* LastError），按旧签名调会读错栈。
+    type CreateAdapterFn =
+        unsafe extern "system" fn(*const u16, *const u16, *const c_void) -> *mut c_void;
     let create: CreateAdapterFn = unsafe { std::mem::transmute(p) };
 
     let name_w = to_wide(OsStr::new(name));
     let tunnel_type = to_wide(OsStr::new("HyPerNet"));
-    let mut last_error: u32 = 0;
-    let adapter = unsafe {
-        create(name_w.as_ptr(), tunnel_type.as_ptr(), std::ptr::null(), &mut last_error)
-    };
+    let adapter =
+        unsafe { create(name_w.as_ptr(), tunnel_type.as_ptr(), std::ptr::null()) };
     if adapter.is_null() {
-        println!("❌ 创建适配器失败，Wintun LastError={last_error}（普通权限下预期，需管理员/SYSTEM）");
+        let err = unsafe { GetLastError() };
+        println!("❌ 创建适配器失败 Win32={err}（普通权限下预期，需管理员/SYSTEM）");
         return Ok(()); // 预期结果，不算探针失败
     }
     println!("✅ 适配器创建成功（当前进程具备管理员权限）");
@@ -156,19 +157,108 @@ fn cmd_create(dll_path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// 网络事务验证：创建适配器 → 登记回滚 → 模拟后续失败 → 确认无残留。
+///
+/// 这是 P0-2「失败不留残渣」的最小可验证闭环：适配器的释放不靠显式清理，
+/// 而是靠 WintunAdapter 的 Drop + NetworkTransaction 的逆序回滚。
+fn cmd_txn(name: &str, commit: bool) -> Result<()> {
+    use hypernet_nics::txn::NetworkTransaction;
+    use hypernet_nics::wintun::{self, WintunAdapter};
+
+    println!("=== 网络事务：Wintun 创建 + 回滚验证 ===");
+
+    let api = wintun::load_default().context("加载 wintun.dll 失败")?;
+    println!("DLL      : {}", api.path());
+    let ver = api.running_driver_version();
+    println!(
+        "驱动版本 : {}",
+        if ver == 0 {
+            "未安装（首次创建时自动安装，需管理员）".to_string()
+        } else {
+            format!("{}.{}", ver >> 16, ver & 0xffff)
+        }
+    );
+
+    let before: Vec<String> = hypernet_nics::enumerate_adapters()?
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    println!("创建前网卡数: {}", before.len());
+
+    let mut txn = NetworkTransaction::new();
+
+    let adapter = WintunAdapter::create(&api, name, "HyperNet")?;
+    let luid = adapter.luid();
+    let adapter_name = adapter.name().to_string();
+    println!("✅ 适配器已创建: {adapter_name}  LUID=0x{luid:016x}");
+
+    txn.on_rollback("close wintun adapter", move || {
+        println!("  [undo] 关闭适配器 {adapter_name}");
+        drop(adapter);
+    });
+    println!("已登记回滚动作，共 {} 步", txn.step_count());
+
+    if commit {
+        txn.commit();
+        println!("已提交事务 —— 适配器保留，需手动清理:");
+        println!("  Get-NetAdapter | Where-Object Name -like '{name}*' | Remove-NetAdapter");
+        return Ok(());
+    }
+
+    println!("模拟后续步骤失败，触发回滚…");
+    drop(txn);
+
+    // Windows 注销虚拟网卡有延迟，轮询几次
+    let mut residual = true;
+    for i in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let names: Vec<String> = hypernet_nics::enumerate_adapters()?
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        if !names.iter().any(|n| n.contains(name)) {
+            residual = false;
+            println!("回滚后网卡数: {}（第 {} 次检查，残留已消失）", names.len(), i + 1);
+            break;
+        }
+    }
+
+    if residual {
+        println!("⚠️  仍能枚举到 {name} 相关网卡，可能注销延迟较长");
+    } else {
+        println!("✅ 回滚干净，无残留适配器");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+
+    if cmd == "txn" {
+        let name = args
+            .iter()
+            .skip(2)
+            .find(|a| !a.starts_with("--"))
+            .map(String::as_str)
+            .unwrap_or("HyPerNet");
+        let commit = args.iter().any(|a| a == "--commit");
+        return cmd_txn(name, commit);
+    }
+
     if args.len() < 3 {
-        eprintln!("用法: hypernet-probe-tun <probe|create> <wintun.dll 路径> [适配器名]");
+        eprintln!("用法:");
+        eprintln!("  hypernet-probe-tun probe  <wintun.dll>          加载与导出探测");
+        eprintln!("  hypernet-probe-tun create <wintun.dll> [名称]   创建适配器（需管理员）");
+        eprintln!("  hypernet-probe-tun txn    [名称] [--commit]     网络事务回滚验证（需管理员）");
         std::process::exit(2);
     }
-    let cmd = args[1].as_str();
     let dll = Path::new(&args[2]);
     match cmd {
         "probe" => cmd_probe(dll),
         "create" => cmd_create(dll, args.get(3).map(|s| s.as_str()).unwrap_or("HyPerNet Probe")),
         _ => {
-            eprintln!("未知命令: {cmd}（可用: probe / create）");
+            eprintln!("未知命令: {cmd}（可用: probe / create / txn）");
             std::process::exit(2);
         }
     }

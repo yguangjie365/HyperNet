@@ -18,6 +18,10 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+// P0-2 网络基础：虚拟网卡与配置事务
+pub mod txn;
+pub mod wintun;
+
 // ---------------------------------------------------------------------------
 // Win32 FFI 最小声明
 // ---------------------------------------------------------------------------
