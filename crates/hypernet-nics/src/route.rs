@@ -139,12 +139,16 @@ pub fn add_ipv4(if_index: u32, ip: Ipv4Addr, prefix_len: u8) -> Result<u32> {
 }
 
 /// 撤销 [`add_ipv4`] 添加的地址。
+///
+/// 幂等语义：`ERROR_NOT_FOUND(1168)` 视为成功——tun2socks 崩溃时适配器
+/// 随之销毁，IP 一并消失，"目标已不存在" 即回滚目标已达成
+/// （P0-4 崩溃自愈实测确认此路径；与 [`delete_route`] 的处理一致）。
 pub fn remove_ipv4(nte_context: u32) -> Result<()> {
     let ret = unsafe { DeleteIPAddress(nte_context) };
-    if ret != NO_ERROR {
-        bail!("DeleteIPAddress(ctx={nte_context}) 失败，Win32 {ret}{}", hint(ret));
+    if ret == NO_ERROR || ret == ERROR_NOT_FOUND {
+        return Ok(());
     }
-    Ok(())
+    bail!("DeleteIPAddress(ctx={nte_context}) 失败，Win32 {ret}{}", hint(ret));
 }
 
 /// 添加一条 IPv4 路由。已存在视为成功（幂等）。
