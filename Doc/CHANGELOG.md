@@ -372,3 +372,15 @@ P1 剩余核心项一次做完，单测 20→28：
 - **UI 数据面控制**：core_bridge 泛化 rpc_call，新增 tunnel_start/stop/status 三个 Tauri 命令（start 超时 25s）；设置页新增数据面行（状态标签 + 启停按钮），前端 Snapshot.core.tunnel 真实回填。
 - **崩溃自愈测试脚本**（p04-crash-heal.ps1，待用户实测）：kill tun2socks → 验证 watcher 自动回滚 → 重启验证幂等。
 - git 提交：1e8f465。
+
+## v4.14 E2 TUN 数据面实机回归 PASS（2026-12-09）
+
+- p05 安全阀探针（新脚本）：TUN 挂载 <=30s，6/6 轮直连探针全通，出口 IP 轮转正常（111.163.141.206 / 223.160.134.103）。
+- 回滚干净：/1 路由与适配器零残留，tunnel.stop 32ms 完成。
+- 日志佐证：UDP ASSOCIATE 转发 12 包（LAN=6 WLAN=6）——DNS 流量也走双链路分流；两阶段认证/受信校验在实机链路上工作正常。
+- 结论：护栏重构（预检/看门狗/panic 日志）+ v4.10 CONNECT 根因修复后，E2 数据面端到端恢复可用。E1+E2 回归均通过。
+
+### 待办（按优先级）
+- p04 崩溃自愈回归（主动 kill tun2socks，断网 1~3s，需用户窗口）
+- E1+E2 互斥切换验证、Steam 场景 E1 聚合效率实测（>=70% 门槛）
+- P2 浏览器扩展骨架（MV3 + Native Messaging）
