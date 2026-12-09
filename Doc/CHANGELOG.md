@@ -41,3 +41,11 @@
 - 工程改进：`verify_egress` 强制后置、Wintun IfIndex 快照、windows-wfp crate（GPL-2.0，闭源需自行封装）、WFP 三重门禁、sc stop 不触发重启反向验证、移除 chrome.privacy 检测表述。
 - 新增待确认：产品分发模式（开源/闭源），决定 windows-wfp 能否直接依赖。
 
+## v1.4 / v0.5 第四轮评审修订（2026-12-09）
+
+- `评审处理清单.md` 升级 v4.0，记录第四轮全部建议的采纳状态与证据等级。
+- 架构对齐：删除 sing-box 残留（协议栈主线为自研 UserSpaceStack，gVisor P0 / smoltcp spike）；确立 hypernet-protocol 为协议 SSOT，统一 download.start 等命名，废弃 START_DOWNLOAD 写法；协议栈对比基准改在可控流量上，Steam 场景只验 WFP 命中/出口校验/吞吐分配。
+- 安全细化：MV3 permissions.request 必须用户手势（已核实），改为主路径=引导页一次性授权、onCreated 动态申请降为实验分支；两阶段管道补令牌 TTL/重放防护、CFA 放行（事件 1123，已核实）、RevertToSelf RAII guard；容量估计改滑动窗口上限、探测连续 2 次失败才标记不健康。
+- 交付节奏：P0 拆为 P0-A（内核闭环，守 4 人周）/ P0-B（可观测与引导）。
+- 待确认优先级：产品分发模式最高（影响 windows-wfp GPL 依赖），安装包格式次之。
+

@@ -1,6 +1,6 @@
-# HyPerNet 开发方案（需求基线 v1.3）
+# HyPerNet 开发方案（需求基线 v1.4）
 
-- 版本：v1.3（第三轮评审修订，技术栈已确认 Rust + Tauri 2）
+- 版本：v1.4（第四轮评审修订，技术栈已确认 Rust + Tauri 2）
 - 日期：2026-12-09
 - 状态：设计修订完成，待三项待确认事项收敛后进入编码
 - 项目根目录：`D:\MyProject\Rust\HyPerNet`
@@ -76,20 +76,23 @@
 `chrome.downloads.onCreated` 触发时，`DownloadItem.totalBytes` 通常为 -1（未知）。因此不能在该事件里直接判断 100 MB 阈值。推荐方案：
 
 1. `onCreated` 拿到 `url`、`filename`、`referrer`；
-2. 扩展立即发起 `HEAD` 请求读取 `Content-Length`（需 `host_permissions`，可避开 CORS 限制）；
-3. 若 `HEAD` 不可用（拒绝或无长度），降级为监听 `onChanged` 等待 `totalBytes > 0`；
+2. 扩展发起 `HEAD` 请求读取 `Content-Length`（需 host 权限，可避开 CORS 限制）；**v1.4 关键修正**：`chrome.permissions.request()` 必须在用户手势上下文中调用（已核实官方文档），`downloads.onCreated` 是异步事件回调、无用户手势，动态申请会被拒绝且不弹提示。因此 host 权限的获取走"安装/首次启用引导页一次性请求"，**不能依赖 `onCreated` 回调内无感申请**；详见 §3.2；
+3. 若 `HEAD` 不可用（无权限、拒绝或无长度），降级为监听 `onChanged` 等待 `totalBytes > 0`，并如实提示用户授权域名可获得更精确预探测；
 4. 决策：
-   - `< 100 MB`：`downloads.cancel()` 不调用，放行浏览器；同时确保 Parallel downloading 已开启；
+   - `< 100 MB`：`downloads.cancel()` 不调用，放行浏览器；引导 Parallel downloading；
    - `≥ 100 MB`：`downloads.cancel(id)` 取消原生下载，进入接管流程；
 5. 若走降级路径且文件已开始下载，取消后从 0 重新下载，对 ≥100 MB 文件可接受。
 
+**P2 真机验证项**：测试无用户手势的 `onCreated` 回调中调用 `chrome.permissions.request` 的实际表现。若确不可用，主路径固定为引导页一次性授权 + `onChanged` 降级。
+
 ### 3.2 扩展侧职责
 
-**v1.1 加固**：权限模型由"静态全量申请"改为"按需最小申请"。
+**权限模型（v1.4 修正）**：由"静态全量申请"改为"引导页一次性申请 + 运行时降级"，核心约束是 **MV3 `chrome.permissions.request()` 必须有用户手势**。
 
 - 静态权限仅声明 `downloads`、`nativeMessaging`。
-- `optional_host_permissions` 按需申请：`downloads.onCreated` 提供 URL，首次遇到新域名时动态请求该 host 权限，不再静态声明 `<all_urls>`。
-- `cookies` 权限同样按需申请，避免扩展默认持有全量 Cookie 读取能力。
+- **主路径**：在安装/首次启用引导页（有用户点击手势）一次性请求常用下载域名与 `cookies` 权限，不再静态声明 `<all_urls>`。
+- **不采用**"`onCreated` 回调内动态申请 host 权限"作为主路径——该异步回调无用户手势，请求会被拒绝且不弹提示（已核实官方文档）。保留为 P2 实验性分支，须真机验证。
+- **降级路径**：HEAD 探测因权限不足失败时，回退到 `onChanged` 监听 `totalBytes`，并提示用户可在扩展选项页补充授权域名。
 - 监听 `downloads.onCreated` / `onChanged` / `onCompleted`；仅在需要传认证态时读取该 URL 的 Cookie。
 - 通过 `chrome.runtime.connectNative('com.hypernet.bridge')` 与本地桥接程序通信。
 - `allowed_origins` 精确到扩展 ID，不使用通配。
@@ -197,14 +200,19 @@ HyPerNet/
 
 | 阶段 | 交付内容 |
 |---|---|
-| **P0** | Windows 底座（UI 骨架 + Core 服务 + Wintun/WFP + 出口绑定）、基础轮询调度、Steam/WeGame 进程规则模板、Parallel downloading 状态检测与引导、状态面板初版；**前移三项先决条件：命名管道 DACL + 进程身份校验、出口绑定后环回校验、服务生命周期独立验收** |
+| **P0-A（内核与闭环基线，守 4 人周底线）** | Core SCM 服务注册与生命周期验收（含 `sc failure`）、命名管道安全底座（DACL + 双向认证 + 两阶段写盘连接）、Wintun + WFP（DOS→NT 转换 + 命中计数门禁）、出口绑定与环回校验、基础轮询调度、Steam 实测闭环 |
+| **P0-B（可观测与引导）** | 状态面板初版、Parallel downloading 检测与引导 |
 | **P1** | 吞吐权重与护栏回退（含探索性分配与饱和检测）、健康探测与冷却、代理/TUN 双入口、面板完整化、崩溃路由清理、DNS 泄漏防御 |
 | **P2** | 浏览器扩展 + Native Messaging 桥接 + Range 分块接管引擎（100 MB 阈值） |
 | **P3** | CDN 节点探测、高级诊断、CLI/API、长稳优化 |
 
+**P0 拆分理由**（v1.4）：原 P0 条目偏多，UI 与浏览器引导易分散底层联调精力。P0-A 只保留决定架构成败的内核闭环，守住 4 人周止损底线；P0-B 为可观测增强，不阻塞内核验证。
+
 **P0 前移项理由**（v1.1）：安全模型缺陷无法后期优雅修补；环回故障会被误诊为调度问题；服务生命周期若被 Tauri 依赖掩盖，集成阶段才暴露将造成返工。详见《评审处理清单》。
 
-**建议切入点**：先做 P0 的 Steam 场景闭环。用有线 + Wi-Fi 两条链路跑一次 Steam 大更新，验证聚合效率；若低于 70%，**先排查出口绑定是否真正生效（含环回校验），再调整调度策略**，同时对比 gVisor 路径与直连绑定路径的吞吐差。
+**建议切入点（v1.4 修正）**：先做 P0-A 的 Steam 场景闭环。用有线 + Wi-Fi 两条链路跑一次 Steam 大更新，验证**WFP 命中计数（门禁二）、出口 IfIndex 校验、双链路吞吐分配**；若聚合效率低于 70%，**先排查出口绑定是否真正生效（含环回校验），再调整调度策略**。
+
+**协议栈对比基准修正（v1.4）**：gVisor TUN 路径 vs 直连绑定路径的吞吐对比，改在**可控基准流量或 P2 接管下载引擎**上做，不在 Steam 场景做——Steam 是外部客户端，并非 Core 直接发起 socket，其自身下载策略/限速会被误判为协议栈开销。Steam 场景只验证 WFP 命中、出口校验与实际吞吐分配。
 
 ---
 
