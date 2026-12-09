@@ -1,0 +1,188 @@
+//! Range 分块计划（设计 §3.4 第 3 条）。
+//!
+//! 目标分块数 ≈ 并发上限 × 2~3（为工作窃取留余量），块大小 =
+//! `Content-Length / 目标分块数`，再 clamp 到 [1 MiB, 8 MiB]。
+//! 本模块是纯函数：不发起网络请求，不触碰磁盘。
+
+/// 小于 1 MiB 的文件不切块（设计 §3.4）。
+pub const MIN_CHUNK_BYTES: u64 = 1024 * 1024;
+/// 块大小上限，避免单块过大拖尾与内存压力。
+pub const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+/// 每连接预留 2~3 块供工作窃取；取上限 3。
+pub const CHUNKS_PER_CONNECTION: usize = 3;
+
+/// 单个 Range 块，`start`/`end` 均为闭区间字节偏移。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    pub index: usize,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl Chunk {
+    pub fn len(&self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkPlan {
+    /// Content-Length 缺失、不支持 Range 或文件过小：安全降级单流。
+    SingleStream { total: Option<u64> },
+    /// Range 分块方案。
+    Ranged {
+        total: u64,
+        chunk_size: u64,
+        chunks: Vec<Chunk>,
+    },
+}
+
+impl ChunkPlan {
+    pub fn chunk_count(&self) -> usize {
+        match self {
+            Self::SingleStream { .. } => 1,
+            Self::Ranged { chunks, .. } => chunks.len(),
+        }
+    }
+}
+
+fn divide_ceil(value: u64, divisor: u64) -> u64 {
+    value / divisor + u64::from(value % divisor != 0)
+}
+
+/// 生成分块计划。
+///
+/// 降级条件（v1.5 稳健性兜底）：无 Content-Length、服务器不支持 Range、
+/// 文件小于 1 MiB、并发上限为 0——任一命中即返回 `SingleStream`。
+pub fn plan_chunks(
+    total_bytes: Option<u64>,
+    supports_range: bool,
+    concurrency_cap: usize,
+) -> ChunkPlan {
+    let Some(total) = total_bytes else {
+        return ChunkPlan::SingleStream { total: None };
+    };
+    if total == 0
+        || !supports_range
+        || total < MIN_CHUNK_BYTES
+        || concurrency_cap == 0
+    {
+        return ChunkPlan::SingleStream { total: Some(total) };
+    }
+
+    let target_count = concurrency_cap.saturating_mul(CHUNKS_PER_CONNECTION) as u64;
+    let raw = total / target_count;
+    let chunk_size = raw.clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+    let count = divide_ceil(total, chunk_size);
+
+    // 只得到一块时，分块不带来收益，如实降级为单流。
+    if count <= 1 {
+        return ChunkPlan::SingleStream { total: Some(total) };
+    }
+
+    let chunks = (0..count)
+        .map(|index| {
+            let start = index * chunk_size;
+            let end = (start + chunk_size - 1).min(total - 1);
+            Chunk {
+                index: index as usize,
+                start,
+                end,
+            }
+        })
+        .collect();
+
+    ChunkPlan::Ranged {
+        total,
+        chunk_size,
+        chunks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn missing_length_and_unsupported_range_degrade_to_single_stream() {
+        assert_eq!(
+            plan_chunks(None, true, 8),
+            ChunkPlan::SingleStream { total: None }
+        );
+        assert_eq!(
+            plan_chunks(Some(100 * MIB), false, 8),
+            ChunkPlan::SingleStream {
+                total: Some(100 * MIB)
+            }
+        );
+        assert_eq!(
+            plan_chunks(Some(100 * MIB), true, 0),
+            ChunkPlan::SingleStream {
+                total: Some(100 * MIB)
+            }
+        );
+    }
+
+    #[test]
+    fn files_below_min_chunk_are_not_split() {
+        assert_eq!(
+            plan_chunks(Some(MIB - 1), true, 32),
+            ChunkPlan::SingleStream {
+                total: Some(MIB - 1)
+            }
+        );
+    }
+
+    #[test]
+    fn ranged_plan_covers_file_without_gaps_or_overlap() {
+        let total = 100 * MIB;
+        let plan = plan_chunks(Some(total), true, 32);
+        let ChunkPlan::Ranged {
+            total: planned_total,
+            chunk_size,
+            chunks,
+        } = plan
+        else {
+            panic!("expected ranged plan");
+        };
+
+        assert_eq!(planned_total, total);
+        assert!(chunk_size >= MIN_CHUNK_BYTES && chunk_size <= MAX_CHUNK_BYTES);
+        assert!(chunks.len() > 1, "should split into multiple chunks");
+        assert_eq!(chunks[0].start, 0);
+        assert_eq!(chunks.last().expect("non-empty").end, total - 1);
+
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].end + 1, pair[1].start, "gap or overlap detected");
+        }
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.index, i);
+            assert!(chunk.len() <= MAX_CHUNK_BYTES);
+        }
+    }
+
+    #[test]
+    fn large_file_clamps_chunk_size_to_cap() {
+        let plan = plan_chunks(Some(1024 * MIB), true, 8); // 1 GiB, cap=8 → target 24
+        let ChunkPlan::Ranged { chunk_size, chunks, .. } = plan else {
+            panic!("expected ranged plan");
+        };
+        assert_eq!(chunk_size, MAX_CHUNK_BYTES);
+        assert_eq!(chunks.len(), 128);
+    }
+
+    #[test]
+    fn single_chunk_plan_degrades() {
+        // 1 MiB、cap=1 → 目标 3 块，clamp 后只有 1 块。
+        assert_eq!(
+            plan_chunks(Some(MIB), true, 1),
+            ChunkPlan::SingleStream { total: Some(MIB) }
+        );
+    }
+}

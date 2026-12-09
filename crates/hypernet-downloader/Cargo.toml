@@ -1,0 +1,13 @@
+[package]
+name = "hypernet-downloader"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Range 分块下载骨架：分块计划、动态并发窗口、续传一致性判定"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

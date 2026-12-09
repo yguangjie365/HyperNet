@@ -11,6 +11,7 @@ members = [
     "crates/hypernet-probe-tun",
     "crates/hypernet-proxy-probe",
     "crates/hypernet-bridge",
+    "crates/hypernet-downloader",
 ]
 
 [workspace.package]
