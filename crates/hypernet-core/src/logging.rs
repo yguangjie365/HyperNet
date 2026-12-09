@@ -4,12 +4,13 @@
 //! `2026-12-09T08:05:12Z [INFO] message`，便于 grep 与后续诊断包收集。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
 
@@ -78,6 +79,36 @@ pub fn log_dir(for_service: bool) -> PathBuf {
     }
 }
 
+/// 给已有但缺少 BOM 的日志补上（一次性迁移）。
+///
+/// 早期版本的日志是无 BOM 的 UTF-8，Windows 工具会按 ANSI 解码成乱码；
+/// 这里整体重写一次，之后新写入的行都跟在 BOM 后面。
+fn ensure_bom(path: &PathBuf) -> std::io::Result<()> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if meta.len() == 0 {
+        return Ok(());
+    }
+
+    let mut head = [0u8; 3];
+    {
+        let mut f = File::open(path)?;
+        if f.read_exact(&mut head).is_err() {
+            return Ok(());
+        }
+    }
+    if head == UTF8_BOM {
+        return Ok(());
+    }
+
+    let content = fs::read(path)?;
+    let mut out = Vec::with_capacity(content.len() + 3);
+    out.extend_from_slice(&UTF8_BOM);
+    out.extend_from_slice(&content);
+    fs::write(path, out)
+}
+
 pub fn init(for_service: bool) -> std::io::Result<()> {
     let dir = log_dir(for_service);
     fs::create_dir_all(&dir)?;
@@ -90,15 +121,17 @@ pub fn init(for_service: bool) -> std::io::Result<()> {
         }
     }
 
+    // 迁移旧的无 BOM 文件（忽略失败：日志编码不该阻塞服务启动）
+    let _ = ensure_bom(&path);
+
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
 
     // 新建（或轮转后为空）的文件先写 UTF-8 BOM。
-    // PowerShell 5.1 的 Get-Content 默认按 ANSI(GBK) 解码，没有 BOM 时中文全是乱码；
-    // 记事本、VS Code、`type` 也依赖 BOM 才能正确识别。
+    // Windows 自带的 PS 5.1 与记事本依赖 BOM 才能正确识别编码，否则中文全是乱码。
     let is_empty = file.metadata().map(|m| m.len() == 0).unwrap_or(false);
     if is_empty {
         let mut handle = &file;
-        let _ = handle.write_all(&[0xEF, 0xBB, 0xBF]);
+        let _ = handle.write_all(&UTF8_BOM);
     }
 
     let mut slot = LOGGER.lock().expect("logger poisoned");
