@@ -32,7 +32,7 @@ fn main() {
         Some("--console") => run_console(),
         Some("--ping") => run_ping(),
         Some("--stop") => run_stop(),
-        Some("--tunnel-start") => run_tunnel_start(args.get(2).map(String::as_str)),
+        Some("--tunnel-start") => run_tunnel_start(args.get(1).map(String::as_str)),
         Some("--tunnel-stop") => run_tunnel_stop(),
         Some("--tunnel-status") => run_tunnel_status(),
         Some("--install") => run_install(),
