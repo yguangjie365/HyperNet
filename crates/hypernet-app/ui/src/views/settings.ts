@@ -110,6 +110,26 @@ export function createSettings(): View {
 
   // 服务状态
   const coreTag = h('span', { class: 'tag a' }, '运行中')
+  const tunnelTag = h('span', { class: 'tag' }, '已停止')
+  const tunnelBtn = h('button', { class: 'btn small', onclick: () => void toggleTunnel() }, '启动')
+  let tunnelBusy = false
+
+  async function toggleTunnel(): Promise<void> {
+    if (tunnelBusy) return
+    tunnelBusy = true
+    tunnelBtn.textContent = '…'
+    try {
+      const mod = await import('@tauri-apps/api/core')
+      const running = app.snapshot.core.tunnel?.running === true
+      const cmd = running ? 'tunnel_stop' : 'tunnel_start'
+      await mod.invoke(cmd)
+    } catch (e) {
+      // 浏览器预览（无 Tauri）或 Core 未运行：静默，标签由状态轮询刷新
+      console.warn('tunnel 切换失败', e)
+    }
+    tunnelBusy = false
+    tunnelBtn.textContent = app.snapshot.core.tunnel?.running === true ? '停止' : '启动'
+  }
   const pipeTag = h('span', { class: 'tag a' }, '已连接')
 
   const left = h(
@@ -227,6 +247,17 @@ export function createSettings(): View {
         h(
           'div',
           { class: 'srow' },
+          h(
+            'div',
+            null,
+            h('div', { class: 'nm' }, '数据面（TUN + 分流）'),
+            h('div', { class: 'ds' }, 'tun2socks + Wintun + /1 路由 · 经 Core 托管'),
+          ),
+          h('div', { class: 'rt' }, tunnelTag, tunnelBtn),
+        ),
+        h(
+          'div',
+          { class: 'srow' },
           h('div', null, h('div', { class: 'nm' }, '命名管道'), h('div', { class: 'ds' }, '\\\\.\\pipe\\hypernet-core · DACL 已加固')),
           h('div', { class: 'rt' }, pipeTag),
         ),
@@ -290,6 +321,17 @@ export function createSettings(): View {
 
     coreTag.textContent = s.core.running ? '运行中' : '未运行'
     coreTag.className = 'tag ' + (s.core.running ? 'a' : '')
+    // 数据面状态（真实探测回填）
+    const t = s.core.tunnel
+    const tRunning = t?.running === true
+    tunnelTag.textContent = tRunning
+      ? `运行中 · IfIndex ${t?.if_index}`
+      : t?.error
+        ? '错误'
+        : '已停止'
+    tunnelTag.className = 'tag ' + (tRunning ? 'a' : t?.error ? 'b' : '')
+    tunnelTag.title = tRunning === false && t?.error ? t.error : ''
+    tunnelBtn.textContent = tRunning ? '停止' : '启动'
     pipeTag.textContent = s.core.running ? '已连接' : '断开'
     pipeTag.className = 'tag ' + (s.core.running ? 'a' : '')
   }

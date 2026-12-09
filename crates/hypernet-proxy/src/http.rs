@@ -69,17 +69,15 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
     })?;
     let target = SocketAddrV4::new(ip, port);
 
-    // 选出口。连接失败换下一个出口重试——多网卡场景下某条链路暂时不可达
-    // 不应让整个请求失败。
+    // 选出口。连接失败时再调度一次（调度器每次 pick 会轮换）。
     let n = pool.adapters().len();
-    let (start, _) = pool.pick();
     let mut connected = None;
     let mut last_err = None;
-    for attempt in 0..n {
-        let adapter = &pool.adapters()[(start + attempt) % n];
-        match pool.tcp_connect(adapter, target, Duration::from_secs(8)) {
-            Ok(s) => {
-                connected = Some((adapter, s));
+    for _ in 0..n {
+        let (idx, adapter) = pool.pick();
+        match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
+            Ok((s, guard)) => {
+                connected = Some((adapter, s, guard));
                 break;
             }
             Err(e) => {
@@ -88,7 +86,7 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
             }
         }
     }
-    let (adapter, mut upstream) = match connected {
+    let (adapter, mut upstream, _guard) = match connected {
         Some(v) => v,
         None => {
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");

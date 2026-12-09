@@ -1,0 +1,50 @@
+# 崩溃自愈验证：人为终止 tun2socks，验证 Core 监控线程自动回滚。
+#
+# 需要管理员（服务模式下杀子进程）。
+# 前置：HyperNetCore 服务 RUNNING，tun2socks.exe 路径默认 %USERPROFILE%\go\bin。
+#
+# 判定：
+#   1. kill tun2socks 后 1~2 秒内，Core 日志出现 "tun2socks 异常退出"
+#   2. 路由 /1 消失（route print 无 128.0.0.0/1）
+#   3. --tunnel-status 的 running 变 false 且带 error
+#   4. 再次 --tunnel-start 可以正常拉起（回滚幂等）
+
+$ErrorActionPreference = 'Continue'
+$Root = "D:\MyProject\Rust\HyPerNet"
+
+function Step($m) { Write-Host "`n=== $m ===" -ForegroundColor Cyan }
+
+Step "1. start data plane"
+& "$Root\target\release\hypernet-core.exe" --tunnel-start
+if ($LASTEXITCODE -ne 0) { Write-Host "tunnel-start 失败" -ForegroundColor Red; exit 1 }
+
+$pidLine = (& "$Root\target\release\hypernet-core.exe" --tunnel-status) -join ''
+$pid2 = if ($pidLine -match '"tun2socks_pid":\s*(\d+)') { $Matches[1] } else { $null }
+if (-not $pid2) { Write-Host "拿不到 tun2socks pid" -ForegroundColor Red; exit 2 }
+Write-Host "tun2socks pid = $pid2"
+
+Step "2. kill tun2socks (simulate crash)"
+Stop-Process -Id $pid2 -Force
+Start-Sleep -Seconds 3   # watcher 轮询周期 1s + 回滚耗时
+
+Step "3. verify rollback"
+$leftRoute = route print -4 | Select-String '^\s+(0\.0\.0\.0\s+128\.0\.0\.0|128\.0\.0\.0\s+128\.0\.0\.0)'
+$st = (& "$Root\target\release\hypernet-core.exe" --tunnel-status) -join ''
+Write-Host "left /1 routes: $(if ($leftRoute) { 'YES (FAIL)' } else { 'none (ok)' })"
+Write-Host "status: $st"
+
+$log = "C:\ProgramData\HyPerNet\logs\core.log"
+Step "4. core log tail"
+Get-Content $log -Encoding UTF8 -Tail 10
+
+Step "RESULT"
+if (-not $leftRoute -and $st -match '"running":\s*false') {
+    Write-Host "PASS: crash detected, network rolled back automatically" -ForegroundColor Green
+} else {
+    Write-Host "FAIL: see above" -ForegroundColor Red
+}
+
+Step "5. re-start (rollback must be idempotent)"
+& "$Root\target\release\hypernet-core.exe" --tunnel-start
+& "$Root\target\release\hypernet-core.exe" --tunnel-stop
+Write-Host "`ndone"

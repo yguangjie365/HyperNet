@@ -160,17 +160,16 @@ fn do_connect(
     };
     let target = SocketAddrV4::new(ip, port);
 
-    // 选出口。连接失败时换下一个出口重试一次——多网卡场景下一条链路
-    // 暂时不可达（如 WLAN 网关抽风）不应让整个请求失败。
+    // 选出口。连接失败时再调度一次——多网卡场景下一条链路暂时不可达
+    // （如 WLAN 网关抽风）不应让整个请求失败；调度器每次 pick 会轮换。
     let n = pool.adapters().len();
-    let (start, _) = pool.pick();
     let mut last_err = None;
     let mut connected = None;
-    for attempt in 0..n {
-        let adapter = &pool.adapters()[(start + attempt) % n];
-        match pool.tcp_connect(adapter, target, Duration::from_secs(8)) {
-            Ok(s) => {
-                connected = Some((adapter, s));
+    for _ in 0..n {
+        let (idx, adapter) = pool.pick();
+        match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
+            Ok((s, guard)) => {
+                connected = Some((adapter, s, guard));
                 break;
             }
             Err(e) => {
@@ -179,7 +178,7 @@ fn do_connect(
             }
         }
     }
-    let (adapter, mut upstream) = match connected {
+    let (adapter, mut upstream, _guard) = match connected {
         Some(v) => v,
         None => {
             reply(client, REP_GENERAL_FAILURE)?;

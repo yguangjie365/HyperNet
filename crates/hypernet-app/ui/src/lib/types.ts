@@ -123,6 +123,15 @@ export interface Snapshot {
     entry: string
     pipe: string
     version: string
+    /** 数据面（tun2socks + TUN）运行状态，由 Core 真实探测回填；未探测时为 null */
+    tunnel: {
+      running: boolean
+      tun_name: string
+      if_index: number | null
+      tun2socks_pid: number | null
+      proxy_port: number | null
+      error: string | null
+    } | null
     /** 以下字段来自 Core 的 engine.status；未连上时为 0 */
     uptimeSeconds: number
     sessions: number

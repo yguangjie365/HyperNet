@@ -47,6 +47,15 @@ export interface CoreStatusProbe {
     requests_handled: number
     adapters: number
   }
+  /** TunnelStatusResult（snake_case 原样透传），Core 未启动数据面时为 null。 */
+  tunnel?: {
+    running: boolean
+    tun_name: string
+    if_index: number | null
+    tun2socks_pid: number | null
+    proxy_port: number | null
+    error: string | null
+  } | null
   error?: string
 }
 
@@ -224,6 +233,7 @@ class MockSource implements DataSource {
         entry: coreAvailable ? '系统代理 127.0.0.1:7890' : '未连接',
         pipe: '\\\\.\\pipe\\hypernet-core',
         version: '0.1.0',
+        tunnel: null,
         uptimeSeconds: 0,
         sessions: 0,
         requests: 0,
@@ -353,6 +363,8 @@ class MockSource implements DataSource {
 
   applyCoreStatus(probe: CoreStatusProbe): void {
     const c = this.state.core
+    // 数据面状态（真实值，来自 Core 的 TunnelManager）
+    c.tunnel = probe.tunnel ?? null
     if (probe.running && probe.status) {
       c.running = true
       c.version = probe.status.server_version

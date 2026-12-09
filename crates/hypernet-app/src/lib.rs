@@ -43,7 +43,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_adapters,
             app_info,
-            core_bridge::core_probe
+            core_bridge::core_probe,
+            core_bridge::tunnel_start,
+            core_bridge::tunnel_stop,
+            core_bridge::tunnel_status
         ])
         .setup(|app| {
             use tauri::{WebviewUrl, WebviewWindowBuilder};

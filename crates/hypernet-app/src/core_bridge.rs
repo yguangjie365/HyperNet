@@ -1,7 +1,11 @@
-//! Core 服务探测：WebView 无法直接打开命名管道，这里做一层代理。
+//! Core 服务 RPC 代理：WebView 无法直接打开命名管道，这里做一层转发。
 //!
-//! 每次探测都是「连一次、握手、查状态、断开」，不复用长连接——
-//! 探测频率低（秒级），短连接更简单且不会因 Core 重启而持有失效句柄。
+//! 每次调用都是「连一次、握手、执行、断开」的短连接——频率低（秒级），
+//! 不会因 Core 重启而持有失效句柄。所有调用在独立线程里限时执行，
+//! 避免 Core 卡住时拖住 Tauri 的 IPC 处理。
+//!
+//! 超时分级：status/stop 毫秒级返回（2s）；tunnel.start 要等适配器出现
+//! 和 DAD 完成（P0-2/P0-4 实测约 4~6 秒），给 25 秒。
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -12,14 +16,27 @@ use std::time::Duration;
 use hypernet_protocol as proto;
 use serde::Serialize;
 
-/// 探测超时：本地管道正常在毫秒级返回，超过说明 Core 卡住或未响应。
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const FAST_TIMEOUT: Duration = Duration::from_secs(3);
+const TUNNEL_START_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Serialize)]
 pub struct CoreProbe {
     pub running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<proto::StatusResult>,
+    /// `TunnelStatusResult`（原样透传给前端）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// tunnel RPC 的统一响应：成功回 Core 的 TunnelStatusResult，失败回错误。
+#[derive(Serialize)]
+pub struct TunnelRpc {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -40,7 +57,8 @@ fn recv(r: &mut impl BufRead) -> Result<proto::Response, String> {
     serde_json::from_str(line.trim()).map_err(|e| format!("响应解析失败: {e}"))
 }
 
-fn do_probe() -> Result<proto::StatusResult, String> {
+/// 一次完整的 RPC 调用（连接 → 握手 → method → 解包 result）。
+fn rpc_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -50,7 +68,7 @@ fn do_probe() -> Result<proto::StatusResult, String> {
     let mut reader = BufReader::new(file);
 
     let hello = proto::Request {
-        id: "probe-1".into(),
+        id: "rpc-1".into(),
         method: proto::methods::ENGINE_HELLO.into(),
         params: serde_json::to_value(proto::HelloParams {
             protocol: proto::PROTOCOL_VERSION,
@@ -65,44 +83,150 @@ fn do_probe() -> Result<proto::StatusResult, String> {
         return Err(format!("握手失败: {} {}", e.code, e.message));
     }
 
-    let status = proto::Request {
-        id: "probe-2".into(),
-        method: proto::methods::ENGINE_STATUS.into(),
-        params: serde_json::Value::Null,
+    let req = proto::Request {
+        id: "rpc-2".into(),
+        method: method.into(),
+        params,
     };
-    send(&mut writer, &status)?;
-    let status_resp = recv(&mut reader)?;
-    if let Some(e) = status_resp.error {
-        return Err(format!("状态查询失败: {} {}", e.code, e.message));
+    send(&mut writer, &req)?;
+    let resp = recv(&mut reader)?;
+    if let Some(e) = resp.error {
+        return Err(format!("{} 失败: {} {}", method, e.code, e.message));
     }
-
-    let result = status_resp.result.ok_or_else(|| "状态响应缺少 result".to_string())?;
-    serde_json::from_value::<proto::StatusResult>(result).map_err(|e| format!("状态字段解析失败: {e}"))
+    resp.result.ok_or_else(|| "响应缺少 result".to_string())
 }
 
-/// 在独立线程里跑探测并限时等待，避免 Core 卡住时拖住 Tauri 的 IPC 处理。
-#[tauri::command]
-pub async fn core_probe() -> CoreProbe {
+fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = tx.send(do_probe());
+        let _ = tx.send(f());
     });
+    rx.recv_timeout(timeout)
+        .map_err(|_| "Core 无响应（超时）".to_string())?
+}
 
-    match rx.recv_timeout(PROBE_TIMEOUT) {
-        Ok(Ok(status)) => CoreProbe {
-            running: true,
-            status: Some(status),
-            error: None,
+/// UI 侧默认 tun2socks 路径。UI 是用户态进程，`%USERPROFILE%` 是对的；
+/// 服务端（LocalSystem）拿到的只是这条路径的字符串。
+fn default_tun2socks() -> Option<String> {
+    std::env::var("USERPROFILE")
+        .ok()
+        .map(|u| format!("{u}\\go\\bin\\tun2socks.exe"))
+        .filter(|p| std::path::Path::new(p).exists())
+}
+
+/// Core 状态探测（status + tunnel 状态合并）。
+#[tauri::command]
+pub async fn core_probe() -> CoreProbe {
+    let r = run_with_timeout(FAST_TIMEOUT, || {
+        rpc_call(proto::methods::ENGINE_STATUS, serde_json::Value::Null)
+    });
+    match r {
+        Ok(v) => match serde_json::from_value::<proto::StatusResult>(v) {
+            Ok(status) => {
+                let tunnel = run_with_timeout(FAST_TIMEOUT, || {
+                    rpc_call(proto::methods::TUNNEL_STATUS, serde_json::Value::Null)
+                })
+                .ok();
+                CoreProbe {
+                    running: true,
+                    status: Some(status),
+                    tunnel,
+                    error: None,
+                }
+            }
+            Err(e) => CoreProbe {
+                running: true,
+                status: None,
+                tunnel: None,
+                error: Some(format!("状态字段解析失败: {e}")),
+            },
         },
-        Ok(Err(e)) => CoreProbe {
+        Err(e) => CoreProbe {
             running: false,
             status: None,
+            tunnel: None,
             error: Some(e),
         },
-        Err(_) => CoreProbe {
-            running: false,
-            status: None,
-            error: Some("探测超时（Core 无响应）".into()),
+    }
+}
+
+/// 启动数据面。
+#[tauri::command]
+pub async fn tunnel_start(tun2socks_path: Option<String>) -> TunnelRpc {
+    let path = tun2socks_path.or_else(default_tun2socks);
+    let params = serde_json::json!({
+        "tun_name": "HyPerNet",
+        "tun_ip": "10.99.0.1",
+        // 出口池：与 CLI 默认一致；产品阶段改为持久化配置
+        "if_indices": tunnel_if_indices(),
+        "proxy_port": 8080,
+        "tun2socks_path": path,
+    });
+    let r = run_with_timeout(TUNNEL_START_TIMEOUT, || {
+        rpc_call(proto::methods::TUNNEL_START, params)
+    });
+    match r {
+        Ok(v) => TunnelRpc {
+            ok: true,
+            result: Some(v),
+            error: None,
+        },
+        Err(e) => TunnelRpc {
+            ok: false,
+            result: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// 出口池 IfIndex：优先 HYPERNET_IF_INDEXES 环境变量，缺省 11,14（与验证一致）。
+fn tunnel_if_indices() -> Vec<u32> {
+    std::env::var("HYPERNET_IF_INDEXES")
+        .unwrap_or_else(|_| "11,14".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect()
+}
+
+/// 停止数据面。
+#[tauri::command]
+pub async fn tunnel_stop() -> TunnelRpc {
+    let r = run_with_timeout(FAST_TIMEOUT, || {
+        rpc_call(proto::methods::TUNNEL_STOP, serde_json::Value::Null)
+    });
+    match r {
+        Ok(v) => TunnelRpc {
+            ok: true,
+            result: Some(v),
+            error: None,
+        },
+        Err(e) => TunnelRpc {
+            ok: false,
+            result: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// 查询数据面状态。
+#[tauri::command]
+pub async fn tunnel_status() -> TunnelRpc {
+    let r = run_with_timeout(FAST_TIMEOUT, || {
+        rpc_call(proto::methods::TUNNEL_STATUS, serde_json::Value::Null)
+    });
+    match r {
+        Ok(v) => TunnelRpc {
+            ok: true,
+            result: Some(v),
+            error: None,
+        },
+        Err(e) => TunnelRpc {
+            ok: false,
+            result: None,
+            error: Some(e),
         },
     }
 }

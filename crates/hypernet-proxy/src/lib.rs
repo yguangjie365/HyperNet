@@ -24,6 +24,7 @@
 //! - 无认证、无连接池、无缓存
 
 pub mod egress;
+pub mod scheduler;
 pub mod http;
 pub mod socks5;
 

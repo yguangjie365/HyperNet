@@ -8,16 +8,17 @@
 //! （否则会被路由表导向 TUN，形成环路）。
 
 use std::net::{SocketAddrV4, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use hypernet_nics::{enumerate_adapters, set_unicast_if, Adapter, ByteOrder};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+use crate::scheduler::{BusyGuard, Scheduler};
+
 pub struct EgressPool {
     adapters: Vec<Adapter>,
-    counter: AtomicUsize,
+    scheduler: Scheduler,
 }
 
 impl EgressPool {
@@ -36,9 +37,10 @@ impl EgressPool {
             }
             adapters.push(a);
         }
+        let n = adapters.len();
         Ok(Self {
             adapters,
-            counter: AtomicUsize::new(0),
+            scheduler: Scheduler::new(n),
         })
     }
 
@@ -46,25 +48,32 @@ impl EgressPool {
         &self.adapters
     }
 
-    /// 轮询取下一个出口，返回 (索引, 网卡)。
+    /// 调度下一个出口，返回 (索引, 网卡)。
     ///
+    /// SWRR 加权轮转 + 忙碌出口排除（见 scheduler.rs）。
     /// 索引用于选定对应的上行 UDP socket（UDP 路径每个出口一个 socket）。
-    ///
-    /// 这是刻意的最简策略——只为验证"按连接/按会话分流"成立，
-    /// 不代表最终调度（最终是 `(busy+1)/weight` 加权 + 饱和检测）。
     pub fn pick(&self) -> (usize, &Adapter) {
-        let n = self.counter.fetch_add(1, Ordering::SeqCst);
-        let idx = n % self.adapters.len();
+        let idx = self.scheduler.pick();
         (idx, &self.adapters[idx])
     }
 
+    /// 调度器访问（权重运行时调整、busy 快照透出给 UI）。
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+
     /// 建立一条绑定指定出口的 TCP 连接。
+    ///
+    /// 成功返回 `(连接, BusyGuard)`：guard 在连接生命周期内维持该出口的
+    /// busy 计数，转发结束离开作用域自动归还（RAII，不依赖调用方清理）。
+    /// 连接失败时不计数（不污染调度状态）。
     pub fn tcp_connect(
         &self,
-        adapter: &Adapter,
+        idx: usize,
         target: SocketAddrV4,
         timeout: Duration,
-    ) -> Result<TcpStream> {
+    ) -> Result<(TcpStream, BusyGuard<'_>)> {
+        let adapter = &self.adapters[idx];
         let src = adapter.ipv4.context("网卡无 IPv4")?;
         let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         sock.bind(&SockAddr::from(SocketAddrV4::new(src, 0)))
@@ -72,7 +81,8 @@ impl EgressPool {
         set_unicast_if(&sock, adapter.if_index, ByteOrder::Network)?;
         sock.connect_timeout(&SockAddr::from(target), timeout)
             .with_context(|| format!("连接 {target} 失败"))?;
-        Ok(sock.into())
+        let guard = self.scheduler.guard(idx);
+        Ok((sock.into(), guard))
     }
 
     /// 创建一个绑定指定出口的 UDP socket。
