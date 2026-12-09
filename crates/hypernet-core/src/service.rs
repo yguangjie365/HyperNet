@@ -91,6 +91,14 @@ fn run_service() -> Result<()> {
         thread::sleep(Duration::from_millis(200));
     }
 
+    // CR-2：收尾必须停数据面（先回滚 IP//1 路由，再杀 tun2socks）。
+    // 内置代理随进程消失，若 tun2socks 与路由残留，IPv4 流量继续进 TUN
+    // 但上游 SOCKS5 不可达——整机断网且无法自愈。
+    // "未在运行"属正常（服务停止前用户已手动停掉），忽略即可。
+    if let Err(e) = state.tunnel.stop() {
+        logging::info(format!("收尾停数据面: {e:#}"));
+    }
+
     // 再 poke 一次，确保 accept 循环被唤醒（可能有竞态）
     server::poke(proto::CORE_PIPE_PATH);
     let _ = ipc_thread.join();

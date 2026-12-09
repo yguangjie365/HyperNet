@@ -71,6 +71,10 @@ struct ProxyHandle {
 #[derive(PartialEq)]
 enum Phase {
     Stopped,
+    /// start() 执行中（适配器等待 + DAD 最长可达 ~75s）。
+    /// 该阶段拒绝并发 start/stop（审查 MJ-2：原来只在入口检查
+    /// Stopped 后立刻释放锁，两个并发 start 会各自拉起一份 tun2socks）。
+    Starting,
     Running,
 }
 
@@ -128,31 +132,52 @@ impl TunnelManager {
 
     /// 启动数据面：内置代理（如未启动）→ tun2socks → attach 网络配置 → 监控。
     ///
-    /// 任何一步失败都会尽量清理已完成的步骤；`tun2socks` 进程本身
-    /// 由监控线程兜底回收。
+    /// 任何一步失败都会清理已完成的步骤：网络资源（IP/路由）成功即登记，
+    /// 统一回滚；tun2socks 子进程由 cleanup 强制终止（不依赖 watcher）。
     pub fn start(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
-        // ---- 占位：防并发 start ----
+        // ---- 占位：防并发 start（MJ-2）----
         {
             let mut g = self.inner.state.lock().unwrap();
-            if g.phase == Phase::Running {
-                bail!(
+            match g.phase {
+                Phase::Running => bail!(
                     "数据面已在运行（tun={}，如需重启请先 engine.tunnel.stop）",
                     g.tun_name
-                );
+                ),
+                Phase::Starting => bail!("数据面正在启动中，请等待当前启动完成"),
+                Phase::Stopped => {
+                    g.phase = Phase::Starting;
+                    g.error = None;
+                }
             }
-            // 清理上次失败的痕迹
-            g.error = None;
         }
         self.inner.stop_requested.store(false, Ordering::SeqCst);
         self.inner.net_rolled_back.store(false, Ordering::SeqCst);
 
-        // ---- 1. 内置代理（幂等：已监听同端口则复用）----
+        let result = self.start_inner(cfg);
+        if result.is_err() {
+            // 复位 Starting（start_inner 内部已完成网络/子进程清理）
+            let mut g = self.inner.state.lock().unwrap();
+            if g.phase == Phase::Starting {
+                g.phase = Phase::Stopped;
+                g.if_index = None;
+                g.luid = None;
+                g.tun2socks_pid = None;
+                g.nte_ctx = None;
+                g.routes.clear();
+            }
+        }
+        result
+    }
+
+    /// start 的实际执行体。失败时必须先 cleanup（rollback + kill）再返回 Err。
+    fn start_inner(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
+        // ---- 1. 内置代理（幂等：端口与出口集合相同则复用）----
         self.ensure_proxy(&cfg.if_indices, cfg.proxy_port)?;
 
         // ---- 2. tun2socks 子进程 ----
         let exe = resolve_tun2socks(cfg.tun2socks_path.as_deref())?;
         logging::info(format!("启动 tun2socks: {exe}"));
-        let mut child = Command::new(&exe)
+        let child = Command::new(&exe)
             .args([
                 "--device",
                 &format!("tun://{}", cfg.tun_name),
@@ -167,53 +192,68 @@ impl TunnelManager {
             .with_context(|| format!("启动 tun2socks 失败: {exe}"))?;
         let pid = child.id();
 
+        // spawn 成功即登记（审查 MJ-3）：此后任何失败路径都走统一 cleanup，
+        // 不再依赖后续分支各自 kill——原来 wait_adapter 失败时子进程直接泄漏
+        *self.inner.child.lock().unwrap() = Some(child);
+
         // stderr 接进 Core 日志：tun2socks 的运行日志对排查不可替代
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = {
+            let mut g = self.inner.child.lock().unwrap();
+            match g.as_mut() {
+                Some(c) => c.stderr.take(),
+                None => None,
+            }
+        } {
             thread_read_stderr(stderr);
         }
 
         // ---- 3. 等适配器出现 ----
         let started = Instant::now();
-        let if_index = wait_adapter(&cfg.tun_name, Duration::from_secs(60))
-            .context("等待 tun2socks 创建适配器超时（进程是否启动失败？）")?;
+        let if_index = match wait_adapter(&cfg.tun_name, Duration::from_secs(60)) {
+            Ok(v) => v,
+            Err(e) => {
+                self.cleanup_failed_start();
+                return Err(e.context("等待 tun2socks 创建适配器超时（进程是否启动失败？）"));
+            }
+        };
         logging::info(format!(
             "适配器 {} 已出现 IfIndex={if_index}（等待 {}ms）",
             cfg.tun_name,
             started.elapsed().as_millis()
         ));
 
-        // ---- 4. 网络配置（任何失败都要回收已做的步骤）----
+        // ---- 4. 网络配置（每步成功即登记，失败统一回滚——审查 MJ-4）----
         let luid = match route::if_index_to_luid(if_index) {
             Ok(v) => v,
             Err(e) => {
-                let _ = child.kill();
-                bail!("{e:#}");
+                self.cleanup_failed_start();
+                return Err(e);
             }
         };
 
         let ctx = match route::add_ipv4(if_index, cfg.tun_ip, 24) {
             Ok(v) => v,
             Err(e) => {
-                let _ = child.kill();
-                bail!("{e:#}");
+                self.cleanup_failed_start();
+                return Err(e);
             }
         };
+        // IP 添加成功立即登记：后续任何失败都能撤销它
+        self.inner.state.lock().unwrap().nte_ctx = Some(ctx);
 
         if let Err(e) = hypernet_nics::wait_ipv4_preferred(if_index, Duration::from_secs(15)) {
-            rollback_net(&self.inner);
-            let _ = child.kill();
-            bail!("{e:#}");
+            self.cleanup_failed_start();
+            return Err(e);
         }
         logging::info(format!("IPv4 {} 已就绪（DAD 完成）", cfg.tun_ip));
 
-        let routes = match add_split_routes(luid, cfg.tun_ip) {
-            Ok(v) => v,
-            Err(e) => {
-                rollback_net(&self.inner);
-                let _ = child.kill();
-                bail!("{e:#}");
-            }
-        };
+        // 路由逐条登记：第二条失败时第一条已在登记表，回滚能删干净
+        if let Err(e) = add_split_routes(luid, cfg.tun_ip, &|dest, prefix, hop| {
+            self.inner.state.lock().unwrap().routes.push((dest, prefix, hop));
+        }) {
+            self.cleanup_failed_start();
+            return Err(e);
+        }
 
         // ---- 5. 更新状态 + 启动监控 ----
         {
@@ -223,11 +263,8 @@ impl TunnelManager {
             g.if_index = Some(if_index);
             g.luid = Some(luid);
             g.tun2socks_pid = Some(pid);
-            g.nte_ctx = Some(ctx);
-            g.routes = routes;
             g.error = None;
         }
-        *self.inner.child.lock().unwrap() = Some(child);
         self.inner.net_rolled_back.store(false, Ordering::SeqCst);
 
         let inner = self.inner.clone();
@@ -240,12 +277,26 @@ impl TunnelManager {
         Ok(self.status())
     }
 
+    /// 启动失败统一清理：回滚已登记的网络资源 + 终止 tun2socks（审查 MJ-3/MJ-4）。
+    fn cleanup_failed_start(&self) {
+        rollback_net(&self.inner);
+        let mut g = self.inner.child.lock().unwrap();
+        if let Some(mut child) = g.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     /// 停止数据面：**先回滚网络，再杀 tun2socks**（顺序不能反）。
     pub fn stop(&self) -> Result<TunnelStatus> {
         {
             let g = self.inner.state.lock().unwrap();
-            if g.phase != Phase::Running {
-                bail!("数据面未在运行");
+            match g.phase {
+                Phase::Running => {}
+                Phase::Starting => {
+                    bail!("数据面正在启动中，请等待启动完成（或失败自动回滚）后再停止")
+                }
+                Phase::Stopped => bail!("数据面未在运行"),
             }
         }
         self.inner.stop_requested.store(true, Ordering::SeqCst);
@@ -440,13 +491,18 @@ fn resolve_tun2socks(explicit: Option<&str>) -> Result<String> {
 }
 
 /// 轮询等待按名字找到适配器。超时列出 Wintun 候选辅助定位。
+///
+/// **精确匹配**（审查 MJ-6）：适配器名来自 RPC 参数，空字符串或宽松
+/// `contains` 会命中枚举到的第一个任意网卡——随后 IP/`/1` 路由被配置到
+/// 错误网卡，可能立即断网。tun2socks 创建的适配器名就是 `--device` 原名。
 fn wait_adapter(name: &str, timeout: Duration) -> Result<u32> {
     let started = Instant::now();
     loop {
         if let Ok(list) = hypernet_nics::enumerate_adapters() {
-            if let Some(a) = list.iter().find(|a| {
-                a.name.eq_ignore_ascii_case(name) || a.name.contains(name)
-            }) {
+            if let Some(a) = list
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(name))
+            {
                 return Ok(a.if_index);
             }
         }
@@ -470,12 +526,15 @@ fn wait_adapter(name: &str, timeout: Duration) -> Result<u32> {
 }
 
 /// 加两条 `/1` 路由（on-link 优先，失败回退 TUN 自身 IP）。
-/// 返回实际使用的 (dest, prefix, hop)，供回滚时按同样参数删除。
+///
+/// 每条成功后立即回调 `register` 登记到回滚表（审查 MJ-4）：第二条失败时
+/// 第一条已在登记表，`rollback_net` 能删干净——原来已加路由只存在于
+/// 局部变量中，失败即丢失，残留路由会让整机流量被黑洞且无法自愈。
 fn add_split_routes(
     luid: u64,
     tun_ip: Ipv4Addr,
-) -> Result<Vec<(Ipv4Addr, u8, Ipv4Addr)>> {
-    let mut out = Vec::new();
+    register: &dyn Fn(Ipv4Addr, u8, Ipv4Addr),
+) -> Result<()> {
     for (dest, prefix) in route::split_default_routes() {
         let mut chosen = None;
         let mut last_err = String::new();
@@ -499,12 +558,12 @@ fn add_split_routes(
         let hop = chosen.ok_or_else(|| {
             anyhow::anyhow!("添加路由 {dest}/{prefix} 失败: {last_err}")
         })?;
+        register(dest, prefix, hop);
         logging::info(format!(
             "路由 {dest}/{prefix} via {hop} luid=0x{luid:016x} 已添加"
         ));
-        out.push((dest, prefix, hop));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 回滚网络配置（幂等，重复调用安全）。

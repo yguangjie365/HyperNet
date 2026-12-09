@@ -135,6 +135,10 @@ fn run_console() -> i32 {
     while !state.is_shutting_down() {
         thread::sleep(Duration::from_millis(200));
     }
+    // CR-2：控制台退出同样必须停数据面（同 service.rs 注释）
+    if let Err(e) = state.tunnel.stop() {
+        logging::info(format!("收尾停数据面: {e:#}"));
+    }
     ipc::server::poke(proto::CORE_PIPE_PATH);
     let _ = ipc_thread.join();
 

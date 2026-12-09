@@ -106,7 +106,10 @@ impl Scheduler {
     ///    语义是"饱和抑制"，比除法公式可预测（除法会让被抑制者
     ///    的累积值无界增长、最终压过抑制）；
     /// 3. **冷却中的出口（连续超时未恢复）同样排除**（P1 健康管理）；
-    /// 4. 候选为空（全员忙碌或全员冷却）则全员参与（总得选一个）。
+    /// 4. **被排除者的累积值重置为 0**（审查 MN-1）：若持续累加，恢复时
+    ///    current 远高于他人，会连续被选中造成与权重无关的调度突发；
+    ///    重置即从公平起点重新参与（等权场景恢复后立即恢复交替）；
+    /// 5. 候选为空（全员忙碌或全员冷却）则全员参与（总得选一个）。
     pub fn pick(&self) -> usize {
         let mut slots = self.slots.lock().unwrap();
         let total: f64 = slots.iter().map(|s| s.weight).sum();
@@ -133,6 +136,13 @@ impl Scheduler {
         }
         if candidates.is_empty() {
             candidates = (0..slots.len()).collect();
+        } else if candidates.len() < slots.len() {
+            // 有出口被排除：重置其累积值，防止恢复后突发（MN-1）
+            for i in 0..slots.len() {
+                if !candidates.contains(&i) {
+                    slots[i].current = 0.0;
+                }
+            }
         }
 
         let mut best = candidates[0];

@@ -203,8 +203,9 @@ impl Drop for WintunSession {
     }
 }
 
-/// 在常见位置查找 wintun.dll：exe 同目录 → 开发期参考副本。
-/// 生产环境由安装包放到 exe 同级。
+/// 在常见位置查找 wintun.dll：exe 同目录 → `HYPERNET_WINTUN_DLL` 环境变量。
+/// 生产环境由安装包放到 exe 同级（审查 MN-5：硬编码开发机绝对路径在
+/// 其他机器上不存在，且若恰好存在同名文件可能加载非预期 DLL，删除）。
 pub fn locate_dll() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
@@ -213,8 +214,10 @@ pub fn locate_dll() -> Option<PathBuf> {
             candidates.push(dir.join("wintun.dll"));
         }
     }
-    candidates.push("SourceCode/HypoMux/bin/wintun.dll".into());
-    candidates.push("D:/MyProject/Rust/HyPerNet/SourceCode/HypoMux/bin/wintun.dll".into());
+    // 开发期兜底：环境变量显式注入（不写死路径）
+    if let Ok(p) = std::env::var("HYPERNET_WINTUN_DLL") {
+        candidates.push(p.into());
+    }
 
     candidates.into_iter().find(|p| p.exists())
 }

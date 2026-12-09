@@ -62,7 +62,6 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
             bail!("{e}");
         }
     };
-
     let ip = egress::resolve_ipv4(&host, port).map_err(|e| {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
         e
@@ -96,6 +95,17 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
 
     let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
     let _ = client.flush();
+    // 进入转发前清除握手超时（MN-10）：长连接转发不能带读超时
+    let _ = client.set_read_timeout(None);
+    // MN-2：BufReader 预读（约 8KB）可能把空行之后紧跟的隧道首字节
+    // （early data / 流水线 CONNECT）读进内部缓冲——直接 relay 会让这些
+    // 字节随 BufReader 一起被丢弃，TLS 握手随机失败。缓冲里剩余的字节
+    // 属于隧道数据，先写给 upstream。
+    let buffered = reader.buffer().to_vec();
+    if !buffered.is_empty() {
+        upstream.write_all(&buffered)?;
+        eprintln!("[{peer}] 回放 HTTP 缓冲中的 {} 字节隧道数据", buffered.len());
+    }
     // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
     let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
     eprintln!(

@@ -182,12 +182,25 @@ pub async fn tunnel_start(tun2socks_path: Option<String>) -> TunnelRpc {
     }
 }
 
-/// 出口池 IfIndex：优先 HYPERNET_IF_INDEXES 环境变量，缺省 11,14（与验证一致）。
+/// 出口池 IfIndex：优先 HYPERNET_IF_INDEXES 环境变量；缺省时**动态枚举**
+/// 候选物理网卡（审查 MN-4：原硬编码 11,14 是验证机取值，绝大多数机器上
+/// 不存在）。枚举失败或无候选时返回空，由 Core 端报可读错误。
 fn tunnel_if_indices() -> Vec<u32> {
-    std::env::var("HYPERNET_IF_INDEXES")
-        .unwrap_or_else(|_| "11,14".into())
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
+    if let Ok(v) = std::env::var("HYPERNET_IF_INDEXES") {
+        let idx: Vec<u32> = v
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        if !idx.is_empty() {
+            return idx;
+        }
+    }
+    hypernet_nics::enumerate_adapters()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.is_candidate() && !a.looks_virtual)
+        .take(3)
+        .map(|a| a.if_index)
         .collect()
 }
 

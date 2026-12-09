@@ -162,7 +162,13 @@ impl PipeInstance {
     }
 
     /// 读一行（\n 结尾，自动去掉 \r）。EOF 返回 None。
+    ///
+    /// 行长上限为协议约定的 [`hypernet_protocol::MAX_MESSAGE_BYTES`]（审查 MN-3）：
+    /// 管道缓冲只有 64KiB，此前"单帧超长"在缓冲填满时才触发，与协议声明的
+    /// 1MiB 上限不一致——按 1MiB 构造请求的客户端会被意外断开。超限时返回
+    /// 明确错误，由会话层转成协议错误响应。
     pub fn read_line(&mut self) -> io::Result<Option<String>> {
+        let max_line = hypernet_protocol::MAX_MESSAGE_BYTES;
         loop {
             // 缓冲区里已有换行？
             if let Some(idx) = self.read_buf[self.read_pos..self.read_len]
@@ -176,6 +182,15 @@ impl PipeInstance {
                     line.pop();
                 }
                 return Ok(Some(line));
+            }
+
+            if self.read_pos > self.read_len
+                || self.read_len - self.read_pos >= max_line
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("单帧超过协议上限 {max_line} 字节"),
+                ));
             }
 
             // 剩余数据前移，腾出空间

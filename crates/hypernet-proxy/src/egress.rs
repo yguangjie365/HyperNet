@@ -278,17 +278,24 @@ mod capacity_tests {
 /// 每读到一段就回调 `on_bytes`（流式记账）——吞吐窗口的语义依赖这个：
 /// 若等连接结束才一次性记账，长连接的全部字节会堆在结束那一秒的桶里，
 /// 窗口吞吐变成"结束瞬间假峰值 + 其余时间 0"，容量估计完全失真。
+///
+/// 读尽（FIN）后对 dst 执行 `shutdown(Write)` 传播半关闭（审查 MJ-1）：
+/// 客户端先关闭时，上游收到 FIN 才会关闭 keep-alive 连接——否则
+/// `u_read` 无超时阻塞，relay 永不返回，泄漏线程/socket/busy 计数。
 fn pump(
     src: &mut TcpStream,
     dst: &mut TcpStream,
     on_bytes: &(dyn Fn(u64) + Send + Sync),
 ) -> std::io::Result<u64> {
     use std::io::{Read, Write};
+    use std::net::Shutdown;
     let mut buf = [0u8; 32 * 1024];
     let mut total = 0u64;
     loop {
         let n = src.read(&mut buf)?;
         if n == 0 {
+            // src 读尽：向 dst 传播 FIN（写缓冲会被 flush）
+            let _ = dst.shutdown(Shutdown::Write);
             break;
         }
         dst.write_all(&buf[..n])?;

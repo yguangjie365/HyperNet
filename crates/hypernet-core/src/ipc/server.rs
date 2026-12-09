@@ -217,11 +217,48 @@ fn dispatch(
                     )
                 }
             };
+            // 参数校验（审查 MJ-6）：这些值最终会变成系统路由与网卡配置，
+            // Core 以 LocalSystem 运行，参数即权限。
             if params.if_indices.is_empty() {
                 return proto::Response::err(
                     req.id.clone(),
                     proto::errors::INVALID_REQUEST,
                     "if_indices 不能为空",
+                );
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                if params.if_indices.iter().any(|i| !seen.insert(*i)) {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_REQUEST,
+                        "if_indices 存在重复项（重复出口会使调度权重失真）",
+                    );
+                }
+            }
+            if params.proxy_port == 0 {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_REQUEST,
+                    "proxy_port 不能为 0",
+                );
+            }
+            if params.tun_name.is_empty() || params.tun_name.len() > 32 {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_REQUEST,
+                    "tun_name 必须为 1~32 字符",
+                );
+            }
+            if !params
+                .tun_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ')
+            {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_REQUEST,
+                    "tun_name 只允许字母/数字/连字符/下划线/空格",
                 );
             }
             let tun_ip: std::net::Ipv4Addr = match params.tun_ip.parse() {

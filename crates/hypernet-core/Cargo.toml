@@ -18,3 +18,5 @@ hypernet-proxy = { path = "../hypernet-proxy" }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+# CR-2：Job Object 兜底（KILL_ON_JOB_CLOSE），Core 被强杀时内核终止 tun2socks
+windows-sys = { version = "0.52", features = ["Win32_System_JobObjects", "Win32_Foundation"] }

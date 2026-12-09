@@ -192,6 +192,8 @@ fn do_connect(
         _ => reply(client, REP_SUCCESS)?,
     }
 
+    // 进入转发前清除握手超时（MN-10）：长连接转发不能带读超时
+    let _ = client.set_read_timeout(None);
     // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
     let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
     eprintln!(
@@ -213,6 +215,11 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
         .bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
         .context("UDP 入口 bind 失败")?;
     front.set_read_timeout(Some(Duration::from_millis(500)))?;
+    // CR-1：控制连接必须有读超时。UDP 会话期间客户端通常不再发数据，
+    // 空闲检测用的 client_is_closed→peek 若在阻塞 socket 上执行会永久挂起，
+    // 主循环回不到 recv_from —— UDP 转发在首次空闲 500ms 后整体停摆
+    //（DNS/QUIC 全挂）。超时即视为"控制连接仍存活"。
+    client.set_read_timeout(Some(Duration::from_millis(500)))?;
     let front_port = egress::local_port(&front)?;
 
     reply_with_bnd(client, REP_SUCCESS, Ipv4Addr::LOCALHOST, front_port)?;
@@ -331,9 +338,23 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
 }
 
 /// 控制连接是否已被对端关闭。
+///
+/// 前置条件：`client` 已设置读超时（CR-1）。超时错误 = 控制连接仍存活
+/// （UDP 会话期间客户端不再发数据是常态）；EOF（Ok(0)）= 对端已关闭，
+/// SOCKS5 规定此时结束 UDP 会话。
 fn client_is_closed(client: &TcpStream) -> bool {
     let mut probe = [0u8; 1];
-    matches!(client.peek(&mut probe), Ok(0))
+    match client.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            false
+        }
+        Err(_) => true, // 连接出错视为关闭，结束会话
+    }
 }
 
 /// 解析 SOCKS5 UDP 报文：`RSV(2) FRAG(1) ATYP(1) DST.ADDR DST.PORT DATA`。

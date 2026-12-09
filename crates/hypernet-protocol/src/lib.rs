@@ -13,8 +13,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 命名管道路径。
 pub const CORE_PIPE_PATH: &str = r"\\.\pipe\hypernet-core";
 
-/// JSONL 单帧最大字节数（1 MiB）。
-pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// JSONL 单帧最大字节数（64 KiB）。
+///
+/// 与管道读取缓冲一致（审查 MN-3）：此前声明 1 MiB，但管道缓冲只有
+/// 64 KiB，缓冲填满即报"单帧超长"——按 1 MiB 构造请求的客户端会被
+/// 意外断开。RPC 消息是 JSON（实际几十 KB 量级），64 KiB 足够；
+/// 服务端按此常量强制执行。
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// 客户端类型。权限以服务端进程身份校验为准，此字段仅作声明。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

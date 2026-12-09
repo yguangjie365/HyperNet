@@ -15,7 +15,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Root = "D:\MyProject\Rust\HyPerNet"
+# 注意：$Root 默认值来自 param，此处不再重复赋值覆盖（审查 MN-7）
 
 # 服务跑在 LocalSystem 下，%USERPROFILE% 指向 systemprofile，
 # 所以必须显式把用户目录里的 tun2socks 路径传给 --tunnel-start。
