@@ -121,5 +121,11 @@
 - **渲染策略**：手写 `h()` 渲染函数 + 视图 `update()` 局部更新，每秒只重绘当前可见视图，图表仅更新 path 的 `d`（不重建 DOM，无闪烁、不丢滚动位置）。
 - **构建结果**：`tsc --noEmit` 通过；`vite build` 产物 CSS 27.8 KB / JS 47.1 KB（gzip 5.5 + 15.7 KB）；`cargo check -p hypernet-app` 通过。
 - **环境适配**：crates.io 官方源在本机超时，改用阿里云 sparse 镜像（用户级 `~/.cargo/config.toml`，不入仓库）；生成 `icons/icon.ico`（7 个尺寸，tauri-build 生成 Windows 资源必需）。
-- git 提交：（见下）。
+- **四个关键问题（均由实测暴露）**：
+  1. WebView2 沙箱在本机初始化失败（WebView 已创建、`on_page_load` 不触发、整窗纯白）。加 `--no-sandbox` 后正常；此前误判为 GPU 合成问题，实测该参数才是根因。
+  2. `dist` 用绝对路径 `/assets/` 在 Tauri 协议下 404（白屏且无样式）→ vite `base: './'`。
+  3. 虚拟网卡（Hyper-V vEthernet）被误选为聚合链路 → `adaptersToLinks` 增加虚拟网卡过滤，物理优先。
+  4. 前端产物变更不触发 Rust 重编（改 UI 看不到效果）→ `build.rs` 加 `rerun-if-changed=ui/dist`。
+- **开发流程**：debug 构建走 `devUrl`，需先起 vite(1420) 或用 tauri CLI；直接 `cargo run` 得到空白窗口。交付验证用 `cargo build --release`（加载嵌入资源）。
+- git 提交：b90e204。
 
