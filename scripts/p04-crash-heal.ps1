@@ -1,4 +1,4 @@
-# 崩溃自愈验证：人为终止 tun2socks，验证 Core 监控线程自动回滚。
+﻿# 崩溃自愈验证：人为终止 tun2socks，验证 Core 监控线程自动回滚。
 #
 # 需要管理员（服务模式下杀子进程）。
 # 前置：HyperNetCore 服务 RUNNING，tun2socks.exe 路径默认 %USERPROFILE%\go\bin。
@@ -19,7 +19,21 @@ $Root = "D:\MyProject\Rust\HyPerNet"
 
 # 服务跑在 LocalSystem 下，%USERPROFILE% 指向 systemprofile，
 # 所以必须显式把用户目录里的 tun2socks 路径传给 --tunnel-start。
-if (-not $Tun2socks) { $Tun2socks = Join-Path $env:USERPROFILE "go\bin\tun2socks.exe" }
+# 另外提权会话可能丢失原用户环境变量（USERPROFILE 为空或指向管理员
+# 账号），所以除了默认位置还要按 C:\Users\*\go\bin 兜底搜索。
+if (-not $Tun2socks) {
+    $candidates = @()
+    if ($env:USERPROFILE) {
+        $candidates += (Join-Path $env:USERPROFILE "go\bin\tun2socks.exe")
+    }
+    $candidates += (Get-ChildItem "C:\Users\*\go\bin\tun2socks.exe" -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty FullName)
+    $Tun2socks = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+}
+if (-not $Tun2socks) {
+    Write-Host "找不到 tun2socks.exe：请用 -Tun2socks <路径> 显式指定" -ForegroundColor Red
+    exit 2
+}
 if (-not (Test-Path $Tun2socks)) {
     Write-Host "MISSING: $Tun2socks" -ForegroundColor Red
     exit 2
