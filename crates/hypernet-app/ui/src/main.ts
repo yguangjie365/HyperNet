@@ -41,8 +41,9 @@ async function loadLinks(): Promise<Link[]> {
 async function boot(): Promise<void> {
   const tauri = isTauri()
   const links = await loadLinks()
-  // Tauri 模式下先显示「未运行」，由探测结果决定；浏览器预览保留演示值
-  app.init(links, !tauri)
+  // Tauri 模式下先显示「未运行」，由探测结果决定；浏览器预览保留演示值。
+  // tauri 标志同时驱动数据源的周期性网卡重枚举（连接热点/插拔网线后 UI 自动更新）
+  app.init(links, !tauri, tauri)
 
   const views: View[] = [
     createOverview(),

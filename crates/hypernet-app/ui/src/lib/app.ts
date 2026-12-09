@@ -53,8 +53,8 @@ class AppState {
     return this._resolved
   }
 
-  init(links: Link[], coreAvailable = true): void {
-    this._source = createDataSource(links, coreAvailable)
+  init(links: Link[], coreAvailable = true, tauri = false): void {
+    this._source = createDataSource(links, coreAvailable, tauri)
     this._snapshot = this._source.snapshot()
 
     this._source.subscribe((s) => {

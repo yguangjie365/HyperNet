@@ -74,6 +74,47 @@ export interface CoreStatusProbe {
 const MB = 1024 * 1024
 const GB = 1024 * MB
 
+/**
+ * 合并重枚举结果（用户反馈：连接手机热点后 UI 看不到新网卡）。
+ *
+ * UI 原先只在启动时枚举一次网卡——连接热点发生在启动之后，界面就永远
+ * 看不到。合并规则：同 ifIndex 继承链路 id 与用户态（enabled/weight/累计
+ * 流量/速率），实时字段（名称/IP/描述/Up）以最新枚举为准；新网卡分配
+ * 空闲 slot（a/b/c），消失的网卡自然移除。
+ */
+function mergeLinks(old: Link[], fresh: Link[]): Link[] {
+  const out: Link[] = []
+  const usedIds = new Set<LinkId>()
+  for (const f of fresh) {
+    const prev = old.find((o) => o.ifIndex === f.ifIndex)
+    if (prev && !usedIds.has(prev.id)) {
+      usedIds.add(prev.id)
+      out.push({
+        ...f,
+        id: prev.id,
+        enabled: prev.enabled,
+        weight: prev.weight,
+        totalBytes: prev.totalBytes,
+        speed: prev.speed,
+        latencyMs: prev.latencyMs,
+        lossPct: prev.lossPct,
+      })
+    } else {
+      out.push({ ...f, id: '' as LinkId }) // 占位，第二遍分配 slot
+    }
+  }
+  const free = (['a', 'b', 'c'] as LinkId[]).filter((s) => !usedIds.has(s))
+  let i = 0
+  for (const l of out) {
+    if ((l.id as string) === '') {
+      l.id = free[i] ?? 'c'
+      usedIds.add(l.id)
+      i++
+    }
+  }
+  return out
+}
+
 /** 演示/降级用的两条链路（真实网卡不可用时）。 */
 export function demoLinks(): Link[] {
   return [
@@ -170,8 +211,14 @@ class MockSource implements DataSource {
   private listeners = new Set<(s: Snapshot) => void>()
   private download: DownloadTask
   private elapsed = 0
+  /** 网卡重枚举节流：每 5s 一次（tick 1s × 5） */
+  private refreshCountdown = 5
+  /** 防止上一次异步枚举未完成时重复触发 */
+  private refreshing = false
+  /** 当前是否运行在 Tauri 环境（浏览器预览不重枚举） */
+  private tauri: boolean
 
-  constructor(links: Link[], coreAvailable: boolean) {
+  constructor(links: Link[], coreAvailable: boolean, tauri = false) {
     const chunks = buildChunks(0.58, 14, ['a', 'b'])
 
     this.download = {
@@ -222,6 +269,7 @@ class MockSource implements DataSource {
     const enabled = links.filter((l) => l.enabled && l.up)
     const total = enabled.reduce((s, l) => s + l.speed, 0)
 
+    this.tauri = tauri
     this.state = {
       links,
       tasks: [this.download, ...apps],
@@ -276,6 +324,15 @@ class MockSource implements DataSource {
   private tick(): void {
     const s = this.state
     this.elapsed++
+
+    // 网卡重枚举（每 5s）：连接手机热点/插拔网线后，链路列表自动更新。
+    // 异步执行，失败静默（浏览器预览 / Tauri 不可用时不打扰）。
+    this.refreshCountdown--
+    if (this.tauri && this.refreshCountdown <= 0 && !this.refreshing) {
+      this.refreshCountdown = 5
+      this.refreshing = true
+      void this.refreshAdapters()
+    }
 
     // 链路速率：向稳态基准做低通，叠加抖动，模拟真实波动
     for (const l of s.links) {
@@ -397,10 +454,42 @@ class MockSource implements DataSource {
     }
     for (const fn of this.listeners) fn(this.state)
   }
+
+  /**
+   * 重新枚举网卡并合并进链路列表（每 5s 由 tick 触发）。
+   *
+   * 枚举失败静默保留现状；枚举结果为空也保留现状（避免瞬时失败清空
+   * 整个链路面板）。合并规则见 mergeLinks。
+   */
+  private async refreshAdapters(): Promise<void> {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      const raw = await invoke<RawAdapter[]>('list_adapters')
+      const fresh = adaptersToLinks(raw ?? [])
+      if (fresh.length > 0) {
+        const merged = mergeLinks(this.state.links, fresh)
+        const changed =
+          merged.length !== this.state.links.length ||
+          merged.some((l, i) => {
+            const o = this.state.links[i]
+            return !o || o.ifIndex !== l.ifIndex || o.ipv4 !== l.ipv4 || o.up !== l.up
+          })
+        if (changed) {
+          this.state.links = merged
+          console.info('[HyPerNet] 链路列表已刷新:', merged.map((l) => `${l.name}#${l.ifIndex}`).join(', '))
+          for (const fn of this.listeners) fn(this.state)
+        }
+      }
+    } catch (e) {
+      console.warn('[HyPerNet] 网卡重枚举失败（保留现状）：', e)
+    } finally {
+      this.refreshing = false
+    }
+  }
 }
 
-export function createDataSource(links: Link[], coreAvailable = true): DataSource {
-  const src = new MockSource(links.length ? links : demoLinks(), coreAvailable)
+export function createDataSource(links: Link[], coreAvailable = true, tauri = false): DataSource {
+  const src = new MockSource(links.length ? links : demoLinks(), coreAvailable, tauri)
   src.start()
   return src
 }
