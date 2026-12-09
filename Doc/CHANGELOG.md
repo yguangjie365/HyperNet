@@ -182,3 +182,14 @@
 - **P0-1 全部验收项通过，准予进入 P0-2。**
 - git 提交：a970972。
 
+## v3.0 P0-2 虚拟网卡与路由事务（2026-12-09）
+
+- **Wintun 适配器生命周期**（`hypernet-nics/src/wintun.rs`）：三级 RAII（Api/Adapter/Session），Drop 自动释放；DLL 用 `LOAD_WITH_ALTERED_SEARCH_PATH` 防劫持；14 个导出全解析，`WintunCreateAdapter` 按 0.14 三参数签名（0.13 是四参数，按旧签名调会读错栈）。
+- **网络事务回滚**（`txn.rs`）：登记逆序 undo，未 commit 时 Drop 自动撤销；单步 panic 不阻断其余动作。
+- **接口地址与路由**（`route.rs`）：全部走 IP Helper API，不调 `netsh`/`route.exe`（`sc.exe` 被拦的前车之鉴）。用 `AddIPAddress`/`CreateIpForwardEntry`/`GetBestInterfaceEx`；**不改默认路由**，只加 `0.0.0.0/1` + `128.0.0.0/1` 两条更具体路由，删除时只删这两条。
+- **两个陷阱用单测锁定**：`MIB_IPFORWARDROW`=56B / `MIB_IFROW`=860B 的 `size_of` 断言；地址参数要求网络序内存布局（`u32::from_ne_bytes`），断言 `to_ne_bytes() == octets`。
+- **环回防御**：`/1` 路由生效时 Core 出站会被导向 TUN，靠 `IP_UNICAST_IF` 绑定物理网卡绕过；验证方式是**真连一次** `223.5.5.5:443` 而非查路由表。
+- **Ctrl+C 兜底**：`SetConsoleCtrlHandler` 在中断时删除两条 `/1` 路由，避免进程被强杀后用户断网。
+- **实测**：管理员环境 `txn` 通过——适配器创建（LUID `0x0035008000000000`）→ 回滚 → 400ms 内无残留；驱动首次创建时自动安装。非管理员 `route` 基线 IfIndex=11 读正确，创建拦在 Win32 5，路由表零改动。
+- **待执行**：`hypernet-probe-tun.exe route HyPerNet`（管理员）验证 IP/路由/环回防御四项判定。
+- 详见 `Doc/P0-2_网络闭环验证报告.md`。git 提交：f8547b7 / 5630091 / 2db297d。
