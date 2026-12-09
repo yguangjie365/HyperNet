@@ -1,0 +1,402 @@
+//! SOCKS5（RFC 1928）服务端：CONNECT + UDP ASSOCIATE。
+//!
+//! 为什么必须支持 UDP：TUN 接管默认路由后，**DNS（UDP/53）和 QUIC（UDP/443）**
+//! 也会被吞进 TUN。HTTP CONNECT 代理只能承载 TCP，会让用户"能连 IP 但打不开网站"。
+//! SOCKS5 的 UDP ASSOCIATE 能在同一条隧道里转发 UDP，一次解决 DNS 与 QUIC。
+//!
+//! 每个 UDP 会话的出口按轮询选择，且**每个出口一个独立 socket**——
+//! socket 绑定该网卡的源 IP，因此响应只会回到对应 socket，不会串包。
+
+use std::io::{Read, Write};
+use std::mem::MaybeUninit;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use socket2::{SockAddr, Socket};
+
+use crate::egress::{self, EgressPool};
+
+const VER: u8 = 0x05;
+const METHOD_NO_AUTH: u8 = 0x00;
+const METHOD_NONE: u8 = 0xFF;
+
+const CMD_CONNECT: u8 = 0x01;
+const CMD_UDP_ASSOCIATE: u8 = 0x03;
+
+const ATYP_IPV4: u8 = 0x01;
+const ATYP_DOMAIN: u8 = 0x03;
+const ATYP_IPV6: u8 = 0x04;
+
+const REP_SUCCESS: u8 = 0x00;
+const REP_GENERAL_FAILURE: u8 = 0x01;
+const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
+const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
+
+/// 处理一条 SOCKS5 连接（已确认首字节为 0x05）。
+pub fn handle(mut client: TcpStream, pool: Arc<EgressPool>) {
+    let peer = client
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "?".into());
+
+    if let Err(e) = run(&mut client, &pool, &peer) {
+        eprintln!("[{peer}] SOCKS5 结束: {e:#}");
+    }
+}
+
+fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
+    negotiate(client)?;
+
+    // ---- 请求头：VER CMD RSV ATYP ----
+    let mut head = [0u8; 4];
+    client.read_exact(&mut head).context("读取请求头失败")?;
+    if head[0] != VER {
+        bail!("请求版本号不是 5: {}", head[0]);
+    }
+    let cmd = head[1];
+    let atyp = head[3];
+
+    let (host, port) = match read_dest(client, atyp) {
+        Ok(v) => v,
+        Err(e) => {
+            reply(client, REP_ATYP_NOT_SUPPORTED)?;
+            bail!("{e}");
+        }
+    };
+
+    match cmd {
+        CMD_CONNECT => do_connect(client, pool, peer, &host, port),
+        CMD_UDP_ASSOCIATE => do_udp_associate(client, pool, peer),
+        other => {
+            reply(client, REP_CMD_NOT_SUPPORTED)?;
+            bail!("不支持的 CMD: 0x{other:02x}");
+        }
+    }
+}
+
+/// 握手：只接受"无认证"。
+fn negotiate(client: &mut TcpStream) -> Result<()> {
+    let mut head = [0u8; 2];
+    client.read_exact(&mut head).context("读取握手失败")?;
+    if head[0] != VER {
+        bail!("握手版本号不是 5: {}", head[0]);
+    }
+    let n = head[1] as usize;
+    let mut methods = vec![0u8; n];
+    client.read_exact(&mut methods).context("读取认证方法失败")?;
+
+    if methods.contains(&METHOD_NO_AUTH) {
+        client.write_all(&[VER, METHOD_NO_AUTH])?;
+        Ok(())
+    } else {
+        client.write_all(&[VER, METHOD_NONE])?;
+        bail!("客户端不支持无认证（methods={methods:?}）");
+    }
+}
+
+/// 读目标地址。返回 (host, port)，host 可能是域名（TCP 才允许）。
+fn read_dest(client: &mut TcpStream, atyp: u8) -> Result<(String, u16)> {
+    let host = match atyp {
+        ATYP_IPV4 => {
+            let mut b = [0u8; 4];
+            client.read_exact(&mut b)?;
+            Ipv4Addr::from(b).to_string()
+        }
+        ATYP_DOMAIN => {
+            let mut l = [0u8; 1];
+            client.read_exact(&mut l)?;
+            let mut b = vec![0u8; l[0] as usize];
+            client.read_exact(&mut b)?;
+            String::from_utf8(b).context("域名不是合法 UTF-8")?
+        }
+        ATYP_IPV6 => bail!("暂不支持 IPv6 目标"),
+        other => bail!("未知 ATYP: 0x{other:02x}"),
+    };
+    let mut p = [0u8; 2];
+    client.read_exact(&mut p)?;
+    Ok((host, u16::from_be_bytes(p)))
+}
+
+/// 回一个应答。`bnd` 是回给客户端的绑定地址（CONNECT 时无实际意义）。
+fn reply(client: &mut TcpStream, rep: u8) -> Result<()> {
+    reply_with_bnd(client, rep, Ipv4Addr::UNSPECIFIED, 0)
+}
+
+fn reply_with_bnd(
+    client: &mut TcpStream,
+    rep: u8,
+    ip: Ipv4Addr,
+    port: u16,
+) -> Result<()> {
+    let mut out = Vec::with_capacity(10);
+    out.extend_from_slice(&[VER, rep, 0x00, ATYP_IPV4]);
+    out.extend_from_slice(&ip.octets());
+    out.extend_from_slice(&port.to_be_bytes());
+    client.write_all(&out)?;
+    client.flush()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CONNECT
+// ---------------------------------------------------------------------------
+
+fn do_connect(
+    client: &mut TcpStream,
+    pool: &Arc<EgressPool>,
+    peer: &str,
+    host: &str,
+    port: u16,
+) -> Result<()> {
+    let ip = match egress::resolve_ipv4(host, port) {
+        Ok(v) => v,
+        Err(e) => {
+            reply(client, REP_GENERAL_FAILURE)?;
+            bail!("{e}");
+        }
+    };
+    let target = SocketAddrV4::new(ip, port);
+
+    // 选出口。连接失败时换下一个出口重试一次——多网卡场景下一条链路
+    // 暂时不可达（如 WLAN 网关抽风）不应让整个请求失败。
+    let n = pool.adapters().len();
+    let (start, _) = pool.pick();
+    let mut last_err = None;
+    let mut connected = None;
+    for attempt in 0..n {
+        let adapter = &pool.adapters()[(start + attempt) % n];
+        match pool.tcp_connect(adapter, target, Duration::from_secs(8)) {
+            Ok(s) => {
+                connected = Some((adapter, s));
+                break;
+            }
+            Err(e) => {
+                eprintln!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name);
+                last_err = Some(e);
+            }
+        }
+    }
+    let (adapter, mut upstream) = match connected {
+        Some(v) => v,
+        None => {
+            reply(client, REP_GENERAL_FAILURE)?;
+            bail!("所有出口均失败: {last_err:?}");
+        }
+    };
+
+    let local = upstream.local_addr().context("读取本地地址失败")?;
+    match local {
+        SocketAddr::V4(v4) => reply_with_bnd(client, REP_SUCCESS, *v4.ip(), v4.port())?,
+        _ => reply(client, REP_SUCCESS)?,
+    }
+
+    let bytes = egress::relay(client, &mut upstream)?;
+    eprintln!(
+        "[{peer}] SOCKS5 CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
+        adapter.name, adapter.if_index, adapter.ipv4
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// UDP ASSOCIATE
+// ---------------------------------------------------------------------------
+
+fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
+    // 客户端发来的 UDP 入口。绑回环即可——客户端就在本机（tun2socks）。
+    let front = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .context("创建 UDP 入口 socket 失败")?;
+    front
+        .bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+        .context("UDP 入口 bind 失败")?;
+    front.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let front_port = egress::local_port(&front)?;
+
+    reply_with_bnd(client, REP_SUCCESS, Ipv4Addr::LOCALHOST, front_port)?;
+    eprintln!(
+        "[{peer}] SOCKS5 UDP ASSOCIATE -> 入口 127.0.0.1:{front_port}（{} 个出口）",
+        pool.adapters().len()
+    );
+
+    // 每个出口一个 UDP socket：源 IP 不同，响应天然分流回来。
+    let mut uplinks: Vec<Socket> = Vec::with_capacity(pool.adapters().len());
+    for a in pool.adapters() {
+        let s = pool.udp_socket(a)?;
+        eprintln!("    出口 {} (IfIdx={}) UDP src={:?}", a.name, a.if_index, a.ipv4);
+        uplinks.push(s);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let client_udp: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+
+    // 每个出口一个收包线程：把响应封成 SOCKS5 UDP 报文回给客户端。
+    let readers: Vec<_> = uplinks
+        .iter()
+        .map(|s| {
+            let s = s.try_clone().expect("clone udp socket");
+            let client_udp = client_udp.clone();
+            let front = front.try_clone().expect("clone front socket");
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                // socket2 的 recv_from 要求 MaybeUninit 缓冲
+                let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); 65535];
+                while !stop.load(Ordering::Relaxed) {
+                    match s.recv_from(&mut buf) {
+                        Ok((n, from)) => {
+                            let dst = match *client_udp.lock().unwrap() {
+                                Some(a) => a,
+                                None => continue,
+                            };
+                            let from_v4 = match from.as_socket() {
+                                Some(SocketAddr::V4(v4)) => v4,
+                                _ => continue,
+                            };
+                            // SAFETY: 前 n 字节已被 recv_from 写入
+                            let data =
+                                unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
+                            let mut out = Vec::with_capacity(n + 10);
+                            out.extend_from_slice(&[0, 0, 0, ATYP_IPV4]); // RSV FRAG ATYP
+                            out.extend_from_slice(&from_v4.ip().octets());
+                            out.extend_from_slice(&from_v4.port().to_be_bytes());
+                            out.extend_from_slice(data);
+                            let _ = front.send_to(&out, &SockAddr::from(dst));
+                        }
+                        Err(_) => continue, // 超时：回到循环顶部检查 stop
+                    }
+                }
+            })
+        })
+        .collect();
+
+    // 主循环：客户端 -> 出口。
+    let mut sent: Vec<usize> = vec![0; pool.adapters().len()];
+    let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); 65535];
+    loop {
+        match front.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if let Some(a) = from.as_socket() {
+                    *client_udp.lock().unwrap() = Some(a);
+                }
+                // SAFETY: 前 n 字节已被 recv_from 写入
+                let data = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
+                match parse_udp_packet(data) {
+                    Ok((ip, port, payload)) => {
+                        let (idx, adapter) = pool.pick();
+                        let dst = SocketAddr::V4(SocketAddrV4::new(ip, port));
+                        match uplinks[idx].send_to(payload, &SockAddr::from(dst)) {
+                            Ok(_) => sent[idx] += 1,
+                            Err(e) => {
+                                eprintln!("[{peer}] UDP 发送 {dst} 经 {} 失败: {e}", adapter.name)
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("[{peer}] UDP 报文无效: {e}"),
+                }
+            }
+            Err(_) => {
+                // 超时：检查控制连接是否还活着。SOCKS5 规定 TCP 连接结束时
+                // 关联的 UDP 会话也要结束。
+                if client_is_closed(client) {
+                    break;
+                }
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        let _ = r.join();
+    }
+    let dist: Vec<String> = pool
+        .adapters()
+        .iter()
+        .zip(sent.iter())
+        .map(|(a, n)| format!("{}={n}", a.name))
+        .collect();
+    eprintln!(
+        "[{peer}] UDP ASSOCIATE 结束，共转发 {} 包（{}）",
+        sent.iter().sum::<usize>(),
+        dist.join(" ")
+    );
+    Ok(())
+}
+
+/// 控制连接是否已被对端关闭。
+fn client_is_closed(client: &TcpStream) -> bool {
+    let mut probe = [0u8; 1];
+    matches!(client.peek(&mut probe), Ok(0))
+}
+
+/// 解析 SOCKS5 UDP 报文：`RSV(2) FRAG(1) ATYP(1) DST.ADDR DST.PORT DATA`。
+///
+/// 域名形式在这里**故意拒绝**：UDP 路径若去解析域名，DNS 查询本身又是 UDP，
+/// 会绕回自己形成递归。
+fn parse_udp_packet(buf: &[u8]) -> Result<(Ipv4Addr, u16, &[u8])> {
+    if buf.len() < 4 {
+        bail!("报文过短 ({} 字节)", buf.len());
+    }
+    if buf[2] != 0 {
+        bail!("不支持分片 (FRAG={})", buf[2]);
+    }
+    let atyp = buf[3];
+    let mut off = 4usize;
+    let ip = match atyp {
+        ATYP_IPV4 => {
+            if buf.len() < off + 4 {
+                bail!("IPv4 地址不完整");
+            }
+            let ip = Ipv4Addr::new(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
+            off += 4;
+            ip
+        }
+        ATYP_DOMAIN => bail!("UDP 路径不支持域名目标（会与 DNS 递归）"),
+        ATYP_IPV6 => bail!("暂不支持 IPv6"),
+        other => bail!("未知 ATYP: 0x{other:02x}"),
+    };
+    if buf.len() < off + 2 {
+        bail!("端口不完整");
+    }
+    let port = u16::from_be_bytes([buf[off], buf[off + 1]]);
+    off += 2;
+    Ok((ip, port, &buf[off..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_udp_ipv4() {
+        // RSV(2)=0 FRAG=0 ATYP=1 1.1.1.1:53 "hello"
+        let mut p = vec![0, 0, 0, ATYP_IPV4, 1, 1, 1, 1, 0, 53];
+        p.extend_from_slice(b"hello");
+        let (ip, port, data) = parse_udp_packet(&p).unwrap();
+        assert_eq!(ip, Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(port, 53);
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn reject_fragmented() {
+        let p = vec![0, 0, 1, ATYP_IPV4, 1, 1, 1, 1, 0, 53];
+        assert!(parse_udp_packet(&p).is_err());
+    }
+
+    #[test]
+    fn reject_domain_target() {
+        // ATYP=3 会让 UDP 路径递归到 DNS，必须显式拒绝
+        let mut p = vec![0, 0, 0, ATYP_DOMAIN, 3];
+        p.extend_from_slice(b"aaa");
+        p.extend_from_slice(&[0, 53]);
+        assert!(parse_udp_packet(&p).is_err());
+    }
+
+    #[test]
+    fn reject_truncated() {
+        assert!(parse_udp_packet(&[0, 0, 0, ATYP_IPV4, 1, 1]).is_err());
+        assert!(parse_udp_packet(&[0, 0]).is_err());
+    }
+}

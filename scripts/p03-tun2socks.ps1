@@ -55,29 +55,17 @@ foreach ($l in @($logTun, $logProxy, $logT2s, "$logTun.err", "$logProxy.err", "$
 }
 
 # ---------------- probe target ----------------
-Say "0/6 resolve probe target BEFORE touching the network"
-# HTTP echo service returning the caller's public IP as plain text.
-# Once /1 routes are up, DNS goes through the TUN too and an HTTP proxy cannot
-# carry UDP/53 -- so resolve now and pin with --resolve.
+Say "0/6 probe target and baseline"
+# IMPORTANT: no --resolve this time. DNS must actually work through the tunnel
+# (UDP/53 -> tun2socks -> SOCKS5 UDP ASSOCIATE -> upstream DNS). If DNS is broken
+# every round fails with "could not resolve host", which is exactly what we want
+# to surface -- HTTP CONNECT alone could never carry it.
 $probeHost = "ip.3322.net"
-try {
-    $probeIp = ([System.Net.Dns]::GetHostAddresses($probeHost) |
-        Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
-        Select-Object -First 1).IPAddressToString
-} catch { $probeIp = $null }
-if (-not $probeIp) {
-    $probeHost = "httpbin.org"
-    try {
-        $probeIp = ([System.Net.Dns]::GetHostAddresses($probeHost) |
-            Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
-            Select-Object -First 1).IPAddressToString
-    } catch { Bad "cannot resolve any probe target"; exit 2 }
-}
-Write-Host "  $probeHost -> $probeIp"
-$probeUrl = "http://$probeHost"
+$probeUrl = "http://$probeHost/"
 # --noproxy "*": a stray HTTP_PROXY would tunnel curl away from the TUN entirely
-$curlBase = @("-s", "--noproxy", "*", "--max-time", "10",
-              "--resolve", "${probeHost}:80:${probeIp}", "$probeUrl/")
+$curlBase = @("-s", "--noproxy", "*", "--max-time", "14", "$probeUrl")
+
+ipconfig /flushdns 2>$null | Out-Null
 
 # baseline: retry a couple of times, the first TCP handshake after idle can stall
 $direct = $null
@@ -86,7 +74,7 @@ for ($i = 0; $i -lt 3; $i++) {
     if ($direct) { break }
     Start-Sleep -Milliseconds 800
 }
-Write-Host "  direct egress IP: $direct"
+Write-Host "  baseline (direct, DNS via system): $direct"
 
 # ---------------- 1. proxy ----------------
 Say "1/6 start proxy :$ProxyPort  egress pool = $IfIndexes"
@@ -105,9 +93,12 @@ Ok "proxy pid=$($proxy.Id)"
 # On Windows the "tun" driver delegates to wireguard-go's tun.CreateTUN, which
 # is backed by wintun.dll. So the scheme is tun://, NOT wintun://
 # (wintun:// fails with "unsupported driver: wintun").
+#
+# Upstream is socks5:// (not http://): only SOCKS5 carries UDP ASSOCIATE, and UDP
+# is what DNS and QUIC need. The local proxy speaks both on the same port.
 Say "2/6 start tun2socks (creates the adapter and owns the session)"
 $t2s = Start-Process -FilePath $Tun2socks `
-    -ArgumentList @("--device", "tun://$TunName", "--proxy", "http://127.0.0.1:$ProxyPort", "--loglevel", "info") `
+    -ArgumentList @("--device", "tun://$TunName", "--proxy", "socks5://127.0.0.1:$ProxyPort", "--loglevel", "info") `
     -PassThru -WindowStyle Hidden -RedirectStandardOutput $logT2s -RedirectStandardError "$logT2s.err"
 Start-Sleep -Seconds 4
 if ($t2s.HasExited) {
@@ -168,7 +159,10 @@ Ok "routes up after ~$([math]::Round(($i+1)*0.5,1))s"
 Get-Content $logTun -Encoding UTF8 | Where-Object { $_ -match 'IP 已配置|DAD|路由已添加|路由生效|接口' } | ForEach-Object { Write-Host "   $_" }
 
 # ---------------- 5. verify ----------------
-Say "5/6 request through TUN ($Rounds rounds, IP pinned so DNS is not involved)"
+Say "5/6 request through TUN ($Rounds rounds; DNS must resolve inside the tunnel)"
+# Drop the entry cached during baseline so the lookup really happens now,
+# i.e. goes UDP -> TUN -> tun2socks -> SOCKS5 UDP ASSOCIATE -> upstream DNS.
+ipconfig /flushdns 2>$null | Out-Null
 $seen = @()
 for ($r = 1; $r -le $Rounds; $r++) {
     $out = (& curl.exe @curlBase 2>$null | Select-Object -First 1)
@@ -177,7 +171,7 @@ for ($r = 1; $r -le $Rounds; $r++) {
         $seen += $ip
         Write-Host ("  round {0}: {1}" -f $r, $ip)
     } else {
-        Write-Host ("  round {0}: FAILED" -f $r) -ForegroundColor Yellow
+        Write-Host ("  round {0}: FAILED (DNS or transport)" -f $r) -ForegroundColor Yellow
     }
 }
 
