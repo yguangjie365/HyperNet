@@ -174,3 +174,83 @@ pub fn request_shutdown(pipe_path: &str) -> Result<()> {
     println!("[OK] 已请求 Core 退出");
     Ok(())
 }
+
+/// 通用 RPC 调用：握手一次，然后执行指定方法。
+fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_path)
+        .with_context(|| format!("无法连接管道 {pipe_path}（Core 是否在运行？）"))?;
+    let mut writer = file.try_clone()?;
+    let mut reader = BufReader::new(file);
+
+    send(
+        &mut writer,
+        &proto::Request {
+            id: "1".into(),
+            method: proto::methods::ENGINE_HELLO.into(),
+            params: serde_json::to_value(proto::HelloParams {
+                protocol: proto::PROTOCOL_VERSION,
+                client: proto::ClientType::Ui,
+                client_version: env!("CARGO_PKG_VERSION").into(),
+            })?,
+        },
+    )?;
+    let hello = recv(&mut reader)?;
+    if let Some(e) = &hello.error {
+        return Err(anyhow!("握手失败: {} {}", e.code, e.message));
+    }
+
+    send(
+        &mut writer,
+        &proto::Request {
+            id: "2".into(),
+            method: method.into(),
+            params,
+        },
+    )?;
+    let resp = recv(&mut reader)?;
+    if let Some(e) = &resp.error {
+        return Err(anyhow!("{} 失败: {} {}", method, e.code, e.message));
+    }
+    Ok(resp.result.unwrap_or(serde_json::Value::Null))
+}
+
+/// 默认测试参数：名称/地址与 P0-2/P0-3 验证一致。
+fn default_tunnel_params(tun2socks: Option<String>) -> serde_json::Value {
+    let if_indices: Vec<u32> = std::env::var("HYPERNET_IF_INDEXES")
+        .unwrap_or_else(|_| "11,14".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    serde_json::json!({
+        "tun_name": "HyPerNet",
+        "tun_ip": "10.99.0.1",
+        "if_indices": if_indices,
+        "proxy_port": 8080,
+        "tun2socks_path": tun2socks,
+    })
+}
+
+/// `--tunnel-start [tun2socks路径]`：启动数据面并打印状态。
+pub fn tunnel_start(pipe_path: &str, tun2socks: Option<String>) -> Result<()> {
+    println!("正在启动数据面（等适配器 + DAD，约 5~8 秒）…");
+    let r = rpc_call(pipe_path, proto::methods::TUNNEL_START, default_tunnel_params(tun2socks))?;
+    println!("[OK] {}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
+/// `--tunnel-stop`：停止数据面。
+pub fn tunnel_stop(pipe_path: &str) -> Result<()> {
+    let r = rpc_call(pipe_path, proto::methods::TUNNEL_STOP, serde_json::Value::Null)?;
+    println!("[OK] {}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
+/// `--tunnel-status`：查询数据面状态。
+pub fn tunnel_status(pipe_path: &str) -> Result<()> {
+    let r = rpc_call(pipe_path, proto::methods::TUNNEL_STATUS, serde_json::Value::Null)?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}

@@ -104,6 +104,17 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     ));
 }
 
+fn tunnel_status_result(st: &crate::tunnel::TunnelStatus) -> proto::TunnelStatusResult {
+    proto::TunnelStatusResult {
+        running: st.running,
+        tun_name: st.tun_name.clone(),
+        if_index: st.if_index,
+        tun2socks_pid: st.tun2socks_pid,
+        proxy_port: st.proxy_port,
+        error: st.error.clone(),
+    }
+}
+
 fn dispatch(
     req: &proto::Request,
     state: &Arc<CoreState>,
@@ -191,6 +202,76 @@ fn dispatch(
                 adapters,
             };
             proto::Response::ok(req.id.clone(), serde_json::to_value(result).unwrap_or_default())
+        }
+
+        TUNNEL_START => {
+            let params: proto::TunnelStartParams = match serde_json::from_value(req.params.clone())
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_REQUEST,
+                        format!("tunnel.start 参数无效: {e}"),
+                    )
+                }
+            };
+            if params.if_indices.is_empty() {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_REQUEST,
+                    "if_indices 不能为空",
+                );
+            }
+            let tun_ip: std::net::Ipv4Addr = match params.tun_ip.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_REQUEST,
+                        format!("tun_ip 无效: {}", params.tun_ip),
+                    )
+                }
+            };
+            let cfg = crate::tunnel::TunnelConfig {
+                tun_name: params.tun_name.clone(),
+                tun_ip,
+                if_indices: params.if_indices.clone(),
+                proxy_port: params.proxy_port,
+                tun2socks_path: params.tun2socks_path.clone(),
+            };
+            logging::info(format!(
+                "engine.tunnel.start tun={} ip={} 出口={:?}",
+                cfg.tun_name, cfg.tun_ip, cfg.if_indices
+            ));
+            // 注意：这是耗时操作（等适配器 + DAD 约 4~6s），客户端超时要给足
+            match state.tunnel.start(&cfg) {
+                Ok(st) => proto::Response::ok(
+                    req.id.clone(),
+                    serde_json::to_value(tunnel_status_result(&st)).unwrap_or_default(),
+                ),
+                Err(e) => proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INTERNAL,
+                    format!("{e:#}"),
+                ),
+            }
+        }
+
+        TUNNEL_STOP => match state.tunnel.stop() {
+            Ok(st) => proto::Response::ok(
+                req.id.clone(),
+                serde_json::to_value(tunnel_status_result(&st)).unwrap_or_default(),
+            ),
+            Err(e) => proto::Response::err(req.id.clone(), proto::errors::INTERNAL, format!("{e:#}")),
+        },
+
+        TUNNEL_STATUS => {
+            let st = state.tunnel.status();
+            proto::Response::ok(
+                req.id.clone(),
+                serde_json::to_value(tunnel_status_result(&st)).unwrap_or_default(),
+            )
         }
 
         ENGINE_SHUTDOWN => {

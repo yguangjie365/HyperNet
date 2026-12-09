@@ -5,6 +5,8 @@ use std::time::Instant;
 
 pub struct CoreState {
     pub started_at: Instant,
+    /// 数据面（tun2socks + TUN 网络配置）生命周期管理器。
+    pub tunnel: crate::tunnel::TunnelManager,
     /// "service"（由 SCM 启动）或 "console"（前台调试）
     pub mode: &'static str,
     pub sessions: AtomicUsize,
@@ -17,6 +19,7 @@ impl CoreState {
     pub fn new(mode: &'static str) -> Self {
         Self {
             started_at: Instant::now(),
+            tunnel: crate::tunnel::TunnelManager::new(),
             mode,
             sessions: AtomicUsize::new(0),
             requests: AtomicU64::new(0),

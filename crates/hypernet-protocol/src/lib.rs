@@ -38,17 +38,18 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// 当前版本（P0）：仅 IPv4 聚合，无下载接管、无 UDP/ICMP 聚合。
+    /// 当前版本（P0 收口）：IPv4 聚合 + TUN 入口 + UDP 转发均已实测；
+    /// 下载接管与 ICMP 聚合尚未实现。
     pub fn p0_baseline() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
             ipv4_aggregation: true,
             ipv6_aggregation: false,
-            udp: false,
+            udp: true,
             icmp: false,
             download_takeover: false,
-            proxy_entry: false,
-            tun_entry: false,
+            proxy_entry: true,
+            tun_entry: true,
         }
     }
 }
@@ -71,6 +72,13 @@ pub mod methods {
     pub const ENGINE_STATUS: &str = "engine.status";
     /// 请求服务端退出。**仅控制台模式可用**，服务模式下由 SCM 控制生命周期。
     pub const ENGINE_SHUTDOWN: &str = "engine.shutdown";
+
+    /// 启动数据面（tun2socks + TUN 网络配置 + 内置代理）。
+    pub const TUNNEL_START: &str = "engine.tunnel.start";
+    /// 停止数据面（先回滚网络，再终止 tun2socks）。
+    pub const TUNNEL_STOP: &str = "engine.tunnel.stop";
+    /// 查询数据面状态。
+    pub const TUNNEL_STATUS: &str = "engine.tunnel.status";
 }
 
 /// 错误码常量。
@@ -157,6 +165,34 @@ pub struct HelloResult {
     pub server_version: String,
     /// 服务运行模式："service" 或 "console"。
     pub mode: String,
+}
+
+/// `engine.tunnel.start` 参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelStartParams {
+    /// Wintun 适配器名（tun2socks 创建，控制面按名字接管）。
+    pub tun_name: String,
+    /// TUN 的 IPv4（如 "10.99.0.1"，配 /24）。
+    pub tun_ip: String,
+    /// 出口池（物理网卡 IfIndex 列表）。
+    pub if_indices: Vec<u32>,
+    /// 内置代理监听端口（SOCKS5/HTTP 同端口自动识别）。
+    pub proxy_port: u16,
+    /// 可选：显式指定 tun2socks 路径；缺省查 HYPERNET_TUN2SOCKS 或
+    /// `%USERPROFILE%\go\bin\tun2socks.exe`。
+    #[serde(default)]
+    pub tun2socks_path: Option<String>,
+}
+
+/// `engine.tunnel.status` 结果（start/stop 也返回同一结构）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelStatusResult {
+    pub running: bool,
+    pub tun_name: String,
+    pub if_index: Option<u32>,
+    pub tun2socks_pid: Option<u32>,
+    pub proxy_port: Option<u16>,
+    pub error: Option<String>,
 }
 
 /// `engine.status` 结果。

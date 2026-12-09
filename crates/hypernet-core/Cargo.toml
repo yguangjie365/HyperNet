@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 hypernet-protocol = { path = "../hypernet-protocol" }
 hypernet-nics = { path = "../hypernet-nics" }
+hypernet-proxy = { path = "../hypernet-proxy" }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

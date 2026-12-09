@@ -1402,6 +1402,7 @@ dependencies = [
  "anyhow",
  "hypernet-nics",
  "hypernet-protocol",
+ "hypernet-proxy",
  "serde",
  "serde_json",
  "windows-service",
@@ -1445,11 +1446,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypernet-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hypernet-nics",
+ "socket2 0.5.10",
+]
+
+[[package]]
 name = "hypernet-proxy-probe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "hypernet-nics",
+ "hypernet-proxy",
  "socket2 0.5.10",
 ]
 

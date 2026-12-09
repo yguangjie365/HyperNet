@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/hypernet-protocol",
     "crates/hypernet-nics",
+    "crates/hypernet-proxy",
     "crates/hypernet-core",
     "crates/hypernet-app",
     "crates/hypernet-probe-egress",
@@ -24,6 +25,7 @@ clap = { version = "4", features = ["derive"] }
 socket2 = { version = "0.5", features = ["all"] }
 
 hypernet-nics = { path = "crates/hypernet-nics" }
+hypernet-proxy = { path = "crates/hypernet-proxy" }
 
 # 说明（P0-0 阶段）：thiserror / windows / hypernet-protocol 三个 workspace 依赖
 # 当前无成员 crate 引用，已从清单移除以消除 unused-dependency lint。

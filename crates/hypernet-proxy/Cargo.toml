@@ -1,0 +1,11 @@
+[package]
+name = "hypernet-proxy"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+socket2.workspace = true
+hypernet-nics.workspace = true

@@ -1,0 +1,477 @@
+//! 数据面生命周期托管：tun2socks 子进程 + TUN 网络配置 + 崩溃监控。
+//!
+//! 所有权分工（P0-3 结论）：
+//! - **tun2socks**（Go 独立进程）：创建 Wintun 适配器、独占 session、读包
+//! - **Core**（本进程）：内置 SOCKS5 出口分流代理；为适配器配 IP/`/1` 路由；监控子进程
+//!
+//! ## 崩溃安全（本模块存在的理由）
+//!
+//! tun2socks 意外退出时，适配器随之销毁——如果 `/1` 路由还指着它，
+//! 全机流量会被导向一个不存在的接口，**用户立刻断网**。
+//! 监控线程每秒轮询子进程，检测到异常退出立即回滚 IP 与路由。
+//!
+//! ## 停止顺序（P0-3 教训）
+//!
+//! 必须**先回滚网络配置、再杀 tun2socks**。反过来适配器先消失，
+//! 删除路由时内核已经没有这个接口，只能靠系统自愈（不可靠）。
+
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use hypernet_nics::{route, route2};
+use hypernet_proxy::EgressPool;
+
+use crate::logging;
+
+/// 数据面配置（来自 RPC `engine.tunnel.start` 的参数）。
+pub struct TunnelConfig {
+    pub tun_name: String,
+    pub tun_ip: Ipv4Addr,
+    pub if_indices: Vec<u32>,
+    pub proxy_port: u16,
+    /// 显式指定 tun2socks 路径；缺省依次查 `HYPERNET_TUN2SOCKS` 环境变量
+    /// 与 `%USERPROFILE%\go\bin\tun2socks.exe`。
+    pub tun2socks_path: Option<String>,
+}
+
+/// 数据面运行状态快照（RPC `engine.tunnel.status` 的响应体）。
+#[derive(Clone)]
+pub struct TunnelStatus {
+    pub running: bool,
+    pub tun_name: String,
+    pub if_index: Option<u32>,
+    pub tun2socks_pid: Option<u32>,
+    pub proxy_port: Option<u16>,
+    pub error: Option<String>,
+}
+
+struct ProxyHandle {
+    port: u16,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Stopped,
+    Running,
+}
+
+struct TunnelState {
+    phase: Phase,
+    tun_name: String,
+    if_index: Option<u32>,
+    /// 删除路由必须用与添加时相同的 LUID，所以保留下来。
+    luid: Option<u64>,
+    tun2socks_pid: Option<u32>,
+    proxy: Option<ProxyHandle>,
+    error: Option<String>,
+    /// 已登记的网络配置，回滚时按逆序撤销。
+    nte_ctx: Option<u32>,
+    routes: Vec<(Ipv4Addr, u8, Ipv4Addr)>,
+}
+
+struct Inner {
+    state: Mutex<TunnelState>,
+    /// 单独一把锁：监控线程 try_wait 与 stop 的 kill 都要碰 Child，
+    /// 但都是短暂持锁，互不阻塞。
+    child: Mutex<Option<Child>>,
+    /// 网络配置是否已回滚。回滚幂等，但避免重复执行。
+    net_rolled_back: AtomicBool,
+    /// true = stop() 主动停止；false = 子进程意外退出。
+    stop_requested: AtomicBool,
+}
+
+/// 数据面生命周期管理器。线程安全；放在 [`crate::state::CoreState`] 中全局共享。
+pub struct TunnelManager {
+    inner: Arc<Inner>,
+}
+
+impl TunnelManager {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(TunnelState {
+                    phase: Phase::Stopped,
+                    tun_name: String::new(),
+                    if_index: None,
+                    luid: None,
+                    tun2socks_pid: None,
+                    proxy: None,
+                    error: None,
+                    nte_ctx: None,
+                    routes: Vec::new(),
+                }),
+                child: Mutex::new(None),
+                net_rolled_back: AtomicBool::new(false),
+                stop_requested: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// 启动数据面：内置代理（如未启动）→ tun2socks → attach 网络配置 → 监控。
+    ///
+    /// 任何一步失败都会尽量清理已完成的步骤；`tun2socks` 进程本身
+    /// 由监控线程兜底回收。
+    pub fn start(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
+        // ---- 占位：防并发 start ----
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            if g.phase == Phase::Running {
+                bail!(
+                    "数据面已在运行（tun={}，如需重启请先 engine.tunnel.stop）",
+                    g.tun_name
+                );
+            }
+            // 清理上次失败的痕迹
+            g.error = None;
+        }
+        self.inner.stop_requested.store(false, Ordering::SeqCst);
+        self.inner.net_rolled_back.store(false, Ordering::SeqCst);
+
+        // ---- 1. 内置代理（幂等：已监听同端口则复用）----
+        self.ensure_proxy(&cfg.if_indices, cfg.proxy_port)?;
+
+        // ---- 2. tun2socks 子进程 ----
+        let exe = resolve_tun2socks(cfg.tun2socks_path.as_deref())?;
+        logging::info(format!("启动 tun2socks: {exe}"));
+        let mut child = Command::new(&exe)
+            .args([
+                "--device",
+                &format!("tun://{}", cfg.tun_name),
+                "--proxy",
+                &format!("socks5://127.0.0.1:{}", cfg.proxy_port),
+                "--loglevel",
+                "info",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("启动 tun2socks 失败: {exe}"))?;
+        let pid = child.id();
+
+        // stderr 接进 Core 日志：tun2socks 的运行日志对排查不可替代
+        if let Some(stderr) = child.stderr.take() {
+            thread_read_stderr(stderr);
+        }
+
+        // ---- 3. 等适配器出现 ----
+        let started = Instant::now();
+        let if_index = wait_adapter(&cfg.tun_name, Duration::from_secs(60))
+            .context("等待 tun2socks 创建适配器超时（进程是否启动失败？）")?;
+        logging::info(format!(
+            "适配器 {} 已出现 IfIndex={if_index}（等待 {}ms）",
+            cfg.tun_name,
+            started.elapsed().as_millis()
+        ));
+
+        // ---- 4. 网络配置（任何失败都要回收已做的步骤）----
+        let luid = match route::if_index_to_luid(if_index) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = child.kill();
+                bail!("{e:#}");
+            }
+        };
+
+        let ctx = match route::add_ipv4(if_index, cfg.tun_ip, 24) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = child.kill();
+                bail!("{e:#}");
+            }
+        };
+
+        if let Err(e) = hypernet_nics::wait_ipv4_preferred(if_index, Duration::from_secs(15)) {
+            rollback_net(&self.inner);
+            let _ = child.kill();
+            bail!("{e:#}");
+        }
+        logging::info(format!("IPv4 {} 已就绪（DAD 完成）", cfg.tun_ip));
+
+        let routes = match add_split_routes(luid, cfg.tun_ip) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback_net(&self.inner);
+                let _ = child.kill();
+                bail!("{e:#}");
+            }
+        };
+
+        // ---- 5. 更新状态 + 启动监控 ----
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            g.phase = Phase::Running;
+            g.tun_name = cfg.tun_name.clone();
+            g.if_index = Some(if_index);
+            g.luid = Some(luid);
+            g.tun2socks_pid = Some(pid);
+            g.nte_ctx = Some(ctx);
+            g.routes = routes;
+            g.error = None;
+        }
+        *self.inner.child.lock().unwrap() = Some(child);
+        self.inner.net_rolled_back.store(false, Ordering::SeqCst);
+
+        let inner = self.inner.clone();
+        std::thread::spawn(move || watcher(inner));
+
+        logging::info(format!(
+            "数据面已启动 tun={} IfIndex={if_index} tun2socks_pid={pid} 代理=127.0.0.1:{}",
+            cfg.tun_name, cfg.proxy_port
+        ));
+        Ok(self.status())
+    }
+
+    /// 停止数据面：**先回滚网络，再杀 tun2socks**（顺序不能反）。
+    pub fn stop(&self) -> Result<TunnelStatus> {
+        {
+            let g = self.inner.state.lock().unwrap();
+            if g.phase != Phase::Running {
+                bail!("数据面未在运行");
+            }
+        }
+        self.inner.stop_requested.store(true, Ordering::SeqCst);
+
+        // 1. 回滚网络配置（此时适配器还活着，路由删得干净）
+        self.rollback_net();
+
+        // 2. 杀 tun2socks
+        let mut guard = self.inner.child.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(guard);
+
+        // 3. 状态复位（代理保持运行，下次 start 复用）
+        let mut g = self.inner.state.lock().unwrap();
+        g.phase = Phase::Stopped;
+        g.if_index = None;
+        g.luid = None;
+        g.tun2socks_pid = None;
+        g.nte_ctx = None;
+        g.routes.clear();
+        logging::info("数据面已停止");
+        Ok(self.status())
+    }
+
+    pub fn status(&self) -> TunnelStatus {
+        let g = self.inner.state.lock().unwrap();
+        TunnelStatus {
+            running: g.phase == Phase::Running,
+            tun_name: g.tun_name.clone(),
+            if_index: g.if_index,
+            tun2socks_pid: g.tun2socks_pid,
+            proxy_port: g.proxy.as_ref().map(|p| p.port),
+            error: g.error.clone(),
+        }
+    }
+
+    /// 回滚网络配置（幂等）。
+    fn rollback_net(&self) {
+        rollback_net(&self.inner);
+    }
+
+    /// 启动内置代理（幂等：同端口已监听则复用）。
+    fn ensure_proxy(&self, if_indices: &[u32], port: u16) -> Result<()> {
+        {
+            let g = self.inner.state.lock().unwrap();
+            if let Some(p) = &g.proxy {
+                if p.port == port {
+                    return Ok(());
+                }
+                bail!("代理已在 {} 端口运行，与请求的 {port} 冲突", p.port);
+            }
+        }
+        let pool = Arc::new(EgressPool::new(if_indices)?);
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            .with_context(|| format!("代理监听 127.0.0.1:{port} 失败"))?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(c) => {
+                        let pool = pool.clone();
+                        std::thread::spawn(move || hypernet_proxy::detect_and_handle(c, pool));
+                    }
+                    Err(e) => logging::warn(format!("代理 accept 失败: {e}")),
+                }
+            }
+        });
+        logging::info(format!("内置代理已监听 127.0.0.1:{port}"));
+        let mut g = self.inner.state.lock().unwrap();
+        g.proxy = Some(ProxyHandle { port });
+        Ok(())
+    }
+}
+
+/// tun2socks 路径解析：显式指定 > 环境变量 > 默认用户路径。
+fn resolve_tun2socks(explicit: Option<&str>) -> Result<String> {
+    if let Some(p) = explicit {
+        if std::path::Path::new(p).exists() {
+            return Ok(p.to_string());
+        }
+        bail!("指定的 tun2socks 路径不存在: {p}");
+    }
+    if let Ok(p) = std::env::var("HYPERNET_TUN2SOCKS") {
+        if std::path::Path::new(&p).exists() {
+            return Ok(p);
+        }
+        logging::warn(format!("HYPERNET_TUN2SOCKS 指向的文件不存在: {p}，改用默认路径"));
+    }
+    let default = std::env::var("USERPROFILE")
+        .map(|u| format!("{u}\\go\\bin\\tun2socks.exe"))
+        .context("无法确定 %USERPROFILE%")?;
+    if std::path::Path::new(&default).exists() {
+        return Ok(default);
+    }
+    bail!(
+        "找不到 tun2socks.exe。请设置 HYPERNET_TUN2SOCKS 环境变量，\
+         或将其安装到 {default}"
+    );
+}
+
+/// 轮询等待按名字找到适配器。超时列出 Wintun 候选辅助定位。
+fn wait_adapter(name: &str, timeout: Duration) -> Result<u32> {
+    let started = Instant::now();
+    loop {
+        if let Ok(list) = hypernet_nics::enumerate_adapters() {
+            if let Some(a) = list.iter().find(|a| {
+                a.name.eq_ignore_ascii_case(name) || a.name.contains(name)
+            }) {
+                return Ok(a.if_index);
+            }
+        }
+        if started.elapsed() > timeout {
+            let cands: Vec<String> = hypernet_nics::enumerate_adapters()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| {
+                    let s = format!("{} {}", a.name, a.description).to_ascii_lowercase();
+                    s.contains("wintun") || s.contains(name)
+                })
+                .map(|a| format!("{} (if={})", a.name, a.if_index))
+                .collect();
+            if cands.is_empty() {
+                bail!("{timeout:?} 内未找到适配器 {name}，系统里也没有 Wintun 相关适配器");
+            }
+            bail!("{timeout:?} 内未找到 {name}；疑似候选: {}", cands.join(" | "));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// 加两条 `/1` 路由（on-link 优先，失败回退 TUN 自身 IP）。
+/// 返回实际使用的 (dest, prefix, hop)，供回滚时按同样参数删除。
+fn add_split_routes(
+    luid: u64,
+    tun_ip: Ipv4Addr,
+) -> Result<Vec<(Ipv4Addr, u8, Ipv4Addr)>> {
+    let mut out = Vec::new();
+    for (dest, prefix) in route::split_default_routes() {
+        let mut chosen = None;
+        let mut last_err = String::new();
+        for hop in [Ipv4Addr::UNSPECIFIED, tun_ip] {
+            for _ in 0..4u32 {
+                match route2::add_route(luid, dest, prefix, hop, 1, route2::PROTO_NETMGMT) {
+                    Ok(()) => {
+                        chosen = Some(hop);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("{e:#}");
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        let hop = chosen.ok_or_else(|| {
+            anyhow::anyhow!("添加路由 {dest}/{prefix} 失败: {last_err}")
+        })?;
+        logging::info(format!(
+            "路由 {dest}/{prefix} via {hop} luid=0x{luid:016x} 已添加"
+        ));
+        out.push((dest, prefix, hop));
+    }
+    Ok(out)
+}
+
+/// 回滚网络配置（幂等，重复调用安全）。
+fn rollback_net(inner: &Arc<Inner>) {
+    if inner.net_rolled_back.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut g = inner.state.lock().unwrap();
+    if let Some(ctx) = g.nte_ctx.take() {
+        if let Err(e) = route::remove_ipv4(ctx) {
+            logging::warn(format!("撤销 IP 失败 (ctx={ctx}): {e}"));
+        } else {
+            logging::info("IP 已撤销");
+        }
+    }
+    let luid = g.luid;
+    for (dest, prefix, hop) in g.routes.drain(..) {
+        let luid = match luid {
+            Some(v) => v,
+            None => {
+                logging::warn(format!("无法删除路由 {dest}/{prefix}: LUID 未知"));
+                continue;
+            }
+        };
+        if let Err(e) = route2::delete_route(luid, dest, prefix, hop, route2::PROTO_NETMGMT) {
+            logging::warn(format!("删除路由 {dest}/{prefix} 失败: {e}"));
+        } else {
+            logging::info(format!("路由 {dest}/{prefix} 已删除"));
+        }
+    }
+    g.luid = None;
+}
+
+/// 监控线程：每秒轮询子进程，异常退出时回滚网络并标记错误。
+fn watcher(inner: Arc<Inner>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let exited = {
+            let mut g = inner.child.lock().unwrap();
+            match g.as_mut() {
+                Some(c) => c.try_wait().ok().flatten(),
+                None => return, // 已被 stop() 接管
+            }
+        };
+        if let Some(status) = exited {
+            if !inner.stop_requested.load(Ordering::SeqCst) {
+                logging::error(format!("tun2socks 异常退出: {status}，自动回滚网络配置"));
+                rollback_net(&inner);
+                let mut g = inner.state.lock().unwrap();
+                g.phase = Phase::Stopped;
+                g.if_index = None;
+                g.luid = None;
+                g.tun2socks_pid = None;
+                g.nte_ctx = None;
+                g.routes.clear();
+                g.error = Some(format!("tun2socks 意外退出: {status}"));
+            }
+            return;
+        }
+    }
+}
+
+/// 把 tun2socks 的 stderr 接进 Core 日志（带前缀，与 Core 自身日志区分）。
+fn thread_read_stderr(stderr: std::process::ChildStderr) {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => logging::info(format!("[tun2socks] {l}")),
+                Err(_) => break,
+            }
+        }
+        logging::info("[tun2socks] stderr 已结束");
+    });
+}

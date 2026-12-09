@@ -11,6 +11,7 @@ mod ipc;
 mod logging;
 mod process;
 mod service;
+mod tunnel;
 mod state;
 mod svc_api;
 
@@ -31,6 +32,9 @@ fn main() {
         Some("--console") => run_console(),
         Some("--ping") => run_ping(),
         Some("--stop") => run_stop(),
+        Some("--tunnel-start") => run_tunnel_start(args.get(2).map(String::as_str)),
+        Some("--tunnel-stop") => run_tunnel_stop(),
+        Some("--tunnel-status") => run_tunnel_status(),
         Some("--install") => run_install(),
         Some("--uninstall") => run_uninstall(),
         Some("--status") => run_status(),
@@ -146,6 +150,36 @@ fn run_stop() -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("请求退出失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_tunnel_start(path: Option<&str>) -> i32 {
+    match ipc::client::tunnel_start(proto::CORE_PIPE_PATH, path.map(String::from)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("tunnel-start 失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_tunnel_stop() -> i32 {
+    match ipc::client::tunnel_stop(proto::CORE_PIPE_PATH) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("tunnel-stop 失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_tunnel_status() -> i32 {
+    match ipc::client::tunnel_status(proto::CORE_PIPE_PATH) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("tunnel-status 失败: {e:#}");
             1
         }
     }
