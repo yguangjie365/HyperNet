@@ -337,32 +337,35 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
         let _ = route::remove_ipv4(ctx);
     });
 
-    // 配 IP 后给驱动一点时间把地址落到接口上，然后打诊断。
+    // 配 IP 后观察接口与地址状态的变化。
     //
-    // 这里刻意不把 oper_status == Up 当硬门槛：Wintun 是虚拟 miniport，
-    // 其 IF_OPER_STATUS 的语义与物理网卡不同，而 CreateIpForwardEntry 只要求
-    // 接口存在、不要求 Up。把 Up 当前置条件会误判为失败——第一版就栽在这里
-    // （只创建适配器未开 session，接口 52 等满 8 秒仍未 Up）。
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    let (ret, admin, oper) = route::if_state(if_index);
-    println!(
-        "   接口状态 : GetIfEntry ret={ret} admin={}({}) oper={}({})",
-        admin,
-        route::describe_if_status(admin),
-        oper,
-        route::describe_if_status(oper)
-    );
-    match hypernet_nics::enumerate_adapters()?
-        .into_iter()
-        .find(|a| a.if_index == if_index)
-    {
-        Some(a) => println!(
-            "   接口可见 : {} / ipv4={:?} / up={}",
-            a.name,
-            a.ipv4,
-            a.is_up()
-        ),
-        None => println!("   ⚠️  GetAdaptersAddresses 中找不到 IfIndex={if_index}"),
+    // 重点看 dad_state：Tentative 表示重复地址检测（DAD）未完成，此时地址不能用于
+    // 收发，接口也不会转为 Up。虚拟网卡没有对端应答 ARP，DAD 只能等超时
+    // （Windows 默认约 3 秒），所以这里按 0.3/1/2/4 秒采样看它是否转 Preferred。
+    let mut elapsed = 0u64;
+    for target in [300u64, 1000, 2000, 4000] {
+        std::thread::sleep(std::time::Duration::from_millis(target - elapsed));
+        elapsed = target;
+        let (ret, admin, oper) = route::if_state(if_index);
+        let found = hypernet_nics::enumerate_adapters()?
+            .into_iter()
+            .find(|a| a.if_index == if_index);
+        match found {
+            Some(a) => {
+                let dad = a.dad_state.unwrap_or(-1);
+                println!(
+                    "   +{target}ms: GetIfEntry={ret} admin={}({}) oper={}({}) dad={}({}) ipv4={:?}",
+                    admin,
+                    route::describe_if_status(admin),
+                    oper,
+                    route::describe_if_status(oper),
+                    dad,
+                    hypernet_nics::describe_dad_state(dad),
+                    a.ipv4
+                );
+            }
+            None => println!("   +{target}ms: 枚举不到 IfIndex={if_index}"),
+        }
     }
 
     // 直接尝试加路由，失败重试。
@@ -420,13 +423,29 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
         });
     }
 
-    // 强证据：不是查表比对，而是让内核重新做一次出口决策
-    let after = route::best_interface_for(TARGET)?;
-    println!("\n校验     : 访问 {TARGET} → IfIndex={after}（基线 {baseline}）");
-    if after != if_index {
-        bail!("路由未生效：期望 IfIndex={if_index}，实际 {after}（事务将回滚）");
+    // 先确认两条路由真的进了表（API 返回成功不等于表里有）
+    if let Ok(routes) = hypernet_nics::route2::dump_routes() {
+        let matched: Vec<_> = routes.iter().filter(|r| r.prefix_length == 1).collect();
+        println!("\n表中 /1 路由 {} 条：", matched.len());
+        for r in matched {
+            println!("   {r}");
+        }
     }
-    println!("✅ 路由生效，目标流量已被导向 TUN");
+
+    // 强证据：让内核重新做一次出口决策。
+    // 接口未 Up 时 GetBestInterfaceEx 会返回 1232(HOST_UNREACHABLE)，
+    // 这本身是有效信息，不中断流程——后面的环回验证仍值得做。
+    match route::best_interface_for(TARGET) {
+        Ok(after) if after == if_index => {
+            println!("\n✅ 路由生效：访问 {TARGET} → IfIndex={after}（已导向 TUN）");
+        }
+        Ok(after) => println!(
+            "\n⚠️  内核仍选 IfIndex={after}（期望 {if_index}，基线 {baseline}）——路由在表中但未被选用"
+        ),
+        Err(e) => println!(
+            "\n⚠️  内核判定目标不可达: {e:#}\n    （接口非 Up 时的预期表现；路由已在表中）"
+        ),
+    }
 
     // 环回防御：/1 路由一旦生效，Core 自己的出站请求也会被导向 TUN（而 TUN 还没接
     // 用户态栈），结果就是包被吞、连接挂死。P0-0 已验证 IP_UNICAST_IF 能把出口钉到
@@ -473,14 +492,19 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
     TUN_LUID.store(0, Ordering::SeqCst);
     TUN_NEXT_HOP.store(0, Ordering::SeqCst);
 
-    let restored = route::best_interface_for(TARGET)?;
-    println!("回滚后   : 访问 {TARGET} → IfIndex={restored}（基线 {baseline}）");
-    if restored != baseline {
-        println!("⚠️  未回到基线，可能是系统中其它路由变动所致，请人工确认");
-        println!("   手动清理: route delete 0.0.0.0 mask 128.0.0.0");
-        println!("             route delete 128.0.0.0 mask 128.0.0.0");
-    } else {
-        println!("✅ 路由已回到基线，未残留");
+    match route::best_interface_for(TARGET) {
+        Ok(r) if r == baseline => println!("回滚后   : 访问 {TARGET} → IfIndex={r}（已回到基线）"),
+        Ok(r) => {
+            println!("回滚后   : 访问 {TARGET} → IfIndex={r}（基线 {baseline}）");
+            println!("⚠️  未回到基线，可能是系统中其它路由变动所致，请人工确认");
+            println!("   手动清理: route delete 0.0.0.0 mask 128.0.0.0");
+            println!("             route delete 128.0.0.0 mask 128.0.0.0");
+        }
+        Err(e) => {
+            println!("回滚后   : 查询失败 {e:#}");
+            println!("⚠️  请人工确认路由表已恢复:");
+            println!("    route print -4 | findstr 128.0.0.0");
+        }
     }
 
     let mut residual = true;

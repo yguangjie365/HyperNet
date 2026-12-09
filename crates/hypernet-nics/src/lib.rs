@@ -146,8 +146,24 @@ pub struct Adapter {
     pub if_type: u32,
     /// IF_OPER_STATUS: 1 = IfOperStatusUp（见 ifdef.h / IP_ADAPTER_ADDRESSES.OperStatus）
     pub oper_status: i32,
+    /// 该 IPv4 地址的 DAD 状态（`IP_DAD_STATE`）。`Tentative` 表示重复地址检测
+    /// 尚未完成，此时地址不能用于收发——虚拟网卡没有对端应答 ARP 时会停在
+    /// 这个状态，接口也就不会转为 Up。
+    pub dad_state: Option<i32>,
     /// 基于名称/描述的启发式虚拟网卡判定，仅作提示，不作排除依据。
     pub looks_virtual: bool,
+}
+
+/// `IP_DAD_STATE` 的可读名。
+pub fn describe_dad_state(code: i32) -> &'static str {
+    match code {
+        0 => "Invalid",
+        1 => "Tentative(检测中)",
+        2 => "Duplicate(地址冲突)",
+        3 => "Deprecated",
+        4 => "Preferred(可用)",
+        _ => "?",
+    }
 }
 
 impl Adapter {
@@ -257,6 +273,7 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
 
         let mut ipv4 = None;
         let mut prefix_length = None;
+        let mut dad_state = None;
         let mut ua = a.first_unicast_address;
         for _ in 0..32 {
             if ua.is_null() {
@@ -270,6 +287,7 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
                 if sa.sin_family == AF_INET {
                     ipv4 = Some(Ipv4Addr::from(u32::from_be(sa.sin_addr)));
                     prefix_length = Some(u.on_link_prefix_length);
+                    dad_state = Some(u.dad_state);
                     break;
                 }
             }
@@ -300,6 +318,7 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
             prefix_length,
             if_type: a.if_type,
             oper_status: a.oper_status,
+            dad_state,
             looks_virtual,
         });
 
