@@ -240,17 +240,21 @@ fn cmd_txn(name: &str, commit: bool) -> Result<()> {
 /// 这里只做一件事——删掉我们添加的两条 /1 路由（幂等，删不存在的路由不报错）。
 /// handler 里不做分配、不打日志以外的复杂操作，避免在信号上下文里出错。
 static TUN_IF_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// TUN 自身的 IPv4（`u32::from(Ipv4Addr)` 语义），供 Ctrl+C 兜底删路由时还原 next_hop。
+static TUN_NEXT_HOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> i32 {
     use std::sync::atomic::Ordering;
     let idx = TUN_IF_INDEX.load(Ordering::SeqCst);
     if idx != 0 {
+        let hop = std::net::Ipv4Addr::from(TUN_NEXT_HOP.load(Ordering::SeqCst));
         for (dest, prefix) in hypernet_nics::route::split_default_routes() {
             let _ = hypernet_nics::route::delete_route(
                 dest,
                 prefix,
-                std::net::Ipv4Addr::UNSPECIFIED,
+                hop,
                 idx,
+                hypernet_nics::route::ROUTE_TYPE_DIRECT,
             );
         }
         eprintln!("\n[!] 捕获到中断，已兜底删除 TUN 路由");
@@ -346,13 +350,25 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
     }
 
     // 直接尝试加路由，失败重试。用真实错误码定位，而不是提前猜一个前置条件。
+    //
+    // next_hop 必须是 TUN 自身的 IP（不是 0.0.0.0）：MIB_IPFORWARDROW 在
+    // type=DIRECT 时要求下一跳是本接口地址；0.0.0.0 只是 route.exe 的语法糖，
+    // API 层传它会得到 ERROR_BAD_ARGUMENTS(160)——上一版就栽在这里。
+    TUN_NEXT_HOP.store(u32::from(tun_ip), Ordering::SeqCst);
     for (dest, prefix) in route::split_default_routes() {
         let mut last_err = String::new();
         let mut added = false;
         for attempt in 1..=8u32 {
-            match route::add_route(dest, prefix, std::net::Ipv4Addr::UNSPECIFIED, if_index, 1) {
+            match route::add_route(
+                dest,
+                prefix,
+                tun_ip,
+                if_index,
+                1,
+                route::ROUTE_TYPE_DIRECT,
+            ) {
                 Ok(()) => {
-                    println!("✅ 路由已添加: {dest}/{prefix} → IfIndex {if_index}（第 {attempt} 次尝试）");
+                    println!("✅ 路由已添加: {dest}/{prefix} via {tun_ip} → IfIndex {if_index}（第 {attempt} 次尝试）");
                     added = true;
                     break;
                 }
@@ -367,7 +383,13 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
         }
         txn.on_rollback("delete split route", move || {
             println!("  [undo] 删除路由 {dest}/{prefix}");
-            let _ = route::delete_route(dest, prefix, std::net::Ipv4Addr::UNSPECIFIED, if_index);
+            let _ = route::delete_route(
+                dest,
+                prefix,
+                tun_ip,
+                if_index,
+                route::ROUTE_TYPE_DIRECT,
+            );
         });
     }
 
@@ -421,6 +443,7 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
     println!("\n触发回滚（模拟后续步骤失败）…");
     drop(txn);
     TUN_IF_INDEX.store(0, Ordering::SeqCst);
+    TUN_NEXT_HOP.store(0, Ordering::SeqCst);
 
     let restored = route::best_interface_for(TARGET)?;
     println!("回滚后   : 访问 {TARGET} → IfIndex={restored}（基线 {baseline}）");

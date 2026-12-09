@@ -134,12 +134,21 @@ pub fn remove_ipv4(nte_context: u32) -> Result<()> {
 }
 
 /// 添加一条 IPv4 路由。已存在视为成功（幂等）。
+///
+/// `route_type` 必须与 `next_hop` 语义一致，这是 `CreateIpForwardEntry` 报
+/// `ERROR_BAD_ARGUMENTS(160)` 的常见原因：
+/// - [`ROUTE_TYPE_DIRECT`]：目标在链路上，`next_hop` 必须是**接口自身的 IP**
+/// - [`ROUTE_TYPE_INDIRECT`]：`next_hop` 是网关地址
+///
+/// 注意 `next_hop = 0.0.0.0` 是 `route.exe` 的语法糖（表示 on-link），
+/// **API 层不接受**——传 0.0.0.0 会直接返回 160。
 pub fn add_route(
     dest: Ipv4Addr,
     prefix_len: u8,
     next_hop: Ipv4Addr,
     if_index: u32,
     metric: u32,
+    route_type: u32,
 ) -> Result<()> {
     let mask_ip = mask_of_prefix(prefix_len)
         .ok_or_else(|| anyhow::anyhow!("非法前缀长度 {prefix_len}"))?;
@@ -149,12 +158,7 @@ pub fn add_route(
         policy: 0,
         next_hop: net_order(next_hop),
         if_index,
-        // 下一跳为 0.0.0.0 表示 on-link，必须用 DIRECT
-        route_type: if next_hop.is_unspecified() {
-            ROUTE_TYPE_DIRECT
-        } else {
-            ROUTE_TYPE_INDIRECT
-        },
+        route_type,
         proto: PROTO_NETMGMT,
         age: 0,
         next_hop_as: 0,
@@ -169,7 +173,7 @@ pub fn add_route(
         return Ok(());
     }
     bail!(
-        "CreateIpForwardEntry({dest}/{prefix_len} via {next_hop} if={if_index}) 失败，Win32 {ret}{}",
+        "CreateIpForwardEntry({dest}/{prefix_len} via {next_hop} if={if_index} type={route_type}) 失败，Win32 {ret}{}",
         hint(ret)
     );
 }
@@ -180,6 +184,7 @@ pub fn delete_route(
     prefix_len: u8,
     next_hop: Ipv4Addr,
     if_index: u32,
+    route_type: u32,
 ) -> Result<()> {
     // 删除时必须提供与添加时一致的 dest/mask/if_index/next_hop/proto，
     // 否则内核会认为不匹配而返回「找不到元素」。
@@ -191,11 +196,7 @@ pub fn delete_route(
         policy: 0,
         next_hop: net_order(next_hop),
         if_index,
-        route_type: if next_hop.is_unspecified() {
-            ROUTE_TYPE_DIRECT
-        } else {
-            ROUTE_TYPE_INDIRECT
-        },
+        route_type,
         proto: PROTO_NETMGMT,
         age: 0,
         next_hop_as: 0,
