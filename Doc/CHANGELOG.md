@@ -168,5 +168,5 @@
   - 即代码路径已通，唯一阻塞是当前会话无管理员令牌
 - **CLI 扩展**：新增 `--svc-start` / `--svc-stop` / `--svc-restart`（服务生命周期），与 `--stop`（控制台实例优雅退出）区分。
 - **`scripts/service.ps1` 重写**：全部改为调用 `hypernet-core.exe`，不再调用 `sc.exe`。
-- git 提交：（见下）。
+- git 提交：873bb94。
 
