@@ -271,3 +271,12 @@ $ --tunnel-stop
 - **两个实测 bug**：① --tunnel-start 路径参数取错索引（args 已 skip(1)，只有带参数分支受影响——带参数分支必须用带参数用例验证）；② stop() 同线程自死锁（Mutex 不可重入，状态更新没用块作用域——症状是"服务端完成了、客户端永远等不到"，靠三层日志交叉定位）。
 - **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
 - 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。
+
+## v4.3 调度器 + UI 数据面控制（自主执行，2026-12-09）
+
+用户离线期间自主推进：
+
+- **调度器落地**（`scheduler.rs`，12 项单测）：SWRR 平滑加权轮转（nginx 同款）为基线分布 + 忙碌出口排除式抑制。拒绝除法公式——`current/(1+busy)` 会让被抑制者的 SWRR 累积无界增长、最终压过抑制，语义不可预测；排除式语义简单可验证（单测覆盖 busy=10 全抑制场景）。BusyGuard RAII 保证连接结束自动归还。运行时改权重接口供 UI。
+- **UI 数据面控制**：core_bridge 泛化 rpc_call，新增 tunnel_start/stop/status 三个 Tauri 命令（start 超时 25s）；设置页新增数据面行（状态标签 + 启停按钮），前端 Snapshot.core.tunnel 真实回填。
+- **崩溃自愈测试脚本**（p04-crash-heal.ps1，待用户实测）：kill tun2socks → 验证 watcher 自动回滚 → 重启验证幂等。
+- git 提交：1e8f465。
