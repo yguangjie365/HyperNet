@@ -399,4 +399,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **同日修复**：用户实机执行注册脚本时，Chrome/Edge 的 `NativeMessagingHosts` 父链不存在，`New-Item -Force` 报"该子项不存在，因此无法删除子项目录树"；改为逐级创建父键。重跑通过，两处注册表值与 manifest 的 `allowed_origins` 已回读确认（提交 ce660f1）。
 - **同日修复（实机）**：扩展加载后 Service Worker 报 `Cannot read properties of undefined (reading 'addListener')` + `Status code: 15`，下载接管完全不触发。根因是手写 `chrome.d.ts` 将完成事件错声明为 `onCompleted`，而 Chrome 实际 API 为 `onComplete`；因声明由我们自己维护，tsc 无法捕获该偏差。修正声明与调用，并新增 `safeListen` 安全注册，使单个 API 缺失只跳过该监听器而不再拖垮整个 Worker。提交 708ad40。
 - **教训**：手写类型声明无法替代真实 API 契约；Service Worker 顶层注册应一律走安全包装，把"启动即崩"降级为可观测的单点告警。
-- git 提交：51196be / 653a892 / aecb87e / f4affc8 / ce660f1 / 708ad40。
+- **同日修复（实机·诊断面板）**：加入 `CREATED/HEAD/DECIDE/CANCEL/BRIDGE` 决策链诊断（storage + 选项页面板，提交 7dee27c）。用户日志显示全链路走通至 `BRIDGE 发送失败：Specified native messaging host not found.`
+- **同日修复（实机·注册表结构）**：根因是注册脚本把 `com.hypernet.bridge` 写成 `NativeMessagingHosts` 父键下的**命名值**，而 Chrome/Edge 要求它是**同名子键**、manifest 路径写入该子键**默认值**。修正脚本：清理误写命名值 + `Ensure-RegistryKey` 建子键 + `Set-ItemProperty '(default)'`。重跑后两处结构与已存在的 `com.quark.hostclient` 一致。提交 e769200。
+- **教训**：Native Messaging 注册的正确结构是 `NativeMessagingHosts\<host>\(default)=manifest路径`，不是父键下的命名值；排障时可对照机器上已有的第三方 host 注册项。
+- git 提交：51196be / 653a892 / aecb87e / f4affc8 / ce660f1 / 708ad40 / 7dee27c / e769200。
