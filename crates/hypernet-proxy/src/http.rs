@@ -10,7 +10,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddrV4, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use hypernet_nics::Adapter;
@@ -103,7 +102,7 @@ fn connect_egress<'a>(
     let mut last_err = None;
     for _ in 0..n {
         let (idx, adapter) = pool.pick();
-        match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
+        match pool.tcp_connect(idx, target, egress::CONNECT_TIMEOUT) {
             Ok((s, guard)) => return Ok((idx, adapter.clone(), s, guard)),
             Err(e) => {
                 crate::log(format!(

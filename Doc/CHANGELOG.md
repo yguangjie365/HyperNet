@@ -272,6 +272,12 @@ $ --tunnel-stop
 - **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
 - 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。
 
+## v4.12 出口连接快速失败（2026-12-09）
+
+- 单次出口 TCP 连接超时 8s → 3s（`egress::CONNECT_TIMEOUT`）；坏链路 3s 内失败并切换下一条，避免两条链路串行 16s 的等待。
+- 预检客户端超时调整为 6s、看门狗 5s，给「3s 主链路 + 快速失败切换」留出余量。
+- 验证：proxy 35 + core 5 单测全过；HTTP 正向代理返回公网 IP；SOCKS5 正常；HTTPS CONNECT 返回 200；HTTP CONNECT 到 `ip.3322.net` 出现一次目标响应超时（隧道建立与 75 字节请求转发正常，属链路/目标偶发）。
+
 ## v4.11 E1 收口：HTTP 正向代理 + 端口配置（2026-12-09）
 
 - **HTTP 正向代理**：解析 `METHOD http://host/path` 绝对 URL，改写为 origin-form 转发；过滤 hop-by-hop 头并强制 `Connection: close`（一条代理连接一个请求），普通 HTTP 与 HTTPS（CONNECT）都能走 E1。

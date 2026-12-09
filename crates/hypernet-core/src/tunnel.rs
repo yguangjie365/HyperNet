@@ -555,7 +555,7 @@ impl TunnelManager {
     /// 这是启动预检与运行时看门狗的共同入口：只有代理真的能把 TCP
     /// 连接送出去，才允许安装 `/1` 路由。
     fn proxy_health_check(&self, port: u16) -> Result<()> {
-        proxy_connect_check(port, &probe_targets(), Duration::from_secs(4))
+        proxy_connect_check(port, &probe_targets(), Duration::from_secs(6))
     }
 
     /// 启动内置代理。
@@ -1037,7 +1037,7 @@ fn watcher(inner: Arc<Inner>) {
         if failure.is_none() {
             if let Some(port) = snapshot.5 {
                 if let Err(e) =
-                    proxy_connect_check(port, &probe_targets(), Duration::from_secs(2))
+                    proxy_connect_check(port, &probe_targets(), Duration::from_secs(5))
                 {
                     failure = Some(format!("本地代理健康检查失败: {e}"));
                 }

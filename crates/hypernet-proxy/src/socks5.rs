@@ -167,7 +167,7 @@ fn do_connect(
     let mut connected = None;
     for _ in 0..n {
         let (idx, adapter) = pool.pick();
-        match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
+        match pool.tcp_connect(idx, target, egress::CONNECT_TIMEOUT) {
             Ok((s, guard)) => {
                 connected = Some((idx, adapter, s, guard));
                 break;

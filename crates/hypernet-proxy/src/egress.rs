@@ -19,6 +19,12 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::scheduler::{BusyGuard, Scheduler};
 
+/// 单次出口 TCP 连接超时。
+///
+/// 8s 会让坏链路把一次请求拖到 16s（两条链路串行）；3s 足够完成正常
+/// 握手，失败后立即切换下一条链路，避免客户端超时。
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct EgressPool {
     adapters: Vec<Adapter>,
     scheduler: Scheduler,
