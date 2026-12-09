@@ -396,4 +396,5 @@ P1 剩余核心项一次做完，单测 20→28：
 - **Range 分块骨架**（`hypernet-downloader`）：分块计划（目标块数=并发上限×3、块大小 clamp [1 MiB, 8 MiB]、无长度/不支持 Range/过小均降级单流）、按主机动态并发窗口（2~4 起步、连续 206 提升、限流回退冷却、逻辑 tick 便于单测）、续传校验器绑定（变更则作废、不可验证则降级单流）、`.hypernet.part` 旁车元数据。18 项单测。
 - **验证**：`cargo test --workspace` 85 passed（1 ignored）/ 0 failed，`cargo check --workspace` 零警告，`tsc --noEmit` 通过。
 - **本轮未做**：Bridge→Core 真实命名管道连接（两阶段认证）、Range HTTP 请求与按偏移写盘、工作窃取与尾块竞速、扩展 ID 回填与浏览器加载实机验证、安装包（P3）。
-- git 提交：51196be / 653a892 / aecb87e / f4affc8。
+- **同日修复**：用户实机执行注册脚本时，Chrome/Edge 的 `NativeMessagingHosts` 父链不存在，`New-Item -Force` 报"该子项不存在，因此无法删除子项目录树"；改为逐级创建父键。重跑通过，两处注册表值与 manifest 的 `allowed_origins` 已回读确认（提交 ce660f1）。
+- git 提交：51196be / 653a892 / aecb87e / f4affc8 / ce660f1。
