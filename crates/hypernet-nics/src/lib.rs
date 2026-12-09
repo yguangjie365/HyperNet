@@ -20,6 +20,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 // P0-2 网络基础：虚拟网卡与配置事务
 pub mod route;
+pub mod route2;
 pub mod txn;
 pub mod wintun;
 

@@ -240,26 +240,42 @@ fn cmd_txn(name: &str, commit: bool) -> Result<()> {
 /// 这里只做一件事——删掉我们添加的两条 /1 路由（幂等，删不存在的路由不报错）。
 /// handler 里不做分配、不打日志以外的复杂操作，避免在信号上下文里出错。
 static TUN_IF_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// TUN 的 LUID —— 新版路由 API 用它指定接口，绕开 IF_INDEX 歧义。
+static TUN_LUID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// TUN 自身的 IPv4（`u32::from(Ipv4Addr)` 语义），供 Ctrl+C 兜底删路由时还原 next_hop。
 static TUN_NEXT_HOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> i32 {
     use std::sync::atomic::Ordering;
-    let idx = TUN_IF_INDEX.load(Ordering::SeqCst);
-    if idx != 0 {
+    let luid = TUN_LUID.load(Ordering::SeqCst);
+    if luid != 0 {
         let hop = std::net::Ipv4Addr::from(TUN_NEXT_HOP.load(Ordering::SeqCst));
         for (dest, prefix) in hypernet_nics::route::split_default_routes() {
-            let _ = hypernet_nics::route::delete_route(
+            let _ = hypernet_nics::route2::delete_route(
+                luid,
                 dest,
                 prefix,
                 hop,
-                idx,
-                hypernet_nics::route::ROUTE_TYPE_DIRECT,
+                hypernet_nics::route2::PROTO_NETMGMT,
             );
         }
         eprintln!("\n[!] 捕获到中断，已兜底删除 TUN 路由");
     }
     1
+}
+
+/// 打印 IPv4 路由表（不需要管理员）。用于和 `route print -4` 对照，
+/// 也是 ROW2 结构体布局的自证手段。
+fn cmd_routes() -> Result<()> {
+    use hypernet_nics::route2;
+
+    let routes = route2::dump_routes()?;
+    println!("IPv4 路由共 {} 条：", routes.len());
+    for r in &routes {
+        println!("  {r}");
+    }
+    println!("\n对照: 用 `route print -4` 检查 目标/掩码/网关/接口 是否一致");
+    Ok(())
 }
 
 /// P0-2 网络闭环验证：适配器 → IP → /1 路由 → 校验 → 回滚。
@@ -349,46 +365,57 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
         None => println!("   ⚠️  GetAdaptersAddresses 中找不到 IfIndex={if_index}"),
     }
 
-    // 直接尝试加路由，失败重试。用真实错误码定位，而不是提前猜一个前置条件。
+    // 直接尝试加路由，失败重试。
     //
-    // next_hop 必须是 TUN 自身的 IP（不是 0.0.0.0）：MIB_IPFORWARDROW 在
-    // type=DIRECT 时要求下一跳是本接口地址；0.0.0.0 只是 route.exe 的语法糖，
-    // API 层传它会得到 ERROR_BAD_ARGUMENTS(160)——上一版就栽在这里。
-    TUN_NEXT_HOP.store(u32::from(tun_ip), Ordering::SeqCst);
+    // 用 ROW2 + LUID：经典 CreateIpForwardEntry（IF_INDEX 版）在这个 Wintun
+    // 适配器上稳定返回 160（参数错误），next_hop 与 route_type 的四种组合都试过。
+    // ROW2 支持 LUID，绕开「NET_IFINDEX 与 IPv4 接口索引是否等价」的歧义。
+    //
+    // next_hop 两种都试：dump 出来的系统 on-link 路由（10.44.148.0/24 等）的
+    // next_hop 就是 0.0.0.0，说明 ROW2 接受它；经典 API 不接受。0.0.0.0 是
+    // on-link 的标准表达，比伪装成 TUN 自身 IP 更正确，所以优先。
+    TUN_LUID.store(luid, Ordering::SeqCst);
     for (dest, prefix) in route::split_default_routes() {
+        let mut chosen: Option<std::net::Ipv4Addr> = None;
         let mut last_err = String::new();
-        let mut added = false;
-        for attempt in 1..=8u32 {
-            match route::add_route(
-                dest,
-                prefix,
-                tun_ip,
-                if_index,
-                1,
-                route::ROUTE_TYPE_DIRECT,
-            ) {
-                Ok(()) => {
-                    println!("✅ 路由已添加: {dest}/{prefix} via {tun_ip} → IfIndex {if_index}（第 {attempt} 次尝试）");
-                    added = true;
-                    break;
-                }
-                Err(e) => {
-                    last_err = format!("{e:#}");
-                    std::thread::sleep(std::time::Duration::from_millis(400));
+        'try_hop: for hop in [std::net::Ipv4Addr::UNSPECIFIED, tun_ip] {
+            for attempt in 1..=4u32 {
+                match hypernet_nics::route2::add_route(
+                    luid,
+                    dest,
+                    prefix,
+                    hop,
+                    1,
+                    hypernet_nics::route2::PROTO_NETMGMT,
+                ) {
+                    Ok(()) => {
+                        println!(
+                            "✅ 路由已添加: {dest}/{prefix} via {hop} {}（第 {attempt} 次尝试）",
+                            if hop.is_unspecified() { "[on-link]" } else { "[TUN IP]" }
+                        );
+                        chosen = Some(hop);
+                        break 'try_hop;
+                    }
+                    Err(e) => {
+                        last_err = format!("{e:#}");
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
                 }
             }
         }
-        if !added {
-            bail!("添加路由 {dest}/{prefix} 失败（重试 8 次）: {last_err}");
-        }
+        let hop = match chosen {
+            Some(h) => h,
+            None => bail!("添加路由 {dest}/{prefix} 失败（两种 next_hop 均失败）: {last_err}"),
+        };
+        TUN_NEXT_HOP.store(u32::from(hop), Ordering::SeqCst);
         txn.on_rollback("delete split route", move || {
             println!("  [undo] 删除路由 {dest}/{prefix}");
-            let _ = route::delete_route(
+            let _ = hypernet_nics::route2::delete_route(
+                luid,
                 dest,
                 prefix,
-                tun_ip,
-                if_index,
-                route::ROUTE_TYPE_DIRECT,
+                hop,
+                hypernet_nics::route2::PROTO_NETMGMT,
             );
         });
     }
@@ -443,6 +470,7 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
     println!("\n触发回滚（模拟后续步骤失败）…");
     drop(txn);
     TUN_IF_INDEX.store(0, Ordering::SeqCst);
+    TUN_LUID.store(0, Ordering::SeqCst);
     TUN_NEXT_HOP.store(0, Ordering::SeqCst);
 
     let restored = route::best_interface_for(TARGET)?;
@@ -494,6 +522,10 @@ fn main() -> Result<()> {
         return cmd_txn(name, commit);
     }
 
+    if cmd == "routes" {
+        return cmd_routes();
+    }
+
     if cmd == "route" {
         let name = args
             .iter()
@@ -521,6 +553,7 @@ fn main() -> Result<()> {
         eprintln!("  hypernet-probe-tun probe  <wintun.dll>          加载与导出探测");
         eprintln!("  hypernet-probe-tun create <wintun.dll> [名称]   创建适配器（需管理员）");
         eprintln!("  hypernet-probe-tun txn    [名称] [--commit]     网络事务回滚验证（需管理员）");
+        eprintln!("  hypernet-probe-tun routes                          打印 IPv4 路由表（无需管理员）");
         eprintln!("  hypernet-probe-tun route  [名称] [--hold ms] [--ip A.B.C.D]");
         eprintln!("                                                  适配器+IP+/1路由+回滚闭环（需管理员）");
         std::process::exit(2);
