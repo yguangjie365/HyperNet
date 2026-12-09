@@ -119,9 +119,17 @@ export interface Snapshot {
 
   core: {
     running: boolean
+    /** 流量入口描述，如 "系统代理 127.0.0.1:7890" */
     entry: string
     pipe: string
     version: string
+    /** 以下字段来自 Core 的 engine.status；未连上时为 0 */
+    uptimeSeconds: number
+    sessions: number
+    requests: number
+    adapters: number
+    /** 最近一次探测失败原因（running=false 时可能有值） */
+    error?: string
   }
   extensions: { edge: boolean; chrome: boolean }
 }

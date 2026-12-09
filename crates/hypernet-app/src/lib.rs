@@ -10,6 +10,8 @@
 
 use serde::Serialize;
 
+mod core_bridge;
+
 /// 应用与协议版本信息，供前端状态栏展示。
 #[derive(Serialize)]
 pub struct AppInfo {
@@ -38,7 +40,11 @@ fn app_info() -> AppInfo {
 
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![list_adapters, app_info])
+        .invoke_handler(tauri::generate_handler![
+            list_adapters,
+            app_info,
+            core_bridge::core_probe
+        ])
         .setup(|app| {
             use tauri::{WebviewUrl, WebviewWindowBuilder};
 

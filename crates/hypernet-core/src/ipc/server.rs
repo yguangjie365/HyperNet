@@ -48,10 +48,8 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     let pid = pipe.client_pid().unwrap_or(0);
     let image = process::image_path(pid).unwrap_or_else(|| "<unknown>".to_string());
     state.sessions.fetch_add(1, Ordering::AcqRel);
-    logging::info(format!(
-        "客户端连接 pid={pid} image={}",
-        process::image_name(&image)
-    ));
+    let session_started = std::time::Instant::now();
+    let mut handled: u64 = 0;
 
     let mut authed = false;
     let mut session_id = String::new();
@@ -72,6 +70,7 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
             continue;
         }
         state.requests.fetch_add(1, Ordering::AcqRel);
+        handled += 1;
 
         let response = match serde_json::from_str::<proto::Request>(&line) {
             Ok(req) => dispatch(&req, &state, &mut authed, &mut session_id, pid),
@@ -97,7 +96,12 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
 
     state.sessions.fetch_sub(1, Ordering::AcqRel);
     pipe.disconnect();
-    logging::info(format!("客户端断开 pid={pid}"));
+    // 一行汇总代替「连接 + 断开」两条，UI 周期探测时日志不会翻倍
+    logging::info(format!(
+        "会话结束 pid={pid} image={} 时长={}ms 请求={handled}",
+        process::image_name(&image),
+        session_started.elapsed().as_millis()
+    ));
 }
 
 fn dispatch(

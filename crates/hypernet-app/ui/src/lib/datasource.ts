@@ -30,6 +30,24 @@ export interface DataSource {
   pauseDownload(id: string): void
   resumeDownload(id: string): void
   cancelDownload(id: string): void
+
+  /** Core 探测结果回填（由 Tauri 侧 core_probe 驱动）。 */
+  applyCoreStatus(probe: CoreStatusProbe): void
+}
+
+/** 与 Rust 侧 `CoreProbe` 字段对齐（snake_case 由 serde 输出）。 */
+export interface CoreStatusProbe {
+  running: boolean
+  status?: {
+    protocol: number
+    server_version: string
+    mode: string
+    uptime_seconds: number
+    sessions: number
+    requests_handled: number
+    adapters: number
+  }
+  error?: string
 }
 
 const MB = 1024 * 1024
@@ -132,7 +150,7 @@ class MockSource implements DataSource {
   private download: DownloadTask
   private elapsed = 0
 
-  constructor(links: Link[]) {
+  constructor(links: Link[], coreAvailable: boolean) {
     const chunks = buildChunks(0.58, 14, ['a', 'b'])
 
     this.download = {
@@ -202,10 +220,14 @@ class MockSource implements DataSource {
       rulesHit: 9,
       accelSeconds: 8040,
       core: {
-        running: true,
-        entry: '系统代理 127.0.0.1:7890',
+        running: coreAvailable,
+        entry: coreAvailable ? '系统代理 127.0.0.1:7890' : '未连接',
         pipe: '\\\\.\\pipe\\hypernet-core',
         version: '0.1.0',
+        uptimeSeconds: 0,
+        sessions: 0,
+        requests: 0,
+        adapters: 0,
       },
       extensions: { edge: true, chrome: true },
     }
@@ -328,10 +350,33 @@ class MockSource implements DataSource {
     this.state.tasks = this.state.tasks.filter((x) => x.id !== id)
     for (const fn of this.listeners) fn(this.state)
   }
+
+  applyCoreStatus(probe: CoreStatusProbe): void {
+    const c = this.state.core
+    if (probe.running && probe.status) {
+      c.running = true
+      c.version = probe.status.server_version
+      c.uptimeSeconds = probe.status.uptime_seconds
+      c.sessions = probe.status.sessions
+      c.requests = probe.status.requests_handled
+      c.adapters = probe.status.adapters
+      c.entry = probe.status.mode === 'service' ? '系统代理（服务模式）' : '系统代理（控制台模式）'
+      c.error = undefined
+    } else {
+      c.running = false
+      c.entry = '未连接'
+      c.uptimeSeconds = 0
+      c.sessions = 0
+      c.requests = 0
+      c.adapters = 0
+      c.error = probe.error
+    }
+    for (const fn of this.listeners) fn(this.state)
+  }
 }
 
-export function createDataSource(links: Link[]): DataSource {
-  const src = new MockSource(links.length ? links : demoLinks())
+export function createDataSource(links: Link[], coreAvailable = true): DataSource {
+  const src = new MockSource(links.length ? links : demoLinks(), coreAvailable)
   src.start()
   return src
 }

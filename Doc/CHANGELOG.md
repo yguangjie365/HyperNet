@@ -141,3 +141,12 @@
 - **新增 `scripts/service.ps1`**：install / uninstall / start / stop / restart / status，供管理员终端一键复核。
 - 详见 `Doc/P0-1_服务基础设施验证报告.md`。git 提交：b6886b5。
 
+## v2.2 UI ↔ Core 衔接（2026-12-09）
+
+- **新增 `crates/hypernet-app/src/core_bridge.rs`**：Tauri 命令 `core_probe` 作为管道代理（WebView 无法直接开命名管道）。每次探测 = 连一次 → `engine.hello` → `engine.status` → 断开；在工作线程执行并限时 2 秒，避免 Core 卡住时拖住 Tauri 的 IPC 处理。
+- **前端混合数据源**：`DataSource` 新增 `applyCoreStatus()`；`MockSource` 的速率仍为模拟，但 `core` 字段改由真实探测结果覆盖（运行态、版本、uptime、会话数、请求数、网卡数、失败原因）。视图代码零改动。
+- **轮询策略**：5 秒一次，浏览器预览模式不轮询（`coreAvailable=false` 时保留演示值）。
+- **日志收敛**：Core 原来每次连接/断开各记一行，UI 周期探测会让日志翻倍；改为**会话结束时汇总一行**（`时长=9ms 请求=2`），配合 5 秒间隔，日志量降到约 1/5，5 MB 轮转约一天一滚。
+- **实测**：Core 控制台模式 + UI release 同时运行，状态栏正确显示「Core 服务 运行中 · 入口 系统代理（控制台模式）· v0.1.0」；Core 日志可见来自 `hypernet-app.exe` 的周期性握手，每次会话 4–9 ms、请求 2 次。
+- git 提交：（见下）。
+

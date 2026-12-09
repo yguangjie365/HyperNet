@@ -9,7 +9,7 @@
 import './styles/index.css'
 import { h } from './lib/dom'
 import { app } from './lib/app'
-import { adaptersToLinks, demoLinks, type RawAdapter } from './lib/datasource'
+import { adaptersToLinks, demoLinks, type CoreStatusProbe, type RawAdapter } from './lib/datasource'
 import type { Link } from './lib/types'
 import { createTitlebar } from './components/titlebar'
 import { createSidebar } from './components/sidebar'
@@ -39,8 +39,10 @@ async function loadLinks(): Promise<Link[]> {
 }
 
 async function boot(): Promise<void> {
+  const tauri = isTauri()
   const links = await loadLinks()
-  app.init(links)
+  // Tauri 模式下先显示「未运行」，由探测结果决定；浏览器预览保留演示值
+  app.init(links, !tauri)
 
   const views: View[] = [
     createOverview(),
@@ -68,6 +70,12 @@ async function boot(): Promise<void> {
     const current = activeView()
     if (current) current.update(s)
   })
+
+  // Core 状态轮询：真实数据来自命名管道（经 Tauri 代理）
+  if (tauri) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    app.startCorePolling(() => invoke<CoreStatusProbe>('core_probe'))
+  }
 }
 
 boot().catch((err) => {

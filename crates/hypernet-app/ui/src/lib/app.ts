@@ -4,7 +4,7 @@
  * 视图只订阅、不持有全局状态，便于后续把 MockSource 换成 IpcSource 而不动视图。
  */
 
-import { createDataSource, type DataSource } from './datasource'
+import { createDataSource, type CoreStatusProbe, type DataSource } from './datasource'
 import type { Link, Snapshot } from './types'
 
 export type ViewId = 'p1' | 'p2' | 'p3' | 'p4' | 'p5'
@@ -29,6 +29,7 @@ class AppState {
   private themeListeners = new Set<ThemeListener>()
 
   private media: MediaQueryList = window.matchMedia('(prefers-color-scheme: dark)')
+  private coreTimer = 0
 
   get source(): DataSource {
     if (!this._source) throw new Error('AppState 未初始化')
@@ -52,8 +53,8 @@ class AppState {
     return this._resolved
   }
 
-  init(links: Link[]): void {
-    this._source = createDataSource(links)
+  init(links: Link[], coreAvailable = true): void {
+    this._source = createDataSource(links, coreAvailable)
     this._snapshot = this._source.snapshot()
 
     this._source.subscribe((s) => {
@@ -63,6 +64,33 @@ class AppState {
 
     this.initTheme()
     this.initView()
+  }
+
+  /**
+   * 启动 Core 状态轮询。探测函数由调用方注入（Tauri 用 invoke，浏览器可用桩），
+   * 这样 AppState 不直接依赖 Tauri API。
+   */
+  startCorePolling(probe: () => Promise<CoreStatusProbe>, intervalMs = 5000): void {
+    const tick = async (): Promise<void> => {
+      try {
+        const result = await probe()
+        this.source.applyCoreStatus(result)
+      } catch (e) {
+        this.source.applyCoreStatus({
+          running: false,
+          error: e instanceof Error ? e.message : String(e),
+        })
+      }
+    }
+    void tick()
+    this.coreTimer = window.setInterval(() => void tick(), intervalMs)
+  }
+
+  stopCorePolling(): void {
+    if (this.coreTimer) {
+      window.clearInterval(this.coreTimer)
+      this.coreTimer = 0
+    }
   }
 
   onSnapshot(fn: SnapshotListener): void {
