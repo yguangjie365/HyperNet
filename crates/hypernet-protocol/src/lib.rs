@@ -43,8 +43,11 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// 当前版本（P0 收口）：IPv4 聚合 + TUN 入口 + UDP 转发均已实测；
-    /// 下载接管与 ICMP 聚合尚未实现。
+    /// 当前版本（P2 起）：IPv4 聚合 + TUN 入口 + UDP 转发均已实测；
+    /// 下载接管在 P2 接入（ICMP 聚合仍未实现）。
+    ///
+    /// 注意：方法名保持 `p0_baseline` 不改（additive 演进纪律），
+    /// 仅 `download_takeover` 能力位随 P2 实现打开。
     pub fn p0_baseline() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
@@ -52,7 +55,7 @@ impl Capabilities {
             ipv6_aggregation: false,
             udp: true,
             icmp: false,
-            download_takeover: false,
+            download_takeover: true,
             proxy_entry: true,
             tun_entry: true,
         }
