@@ -397,4 +397,6 @@ P1 剩余核心项一次做完，单测 20→28：
 - **验证**：`cargo test --workspace` 85 passed（1 ignored）/ 0 failed，`cargo check --workspace` 零警告，`tsc --noEmit` 通过。
 - **本轮未做**：Bridge→Core 真实命名管道连接（两阶段认证）、Range HTTP 请求与按偏移写盘、工作窃取与尾块竞速、扩展 ID 回填与浏览器加载实机验证、安装包（P3）。
 - **同日修复**：用户实机执行注册脚本时，Chrome/Edge 的 `NativeMessagingHosts` 父链不存在，`New-Item -Force` 报"该子项不存在，因此无法删除子项目录树"；改为逐级创建父键。重跑通过，两处注册表值与 manifest 的 `allowed_origins` 已回读确认（提交 ce660f1）。
-- git 提交：51196be / 653a892 / aecb87e / f4affc8 / ce660f1。
+- **同日修复（实机）**：扩展加载后 Service Worker 报 `Cannot read properties of undefined (reading 'addListener')` + `Status code: 15`，下载接管完全不触发。根因是手写 `chrome.d.ts` 将完成事件错声明为 `onCompleted`，而 Chrome 实际 API 为 `onComplete`；因声明由我们自己维护，tsc 无法捕获该偏差。修正声明与调用，并新增 `safeListen` 安全注册，使单个 API 缺失只跳过该监听器而不再拖垮整个 Worker。提交 708ad40。
+- **教训**：手写类型声明无法替代真实 API 契约；Service Worker 顶层注册应一律走安全包装，把"启动即崩"降级为可观测的单点告警。
+- git 提交：51196be / 653a892 / aecb87e / f4affc8 / ce660f1 / 708ad40。
