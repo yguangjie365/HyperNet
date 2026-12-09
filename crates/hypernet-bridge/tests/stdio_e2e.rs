@@ -48,8 +48,9 @@ fn native_host_round_trip_over_stdio() {
 }
 
 /// 当 Core（console 模式）运行时，probeSize 应返回真实的 size 结果。
-/// 用 `IGNORE_CORE_E2E=1` 跳过（默认运行；Core 未起时也可容忍 core_error）。
+/// 默认忽略：依赖 Core 运行 + 外网可达，确定性验证请用 downloader 的本地夹具。
 #[test]
+#[ignore = "requires running Core + reachable voidtools"]
 fn probe_size_against_running_core() {
     if std::env::var("IGNORE_CORE_E2E").is_ok() {
         return;
@@ -86,4 +87,62 @@ fn probe_size_against_running_core() {
         "expected real size or core_error, got {reply}"
     );
     let _ = child.wait();
+}
+
+/// 完整闭环：takeOver → Core download.start → curl Range 下载 → 落盘。
+/// 需要 Core 运行且外部站点可用；默认忽略（voidtools 对测试流量会限速封禁，
+/// 确定性验证请用 hypernet-downloader 的本地夹具测试 engine_e2e.rs）。
+#[test]
+#[ignore = "requires running Core + reachable voidtools; use engine_e2e.rs for deterministic coverage"]
+fn take_over_downloads_real_file() {
+    if std::env::var("IGNORE_CORE_E2E").is_ok() {
+        return;
+    }
+
+    let target = std::env::temp_dir().join("hypernet-e2e");
+    let _ = std::fs::create_dir_all(&target);
+    let staged = target.join("Everything-1.5.0.1424b.x64-Setup.exe");
+    let _ = std::fs::remove_file(&staged);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hypernet-bridge"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn bridge");
+
+    let request = serde_json::json!({
+        "type": "takeOver",
+        "url": "https://www.voidtools.com/Everything-1.5.0.1424b.x64-Setup.exe",
+        "filename": "Everything-1.5.0.1424b.x64-Setup.exe",
+        "totalBytes": 3071656,
+        "targetDir": target.to_string_lossy(),
+    });
+    let payload = serde_json::to_vec(&request).expect("serialize");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(&(payload.len() as u32).to_le_bytes()).expect("prefix");
+    stdin.write_all(&payload).expect("payload");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut prefix = [0u8; 4];
+    stdout.read_exact(&mut prefix).expect("read prefix");
+    let len = u32::from_le_bytes(prefix) as usize;
+    let mut body = vec![0u8; len];
+    stdout.read_exact(&mut body).expect("read body");
+    let reply: serde_json::Value = serde_json::from_slice(&body).expect("parse");
+
+    eprintln!("[take_over_downloads_real_file] reply = {reply}");
+    assert_eq!(reply["type"], "accepted", "takeOver should be accepted: {reply}");
+    let _ = child.wait();
+
+    // 轮询等待落盘（最多 30s）。
+    let started = std::time::Instant::now();
+    while !staged.exists() && started.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(staged.exists(), "downloaded file not found: {}", staged.display());
+    let size = std::fs::metadata(&staged).expect("metadata").len();
+    assert_eq!(size, 3071656, "downloaded size mismatch: {size}");
+    eprintln!("[take_over_downloads_real_file] downloaded {} bytes", size);
+    let _ = std::fs::remove_file(&staged);
 }

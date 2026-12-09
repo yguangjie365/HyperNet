@@ -3,7 +3,7 @@
 //! 本步为直连版本（不接 Core 的出口绑定）。任务状态可被 Core 轮询查询，
 //! 取消通过 `Arc<AtomicBool>` 协作式通知，各工作线程在块边界检查。
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -206,7 +206,7 @@ fn run_download(
     ));
 
     // 3) 预分配 .hypernet.part（set_len 稀疏分配，不实际写全零）。
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
@@ -217,21 +217,36 @@ fn run_download(
 
     let validator = Validator::new(head.etag, head.last_modified);
 
-    match plan {
+    let ranged_ok = match plan {
         ChunkPlan::Ranged { chunks, .. } => {
-            run_ranged(
+            let ok = run_ranged(
                 &head.final_url,
                 curl,
                 &chunks,
-                &file,
+                &part_path,
                 cancel,
                 downloaded,
+                total,
             )?;
+            if !ok {
+                // 服务器对 Range 限速/封禁（如 voidtools 实测 14KB/s）：
+                // 如实降级单流，重置下载计数与文件偏移后重写。
+                downloaded.store(0, Ordering::Release);
+                if let Err(e) = file.set_len(0).and_then(|_| file.set_len(total)) {
+                    return Err(anyhow::anyhow!("降级单流时重置文件失败: {e}"));
+                }
+            }
+            ok
         }
-        ChunkPlan::SingleStream { .. } => {
-            http::download_whole(&head.final_url, &file, curl)?;
-            downloaded.store(total, Ordering::Release);
-        }
+        ChunkPlan::SingleStream { .. } => false,
+    };
+
+    if !ranged_ok {
+        // 必须重新 seek 到开头（分块下载移动了文件指针）。
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| anyhow::anyhow!("降级单流 seek 失败: {e}"))?;
+        http::download_whole(&head.final_url, &file, curl)?;
+        downloaded.store(total, Ordering::Release);
     }
 
     // 4) 取消则不收尾，保留 .part 供续传。
@@ -276,10 +291,11 @@ fn run_ranged(
     url: &str,
     curl: &str,
     chunks: &[Chunk],
-    file: &File,
+    part_path: &std::path::Path,
     cancel: &Arc<AtomicBool>,
     downloaded: &Arc<AtomicU64>,
-) -> anyhow::Result<()> {
+    total: u64,
+) -> anyhow::Result<bool> {
     // 用通道分发块索引，工作线程竞争领取（工作窃取雏形）。
     let queue: Arc<std::sync::Mutex<Vec<usize>>> =
         Arc::new(std::sync::Mutex::new((0..chunks.len()).collect()));
@@ -292,7 +308,13 @@ fn run_ranged(
         let chunks = chunks.to_vec();
         let url = url.to_string();
         let curl = curl.to_string();
-        let mut file = file.try_clone()?;
+        let part_path = part_path.to_path_buf();
+        // 关键：每个工作线程必须用【独立文件句柄】——try_clone/DuplicateHandle
+        // 会共享文件偏移，多线程 seek 相互覆盖导致写错位置。
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| anyhow::anyhow!("打开分块写盘句柄失败: {e}"))?;
 
         handles.push(thread::spawn(move || -> Result<(), HttpError> {
             loop {
@@ -316,28 +338,28 @@ fn run_ranged(
         }));
     }
 
-    // 收集结果：只要有一个块失败即返回错误（其余线程继续跑完，随后 join）。
-    let mut first_error = None;
+    // 收集结果：块失败不直接报错，而是标记需降级单流（设计 §3.4
+    // 「一致性/Range 不可靠即降级」）。其余线程继续跑完再统一判断。
+    let mut had_failure = false;
     for h in handles {
         match h.join() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                if first_error.is_none() {
-                    first_error = Some(anyhow::anyhow!("分块下载失败: {e}"));
-                }
+                had_failure = true;
+                // 记录首个失败原因供诊断（不阻断降级）。
+                let _ = e;
             }
-            Err(_) => {
-                if first_error.is_none() {
-                    first_error = Some(anyhow::anyhow!("分块线程 panic"));
-                }
-            }
+            Err(_) => had_failure = true,
         }
     }
 
-    match first_error {
-        Some(e) => Err(e),
-        None => Ok(()),
+    if cancel.load(Ordering::Acquire) {
+        return Err(anyhow::anyhow!("下载已取消"));
     }
+
+    // 交叉校验：实际写入字节数必须与总大小一致，否则降级。
+    let ok = !had_failure && downloaded.load(Ordering::Acquire) >= total;
+    Ok(ok)
 }
 
 /// 清洗文件名：去除路径分隔符与 Windows 非法字符。

@@ -145,8 +145,10 @@ pub fn download_chunk(
             "--ssl-no-revoke",
             "--connect-timeout",
             "10",
+            // 单块 30s 超时：服务器对 Range 限速时可快速判定并降级单流，
+            // 避免 300s 长等待拖死整个任务（voidtools 实测 14KB/s）。
             "--max-time",
-            "300",
+            "30",
             "-r",
             &range,
             url,

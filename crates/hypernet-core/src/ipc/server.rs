@@ -624,6 +624,31 @@ fn dispatch(
                         params.url,
                         params.total_bytes
                     ));
+                    // 任务结果异步落定，起一个轻量观察线程记日志（诊断用，不影响状态）。
+                    let observed = Arc::clone(&task);
+                    thread::spawn(move || {
+                        loop {
+                            let st = observed.status();
+                            if matches!(
+                                st.state,
+                                hypernet_downloader::engine::TaskState::Completed
+                                    | hypernet_downloader::engine::TaskState::Failed
+                                    | hypernet_downloader::engine::TaskState::Canceled
+                            ) {
+                                logging::info(format!(
+                                    "下载任务结束 id={} state={:?} bytes={}/{} path={:?} error={:?}",
+                                    observed.id(),
+                                    st.state,
+                                    st.downloaded,
+                                    st.total.unwrap_or(0),
+                                    st.path,
+                                    st.error,
+                                ));
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                    });
                     let result = proto::DownloadStartResult {
                         task_id: task.id().to_string(),
                     };
