@@ -79,7 +79,13 @@ $probeUrl = "http://$probeHost"
 $curlBase = @("-s", "--noproxy", "*", "--max-time", "10",
               "--resolve", "${probeHost}:80:${probeIp}", "$probeUrl/")
 
-$direct = (& curl.exe @curlBase 2>$null | Select-Object -First 1)
+# baseline: retry a couple of times, the first TCP handshake after idle can stall
+$direct = $null
+for ($i = 0; $i -lt 3; $i++) {
+    $direct = (& curl.exe @curlBase 2>$null | Select-Object -First 1)
+    if ($direct) { break }
+    Start-Sleep -Milliseconds 800
+}
 Write-Host "  direct egress IP: $direct"
 
 # ---------------- 1. proxy ----------------

@@ -213,3 +213,23 @@
 - **新增 `probe-tun routes` 命令**：`GetIpForwardTable2` 打印路由表，无需管理员，可与 `route print -4` 对照。它是 ROW2 布局的自证手段（104 字节 + 默认路由字段断言），也是方法论转折点：先读通再写。
 - 环回防御经真实数据验证：`IP_UNICAST_IF` 的优先级高于路由表，`/1` 路由指向 TUN 时绑定物理网卡的 socket 仍直连外网。E2 入口的生死线成立。
 - 详见 `Doc/P0-2_网络闭环验证报告.md` §7「三个实测才暴露的坑」。git 提交：7957294 / 813cdc8。
+
+## v4.0 P0-3 用户态协议栈集成实测通过（2026-12-09）
+
+```
+adapter: 'HyPerNet'  desc='tun2socks Tunnel'  ifIndex=52  status=Up
+routes up after ~3.5s
+via TUN : 223.160.134.103 , 111.163.141.206 , 223.160.134.103 , 111.163.141.206 ...
+distinct egress IPs: 2
+PASS: traffic went through TUN and egressed via two different links.
+clean: no routes or adapter left behind
+```
+
+- **架构：所有权分离**。tun2socks 创建 Wintun 并**独占 session**（数据面）；Rust 只按适配器名找到 IfIndex、配 IP/路由/回滚（控制面）。跨进程不需要传句柄，只靠名字对齐。
+- **为什么必须这样分**：实测 `--no-session` 时 `oper=0` 且 DAD 10s 卡在 Tentative；有 session 时 `oper=5(Dormant)`、DAD 3400ms 完成。**DAD 需要 session**，而 session 独占，两者不能在同一进程里。
+- **三层证据链闭合**：tun2socks 日志见 `10.99.0.1:xxx <-> ...`（TUN 内连接）→ 代理日志见 `出口 WLAN/LAN` 交替 → 公网回显 `223.160.134.103` / `111.163.141.206` 交替。
+- **顺带验证 TUN 全局生效**：日志里出现非探测目标（系统其它应用的 443 流量），同样被 `--noproxy` 之外的流量劫持进 TUN 并正常转发，最大一例 14285 字节。
+- **环境**（全部免提权）：Go 1.27.5（官方 zip 解压到 `%LOCALAPPDATA%`）+ tun2socks v2.7.0（`CGO_ENABLED=0` 构建，17.3 MB）。中科大源 26 MB/s vs 阿里云 16 KB/s。
+- **四个坑**：`HTTP_PROXY` 环境变量让 curl 绕过 TUN（假通过）；TUN 生效后 DNS 断（须提前 `--resolve`）；`1.1.1.1:443` 不可达；tun2socks 的 pflag 单横线陷阱（`-device` 被拆成 `-d` + `"evice"`）与 `wintun://` 非合法 driver（应为 `tun://`）。
+- **下一个阻断项：DNS 与 UDP**——决定用户能否正常上网，优先级高于性能与调度。
+- 详见 `Doc/P0-3_用户态协议栈集成验证报告.md`。git 提交：108bd40 / 2a91cc1。
