@@ -1,0 +1,19 @@
+[package]
+name = "hypernet-core"
+version.workspace = true
+edition.workspace = true
+description = "HyPerNet Core：Windows 服务 + 命名管道 RPC 服务端"
+
+[[bin]]
+name = "hypernet-core"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hypernet-protocol = { path = "../hypernet-protocol" }
+hypernet-nics = { path = "../hypernet-nics" }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"

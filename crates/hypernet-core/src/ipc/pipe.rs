@@ -1,0 +1,269 @@
+//! 命名管道 Win32 封装（手写 FFI，延续 hypernet-nics 的做法，避免 windows-rs 版本漂移）。
+//!
+//! 设计要点：
+//! - 服务端实例用 `PIPE_REJECT_REMOTE_CLIENTS`，远端无法连接。
+//! - DACL 通过 SDDL 显式设置：SYSTEM / Administrators 完全控制，Authenticated Users 读写。
+//! - 阻塞模式（PIPE_WAIT），每连接一线程；连接数上限由实例数控制。
+//! - 读侧按行切分，处理粘包与半包。
+
+use std::ffi::c_void;
+use std::io;
+
+pub type Handle = isize;
+pub const INVALID_HANDLE_VALUE: Handle = -1;
+
+const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+const PIPE_WAIT: u32 = 0x0000_0000;
+const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+const ERROR_PIPE_CONNECTED: u32 = 535;
+const SDDL_REVISION_1: u32 = 1;
+
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut c_void,
+    b_inherit_handle: i32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateNamedPipeW(
+        name: *const u16,
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buffer_size: u32,
+        in_buffer_size: u32,
+        default_timeout: u32,
+        sa: *const SecurityAttributes,
+    ) -> Handle;
+    fn ConnectNamedPipe(pipe: Handle, overlapped: *mut c_void) -> i32;
+    fn DisconnectNamedPipe(pipe: Handle) -> i32;
+    fn ReadFile(h: Handle, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> i32;
+    fn WriteFile(h: Handle, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> i32;
+    fn CloseHandle(h: Handle) -> i32;
+    fn GetLastError() -> u32;
+    fn GetNamedPipeClientProcessId(pipe: Handle, pid: *mut u32) -> i32;
+    fn LocalFree(p: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl: *const u16,
+        revision: u32,
+        sd: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+fn last_error() -> io::Error {
+    io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 默认 DACL：SYSTEM 与管理员完全控制，已认证用户可读写。
+/// 不授予 Everyone，也不授予匿名；远端连接另由 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝。
+pub const DEFAULT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+
+/// 一个管道实例（服务端）。
+pub struct PipeInstance {
+    handle: Handle,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_len: usize,
+}
+
+impl PipeInstance {
+    /// 创建一个尚未连接的实例。
+    pub fn create(path: &str, sddl: &str) -> io::Result<Self> {
+        let name = to_wide(path);
+        let sddl_w = to_wide(sddl);
+
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let mut sd_size: u32 = 0;
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                &mut sd_size,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                &sa,
+            )
+        };
+
+        // 描述符已复制进内核对象，可以释放
+        unsafe {
+            LocalFree(sd);
+        }
+
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+
+        Ok(Self {
+            handle,
+            read_buf: vec![0u8; 64 * 1024],
+            read_pos: 0,
+            read_len: 0,
+        })
+    }
+
+    /// 阻塞等待客户端连接。
+    pub fn wait_for_client(&self) -> io::Result<()> {
+        let ok = unsafe { ConnectNamedPipe(self.handle, std::ptr::null_mut()) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_CONNECTED {
+            // 客户端在 ConnectNamedPipe 之前就接上了，属正常情况
+            return Ok(());
+        }
+        Err(io::Error::from_raw_os_error(err as i32))
+    }
+
+    /// 取已连接客户端的进程 ID。
+    pub fn client_pid(&self) -> Option<u32> {
+        let mut pid: u32 = 0;
+        let ok = unsafe { GetNamedPipeClientProcessId(self.handle, &mut pid) };
+        if ok != 0 {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    /// 读一行（\n 结尾，自动去掉 \r）。EOF 返回 None。
+    pub fn read_line(&mut self) -> io::Result<Option<String>> {
+        loop {
+            // 缓冲区里已有换行？
+            if let Some(idx) = self.read_buf[self.read_pos..self.read_len]
+                .iter()
+                .position(|&b| b == b'\n')
+            {
+                let line_end = self.read_pos + idx;
+                let mut line = String::from_utf8_lossy(&self.read_buf[self.read_pos..line_end]).into_owned();
+                self.read_pos = line_end + 1;
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+                return Ok(Some(line));
+            }
+
+            // 剩余数据前移，腾出空间
+            if self.read_pos > 0 {
+                self.read_buf.copy_within(self.read_pos..self.read_len, 0);
+                self.read_len -= self.read_pos;
+                self.read_pos = 0;
+            }
+            if self.read_len == self.read_buf.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "单帧超长"));
+            }
+
+            let mut n: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    self.read_buf[self.read_len..].as_mut_ptr(),
+                    (self.read_buf.len() - self.read_len) as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                // ERROR_BROKEN_PIPE(109) / ERROR_PIPE_NOT_CONNECTED(233)
+                if err == 109 || err == 233 {
+                    if self.read_len > self.read_pos {
+                        let mut line =
+                            String::from_utf8_lossy(&self.read_buf[self.read_pos..self.read_len])
+                                .into_owned();
+                        self.read_pos = self.read_len;
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                        return Ok(Some(line));
+                    }
+                    return Ok(None);
+                }
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            self.read_len += n as usize;
+        }
+    }
+
+    /// 写一行（自动补 \n）并刷新。
+    pub fn write_line(&self, line: &str) -> io::Result<()> {
+        let mut data = Vec::with_capacity(line.len() + 1);
+        data.extend_from_slice(line.as_bytes());
+        data.push(b'\n');
+
+        let mut written_total = 0usize;
+        while written_total < data.len() {
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    data[written_total..].as_ptr(),
+                    (data.len() - written_total) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error());
+            }
+            if written == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "写入 0 字节"));
+            }
+            written_total += written as usize;
+        }
+        Ok(())
+    }
+
+    /// 断开当前客户端，实例可重新 ConnectNamedPipe。
+    pub fn disconnect(&self) {
+        unsafe {
+            DisconnectNamedPipe(self.handle);
+        }
+    }
+}
+
+impl Drop for PipeInstance {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}

@@ -1,0 +1,187 @@
+//! HyPerNet Core 入口。
+//!
+//! 同一个二进制承担三种角色：
+//! - 无参数（由 SCM 拉起）→ Windows 服务
+//! - `--console` → 前台运行，便于开发与调试
+//! - `--ping` → 客户端冒烟测试（握手 / ping / status / 错误路径）
+//!
+//! 另外提供 `--install` / `--uninstall` / `--status` 管理服务（需管理员）。
+
+mod ipc;
+mod logging;
+mod process;
+mod service;
+mod state;
+
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
+
+use hypernet_protocol as proto;
+use state::CoreState;
+
+static GLOBAL_STATE: OnceLock<Arc<CoreState>> = OnceLock::new();
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(String::as_str) {
+        None => run_service_mode(),
+        Some("--console") => run_console(),
+        Some("--ping") => run_ping(),
+        Some("--stop") => run_stop(),
+        Some("--install") => run_install(),
+        Some("--uninstall") => run_uninstall(),
+        Some("--status") => run_status(),
+        Some("--help") | Some("-h") => {
+            print_help();
+            0
+        }
+        Some(other) => {
+            eprintln!("未知参数: {other}\n");
+            print_help();
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn print_help() {
+    println!(
+        "HyperNet Core {}\n\
+         \n\
+         用法:\n\
+           hypernet-core              作为 Windows 服务运行（由 SCM 调用）\n\
+           hypernet-core --console    前台运行（开发/调试）\n\
+           hypernet-core --ping       连接管道做协议冒烟测试\n\
+           hypernet-core --stop       请求控制台模式的 Core 优雅退出\n\
+           hypernet-core --install    安装服务（需管理员）\n\
+           hypernet-core --uninstall  卸载服务（需管理员）\n\
+           hypernet-core --status     查询服务状态\n\
+         \n\
+         管道: {}",
+        env!("CARGO_PKG_VERSION"),
+        proto::CORE_PIPE_PATH
+    );
+}
+
+/* ---------------- 服务模式 ---------------- */
+
+fn run_service_mode() -> i32 {
+    match service::start_dispatcher() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("以服务方式启动失败: {e:#}");
+            eprintln!("如果是在终端里手动运行，请加 --console");
+            1
+        }
+    }
+}
+
+/* ---------------- 控制台模式 ---------------- */
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+    if let Some(st) = GLOBAL_STATE.get() {
+        st.begin_shutdown();
+        ipc::server::poke(proto::CORE_PIPE_PATH);
+    }
+    // 返回 1 表示已处理，阻止默认的立即终止，给清理留时间
+    1
+}
+
+fn run_console() -> i32 {
+    if let Err(e) = logging::init(false) {
+        eprintln!("日志初始化失败（继续运行）: {e}");
+    }
+    logging::info("Core 控制台模式启动");
+
+    let state = Arc::new(CoreState::new("console"));
+    let _ = GLOBAL_STATE.set(Arc::clone(&state));
+    unsafe {
+        SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    }
+
+    let ipc_state = Arc::clone(&state);
+    let ipc_thread = thread::spawn(move || {
+        ipc::server::accept_loop(ipc_state, proto::CORE_PIPE_PATH);
+    });
+
+    println!("Core 已启动（控制台模式）");
+    println!("  管道: {}", proto::CORE_PIPE_PATH);
+    if let Some(p) = logging::current_path() {
+        println!("  日志: {}", p.display());
+    }
+    println!("按 Ctrl+C 退出；另开终端用 --ping 验证。");
+
+    while !state.is_shutting_down() {
+        thread::sleep(Duration::from_millis(200));
+    }
+    ipc::server::poke(proto::CORE_PIPE_PATH);
+    let _ = ipc_thread.join();
+
+    logging::info("Core 控制台模式已停止");
+    println!("已停止。");
+    0
+}
+
+/* ---------------- 客户端冒烟 ---------------- */
+
+fn run_stop() -> i32 {
+    match ipc::client::request_shutdown(proto::CORE_PIPE_PATH) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("请求退出失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_ping() -> i32 {
+    match ipc::client::smoke_test(proto::CORE_PIPE_PATH) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("协议检查失败: {e:#}");
+            1
+        }
+    }
+}
+
+/* ---------------- 服务管理 ---------------- */
+
+fn run_install() -> i32 {
+    match service::install() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("安装失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_uninstall() -> i32 {
+    match service::uninstall() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("卸载失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_status() -> i32 {
+    match service::control(&["query", service::SERVICE_NAME]) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("查询失败: {e:#}");
+            1
+        }
+    }
+}

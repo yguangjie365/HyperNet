@@ -129,3 +129,15 @@
 - **开发流程**：debug 构建走 `devUrl`，需先起 vite(1420) 或用 tauri CLI；直接 `cargo run` 得到空白窗口。交付验证用 `cargo build --release`（加载嵌入资源）。
 - git 提交：b90e204。
 
+## v2.1 P0-1 Windows 服务基础设施（2026-12-09）
+
+- **新增 `crates/hypernet-core`**：一个二进制承担三种角色——无参数（SCM 服务）、`--console`（前台调试）、`--ping`（协议冒烟客户端）；另有 `--install` / `--uninstall` / `--status` / `--stop`。
+- **命名管道**（`src/ipc/pipe.rs`，手写 Win32 FFI 延续 nics 风格）：`PIPE_REJECT_REMOTE_CLIENTS` + 显式 SDDL DACL（SYSTEM/管理员完全控制，Authenticated Users 读写，不授予 Everyone/匿名）；按行切分处理粘包与半包。
+- **协议扩展**（`hypernet-protocol`）：新增 RPC 信封 `Request` / `Response` / `RpcError`，方法常量（`engine.hello|ping|status|shutdown`）、错误码常量、`HelloParams` / `HelloResult` / `StatusResult`。
+- **鉴权模型**：`engine.hello` 必须为首个请求，未握手调用一律 `not_authenticated`；协议版本不匹配返回 `protocol_mismatch`；服务模式下 `engine.shutdown` 被拒绝（生命周期归 SCM）。
+- **日志**：文件追加 + 5 MB 轮转 + stderr 镜像；服务模式写 `%ProgramData%`，控制台模式写 `%LOCALAPPDATA%`；UTC 时间戳手工换算，零时间库依赖。审计记录客户端 PID 与进程映像名。
+- **生命周期**：`CoreState` 持 shutdown 标志；停止时用"自连接 poke"唤醒阻塞的 `ConnectNamedPipe`，accept 循环干净退出并 join 会话线程。
+- **实测**：协议冒烟 5/5（鉴权前置、握手、ping、status、未知方法）；3 路并发各自 5/5；`--stop` 优雅退出，日志完整；`--install` 因 **`sc.exe` 被环境程序黑名单拦截**未能实测（非代码问题）。
+- **新增 `scripts/service.ps1`**：install / uninstall / start / stop / restart / status，供管理员终端一键复核。
+- 详见 `Doc/P0-1_服务基础设施验证报告.md`。git 提交：（见下）。
+
