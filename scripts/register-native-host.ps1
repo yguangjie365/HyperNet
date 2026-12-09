@@ -72,9 +72,20 @@ function Ensure-RegistryKey {
 }
 
 foreach ($root in $roots) {
-    Ensure-RegistryKey -Path $root
-    New-ItemProperty -Path $root -Name "com.hypernet.bridge" -Value $manifestPath -PropertyType String -Force | Out-Null
-    Write-Output "REGISTERED: $root\com.hypernet.bridge"
+    # Chrome/Edge 要求 host 名是 NativeMessagingHosts 下的【子键】，
+    # manifest 路径放在该子键的【默认值】。写成父键下的命名值会导致
+    # 浏览器报 "Specified native messaging host not found."（本机实测）。
+    $hostKey = Join-Path $root "com.hypernet.bridge"
+
+    # 清理早期误写的同名命名值（若存在）。
+    if ((Get-Item -LiteralPath $root).GetValueNames() -contains "com.hypernet.bridge") {
+        Remove-ItemProperty -LiteralPath $root -Name "com.hypernet.bridge" -Force
+        Write-Output "CLEANED:  $root\com.hypernet.bridge (命名值)"
+    }
+
+    Ensure-RegistryKey -Path $hostKey
+    Set-ItemProperty -LiteralPath $hostKey -Name '(default)' -Value $manifestPath -Type String
+    Write-Output "REGISTERED: $hostKey (default) -> $manifestPath"
 }
 
 Write-Output "MANIFEST: $manifestPath"
