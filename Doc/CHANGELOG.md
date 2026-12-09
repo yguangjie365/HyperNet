@@ -419,4 +419,5 @@ P1 剩余核心项一次做完，单测 20→28：
 - **确定性验证**：新增本地可控 HTTP 夹具 `crates/hypernet-downloader/tests/engine_e2e.rs`（HEAD/Range/GET），2 项 E2E 通过：HEAD 正确解析 3MiB+123 与 ETag；完整下载写盘字节与内容**逐字节一致**。外部站点测试标记 `#[ignore]`（依赖 Core + 外网，易被站点限流）。
 - **实机状态**：Core console 模式运行（PID 见运行日志），`--ping` 5/5 通过；Bridge→Core `probeSize` 返回真实 `bytes=3071656, supportsRange=true`；`takeOver` 返回 `accepted taskId=dl-0`。voidtools 因测试流量封禁本机 IP，最终浏览器端到端改用 python.org 等稳定源待用户验证。
 - **遗留**：出口绑定（EgressBinder）未接，Range 请求为直连，多网卡聚合暂不生效；生产模式 Core 服务的 Bridge 授信（`HYPERNET_TRUSTED_CLIENT_DIRS` 或同目录部署）留 P3。
-- git 提交：784b201 / 91fb7b4 / afbb089 / 3f2c882 / 94d185a / 43271c7 / 66558bf / f6a0a7f / 6c3a1f2。
+- **实机补充验证（840fb0f）**：浏览器路径 `CREATED→HEAD→DECIDE→CANCEL→BRIDGE 已发送` 全通；`takeOver` 不带 targetDir 场景实机 `accepted`，Core 真实受理 python.org 任务并分块写盘（.part 达 11030264 字节）。发现两点加固：① Core download.start 失败路径补日志（此前 3 请求 0ms 结束无法定位）；② Bridge downloads_dir 按 USERPROFILE→LOCALAPPDATA 兜底，取不到显式拒绝而非注入空目录；③ curl stderr 全量入错误信息（code=000 时可见真实网络原因）+ HEAD 重试一次。python.org 直连单流较慢（约 5 分钟量级），属网络环境限制，正是出口绑定聚合的后续价值点。
+- git 提交：784b201 / 91fb7b4 / afbb089 / 3f2c882 / 94d185a / 43271c7 / 66558bf / f6a0a7f / 6c3a1f2 / 840fb0f。
