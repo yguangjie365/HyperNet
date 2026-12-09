@@ -383,4 +383,17 @@ P1 剩余核心项一次做完，单测 20→28：
 ### 待办（按优先级）
 - ~~p04 崩溃自愈回归~~ **PASS**（22:52）：kill tun2socks → 1s 内检测 → IP/路由自动回滚零残留（1168 噪声消除生效）→ 重启幂等 → stop 干净。staged tun2socks 部署变化在脚本中生效
 - E1+E2 互斥切换验证、Steam 场景 E1 聚合效率实测（>=70% 门槛）
-- P2 浏览器扩展骨架（MV3 + Native Messaging）
+- ~~P2 浏览器扩展骨架（MV3 + Native Messaging）~~ → 见 v4.15（代码骨架完成，实机待验证）
+
+## v4.15 P2 浏览器扩展骨架（代码层最小闭环，2026-12-09）
+
+> 范围纪律：只新增 crate 与扩展目录，未改动调度器、隧道生命周期等已实机验证的核心模块。
+
+- **协议 SSOT**（`hypernet-protocol`）：新增 `download.probe/start/cancel/status` 方法常量、四类扩展消息到 RPC 的映射表（`probeSize`/`takeOver`/`queryStatus`/`cancel`）、请求/结果类型与错误码；4 项映射契约单测。
+- **MV3 扩展**（`extension/`）：`onCreated` → HEAD 预检（Content-Length / Accept-Ranges / 重定向最终 URL）→ 按配置阈值决策；阈值默认 100 MiB 但**从 storage 读取，决策函数不硬编码字节数**；HEAD 不可用降级 `onChanged` 观察 `totalBytes`。静态权限仅 downloads / nativeMessaging / storage，host 权限在选项页用户手势中一次性申请；不声明浏览器并行下载是否生效。TS 源码与编译产物同仓，`tsc --noEmit` 通过。
+- **Native Messaging host**（`hypernet-bridge`）：4 字节小端长度前缀编解码、请求→`download.*`→下行消息路由、结构化拒绝；`StubCoreClient` 明确"未接 Core"而不假成功；进程级 stdio 闭环测试通过；收发写入 `%LOCALAPPDATA%\HyPerNet\bridge.log` 供手动加载验证。
+- **注册脚本**（`scripts/register-native-host.ps1`）：HKCU 写入 Chrome/Edge 的 NativeMessagingHosts，manifest 落 `%LOCALAPPDATA%`；UTF-8 with BOM（PS 5.1 编码坑）；扩展 ID 需从选项页回填后才可通过浏览器校验。
+- **Range 分块骨架**（`hypernet-downloader`）：分块计划（目标块数=并发上限×3、块大小 clamp [1 MiB, 8 MiB]、无长度/不支持 Range/过小均降级单流）、按主机动态并发窗口（2~4 起步、连续 206 提升、限流回退冷却、逻辑 tick 便于单测）、续传校验器绑定（变更则作废、不可验证则降级单流）、`.hypernet.part` 旁车元数据。18 项单测。
+- **验证**：`cargo test --workspace` 85 passed（1 ignored）/ 0 failed，`cargo check --workspace` 零警告，`tsc --noEmit` 通过。
+- **本轮未做**：Bridge→Core 真实命名管道连接（两阶段认证）、Range HTTP 请求与按偏移写盘、工作窃取与尾块竞速、扩展 ID 回填与浏览器加载实机验证、安装包（P3）。
+- git 提交：51196be / 653a892 / aecb87e / f4affc8。
