@@ -1419,6 +1419,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hypernet-config",
+ "hypernet-downloader",
  "hypernet-nics",
  "hypernet-protocol",
  "hypernet-proxy",
