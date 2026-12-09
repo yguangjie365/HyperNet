@@ -233,3 +233,21 @@ clean: no routes or adapter left behind
 - **四个坑**：`HTTP_PROXY` 环境变量让 curl 绕过 TUN（假通过）；TUN 生效后 DNS 断（须提前 `--resolve`）；`1.1.1.1:443` 不可达；tun2socks 的 pflag 单横线陷阱（`-device` 被拆成 `-d` + `"evice"`）与 `wintun://` 非合法 driver（应为 `tun://`）。
 - **下一个阻断项：DNS 与 UDP**——决定用户能否正常上网，优先级高于性能与调度。
 - 详见 `Doc/P0-3_用户态协议栈集成验证报告.md`。git 提交：108bd40 / 2a91cc1。
+
+## v4.1 DNS 与 UDP 打通 —— P0-3 完整收口（2026-12-09）
+
+```
+=== 5/6 request through TUN (6 rounds; DNS must resolve inside the tunnel) ===
+round 1: 223.160.134.103    round 2: 111.163.141.206
+round 3: 223.160.134.103    round 4: 111.163.141.206
+round 5: 223.160.134.103    round 6: 111.163.141.206
+distinct egress IPs: 2  ·  clean: no routes or adapter left behind
+```
+
+- **SOCKS5 落地**（新增 `socks5.rs` / `egress.rs`）：CONNECT + UDP ASSOCIATE，与 HTTP CONNECT 同端口自动识别（首字节 0x05）。
+- **UDP 分流设计**：每个出口一个独立 UDP socket，源 IP 不同 → 响应天然回到对应 socket；UDP 路径的域名目标显式拒绝（会绕回代理递归）；控制连接断开即结束 UDP 会话。
+- **本地先行验证**（免提权，Python 直连 SOCKS5）：`223.5.5.5:53 DNS 查询 → ANCOUNT=3` PASS。
+- **提权端到端**：去掉 `--resolve`，域名解析真实走 `系统DNS → TUN → tun2socks → SOCKS5 UDP → 代理 → 出口`，六轮严格交替。
+- **修复排查灾难**：`println!` 重定向到文件后缓冲不落盘（连接成功但日志为空）。运行时日志改 `eprintln!`（stderr 无缓冲），UDP 会话结束输出 `LAN=x WLAN=y` 分布统计。
+- **P0 阶段全部完成**：用户可正常上网的最低闭环成立（DNS + TCP + UDP 分流）。下一优先项：Core 托管 tun2socks 生命周期 + 故障恢复，然后调度策略与性能。
+- git 提交：76a9484（SOCKS5）/ 见下（文档）。

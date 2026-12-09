@@ -213,4 +213,10 @@ Say "tun2socks log (tail)"
 foreach ($f in @($logT2s, "$logT2s.err")) { if (Test-Path $f) { Get-Content $f -Encoding UTF8 -Tail 10 } }
 
 Say "proxy log (tail)"
-if (Test-Path $logProxy) { Get-Content $logProxy -Encoding UTF8 -Tail 12 }
+# runtime logs go to stderr (unbuffered); startup banner goes to stdout
+foreach ($f in @($logProxy, "$logProxy.err")) {
+    if (Test-Path $f) {
+        $c = Get-Content $f -Encoding UTF8 -Tail 14
+        if ($c) { $c }
+    }
+}
