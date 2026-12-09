@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -15,12 +15,14 @@
     src:url('./fonts/RobotoMono-Variable.woff2') format('woff2');
   }
 
+  /* ===== 深色主题（默认） ===== */
   :root{
     --bg:#1b1e20;
     --bg-secondary:#202325;
     --bg-tertiary:#202325;
     --input-bg:#242729;
     --track-bg:#262a2d;
+    --surface-active:#272b2e;
 
     --text:#eae7e2;
     --text-secondary:#a9adb2;
@@ -43,18 +45,63 @@
     --danger:#eda3a3; --danger-bg:#2c1c1c; --danger-border:#4a2a2a;
     --node-accent:#f7f4ef;
 
+    --inset-bg:rgba(255,255,255,.06);
+    --inset-border:rgba(255,255,255,.1);
+
+    --win-shadow:0 30px 70px rgba(20,24,28,.38),0 6px 18px rgba(20,24,28,.22);
+    --win-border:#0d0f10;
+    --stage-bg:radial-gradient(1200px 600px at 50% -10%, #f0f1f3 0%, transparent 60%),
+               linear-gradient(180deg,#e9eaec 0%,#dfe1e4 100%);
+
     --radius:8px;
     --font-sans:'Manrope',-apple-system,'Segoe UI Variable','Segoe UI',system-ui,sans-serif;
     --font-mono:'Roboto Mono','Cascadia Mono',Consolas,ui-monospace,monospace;
+  }
+
+  /* ===== 浅色主题（值取自 Plexo main.css 明色 token） ===== */
+  :root[data-theme="light"]{
+    --bg:#ffffff;
+    --bg-secondary:#fafafa;
+    --bg-tertiary:#f0f0f0;
+    --input-bg:#ffffff;
+    --track-bg:#e4e4e6;
+    --surface-active:#ececee;
+
+    --text:#1d1d1f;
+    --text-secondary:#6e6e73;
+    --text-tertiary:#737377;
+
+    --border:#e0e0e2;
+    --border-subtle:#ececee;
+    --border-strong:#b9b9bb;
+
+    --hero-bg:linear-gradient(180deg,#fbfbfc 0%,#f4f5f7 100%);
+    --hero-border:#e2e4e8;
+
+    --link-a:#1f8a70; --link-a-bg:#e6f6f2; --link-a-border:#b8e6dc; --link-a-text:#0e6b54;
+    --link-b:#d97706; --link-b-bg:#fef3c7; --link-b-border:#fde68a; --link-b-text:#92400e;
+    --link-c:#4f64a5; --link-c-bg:#edf0f8; --link-c-border:#cbd3ed; --link-c-text:#374984;
+    --neutral:#6b7280; --neutral-bg:#f3f4f6; --neutral-border:#e5e7eb; --neutral-text:#4b5563;
+
+    --accent:#d97706; --accent-onsolid:#ffffff;
+    --success:#1f8a70;
+    --danger:#dc2626; --danger-bg:#fef2f2; --danger-border:#fecaca;
+    --node-accent:#5f6e78;
+
+    --inset-bg:rgba(0,0,0,.035);
+    --inset-border:rgba(0,0,0,.07);
+
+    --win-shadow:0 24px 60px rgba(30,35,40,.16),0 4px 14px rgba(30,35,40,.08);
+    --win-border:#d2d3d6;
+    --stage-bg:radial-gradient(1200px 600px at 50% -10%, #f7f8f9 0%, transparent 60%),
+               linear-gradient(180deg,#e6e8ea 0%,#d8dade 100%);
   }
 
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%}
   body{
     font-family:var(--font-sans);
-    background:
-      radial-gradient(1200px 600px at 50% -10%, #f0f1f3 0%, transparent 60%),
-      linear-gradient(180deg,#e9eaec 0%,#dfe1e4 100%);
+    background:var(--stage-bg);
     -webkit-font-smoothing:antialiased;
     font-variant-ligatures:none;
     padding:26px 16px 48px;
@@ -62,6 +109,7 @@
     flex-direction:column;
     align-items:center;
     gap:16px;
+    transition:background .18s ease;
   }
 
   /* ---------- 页外说明 ---------- */
@@ -77,11 +125,11 @@
   .win{
     width:1180px;height:760px;flex:none;
     background:var(--bg);
-    border:1px solid #0d0f10;
+    border:1px solid var(--win-border);
     border-radius:12px;
     overflow:hidden;
     display:flex;flex-direction:column;
-    box-shadow:0 30px 70px rgba(20,24,28,.38),0 6px 18px rgba(20,24,28,.22);
+    box-shadow:var(--win-shadow);
     color:var(--text);
   }
   @media (max-width:1216px){ .win{zoom:.86} }
@@ -99,15 +147,30 @@
   .brand{display:flex;align-items:center;gap:9px}
   .brand .mark{
     width:16px;height:16px;border-radius:4px;
-    background:linear-gradient(135deg,#4ea89a,#d8a44c);
+    background:linear-gradient(135deg,var(--link-a),var(--link-b));
   }
   .brand .nm{font-size:13px;font-weight:700;letter-spacing:-.01em}
   .titlebar .right{display:flex;align-items:center;height:100%}
+
+  /* 主题切换（尺寸对齐 Plexo ThemeToggle：26px / r6 / 0.5px 边框） */
+  .theme-btn{
+    width:26px;height:26px;flex:none;margin-right:10px;
+    display:grid;place-items:center;border-radius:6px;
+    border:1px solid var(--border);background:var(--bg-secondary);
+    color:var(--text-secondary);
+  }
+  .theme-btn:hover{color:var(--text);border-color:var(--border-strong);background:var(--surface-active)}
+  .theme-btn svg{
+    width:15px;height:15px;stroke:currentColor;stroke-width:1.3;fill:none;
+    stroke-linecap:round;stroke-linejoin:round;
+  }
+  :root[data-theme="light"] .ic-moon{display:none}
+  :root[data-theme="dark"] .ic-sun{display:none}
   .wbtn{
     width:44px;height:44px;display:grid;place-items:center;
     color:var(--text-secondary);opacity:.8;
   }
-  .wbtn:hover{background:#26292c;opacity:1}
+  .wbtn:hover{background:var(--surface-active);opacity:1}
   .wbtn.close:hover{background:#c0392b;color:#fff}
   .wbtn svg{width:11px;height:11px;stroke:currentColor;stroke-width:1.2;fill:none}
 
@@ -142,8 +205,8 @@
     position:relative;user-select:none;
   }
   .nav-item svg{width:15px;height:15px;stroke:currentColor;stroke-width:1.5;fill:none;flex:none;opacity:.85}
-  .nav-item:hover{background:#23262a;color:var(--text)}
-  .nav-item.on{background:#272b2e;color:var(--text)}
+  .nav-item:hover{background:var(--surface-active);color:var(--text)}
+  .nav-item.on{background:var(--surface-active);color:var(--text)}
   .nav-item.on::before{
     content:"";position:absolute;left:0;top:9px;bottom:9px;width:2px;
     border-radius:2px;background:var(--accent);
@@ -391,12 +454,12 @@
     border:1px solid var(--border);border-radius:11px;background:var(--bg-secondary);
     padding:16px;
   }
-  .app.a{border-color:var(--link-a-border);background:linear-gradient(180deg,#22312e 0%,#1e2a28 100%)}
-  .app.b{border-color:var(--link-b-border);background:linear-gradient(180deg,#33291a 0%,#2a2317 100%)}
+  .app.a{border-color:var(--link-a-border);background:var(--link-a-bg)}
+  .app.b{border-color:var(--link-b-border);background:var(--link-b-bg)}
   .app .hd{display:flex;align-items:center;gap:10px}
   .app .logo{
     width:32px;height:32px;border-radius:8px;display:grid;place-items:center;
-    background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);
+    background:var(--inset-bg);border:1px solid var(--inset-border);
   }
   .app .logo svg{
     width:18px;height:18px;stroke:currentColor;stroke-width:1.7;fill:none;
@@ -406,7 +469,7 @@
   .app.b .logo{color:var(--link-b-text)}
   .app .nm{font-size:13.5px;font-weight:600}
   .app .exe{font-family:var(--font-mono);font-size:9.5px;color:var(--text-tertiary);margin-top:2px;letter-spacing:.02em}
-  .app .metrics{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,.05)}
+  .app .metrics{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle)}
   .app .m .k{font-family:var(--font-mono);font-size:8px;letter-spacing:.14em;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:5px}
   .app .m .v{font-family:var(--font-mono);font-size:16px;font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
   .app .m .v small{font-size:9px;font-weight:500;color:var(--text-secondary);margin-left:2px}
@@ -432,6 +495,68 @@
   .ext-card .st{font-family:var(--font-mono);font-size:9px;color:var(--text-tertiary);margin-top:3px;letter-spacing:.05em}
   .ext-card .ok{margin-left:auto;display:flex;align-items:center;gap:5px;font-family:var(--font-mono);font-size:8.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--link-a-text)}
   .ext-card .ok i{width:5px;height:5px;border-radius:50%;background:var(--link-a);display:block}
+
+  /* ---------- 链路详情页 ---------- */
+  .link-cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  .lcard{
+    border:1px solid var(--border);border-radius:11px;background:var(--bg-secondary);
+    padding:15px;position:relative;
+  }
+  .lcard.a{background:var(--link-a-bg);border-color:var(--link-a-border)}
+  .lcard.b{background:var(--link-b-bg);border-color:var(--link-b-border)}
+  .lcard.c{opacity:.6}
+  .lcard .hd{display:flex;align-items:center;gap:8px}
+  .lcard .hd i{width:7px;height:7px;border-radius:50%;display:block;flex:none}
+  .lcard .nm{font-size:12.5px;font-weight:600}
+  .lcard .kind{
+    margin-left:auto;font-family:var(--font-mono);font-size:8px;font-weight:500;
+    letter-spacing:.1em;padding:2px 5px;border-radius:4px;border:1px solid currentColor;opacity:.7;
+  }
+  .lcard.a .kind{color:var(--link-a-text)}
+  .lcard.b .kind{color:var(--link-b-text)}
+  .lcard.c .kind{color:var(--neutral-text)}
+  .lcard .big{
+    font-family:var(--font-mono);font-size:26px;font-weight:600;
+    letter-spacing:-.02em;line-height:1;margin-top:15px;font-variant-numeric:tabular-nums;
+  }
+  .lcard .big small{font-size:10px;font-weight:500;color:var(--text-secondary);margin-left:3px}
+  .lcard .sub{font-family:var(--font-mono);font-size:9px;color:var(--text-tertiary);margin-top:6px;letter-spacing:.03em}
+  .mgrid{
+    display:grid;grid-template-columns:1fr 1fr;gap:11px 10px;
+    margin-top:14px;padding-top:13px;border-top:1px solid var(--border-subtle);
+  }
+  .mgrid .k{
+    font-family:var(--font-mono);font-size:8px;letter-spacing:.13em;
+    text-transform:uppercase;color:var(--text-tertiary);margin-bottom:4px;
+  }
+  .mgrid .v{font-family:var(--font-mono);font-size:12.5px;font-weight:500;font-variant-numeric:tabular-nums}
+  .mgrid .v small{font-size:9px;color:var(--text-secondary);margin-left:1px}
+  .bind{
+    margin-top:13px;font-family:var(--font-mono);font-size:8.5px;
+    letter-spacing:.06em;color:var(--text-tertiary);
+  }
+  .bind b{color:var(--link-a-text);font-weight:500}
+
+  .two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+
+  .dist{display:flex;flex-direction:column;gap:15px}
+  .dist .row{display:flex;flex-direction:column;gap:7px}
+  .dist .top{display:flex;align-items:baseline;justify-content:space-between}
+  .dist .nm{font-size:11.5px;font-weight:500;display:flex;align-items:center;gap:7px}
+  .dist .nm i{width:6px;height:6px;border-radius:50%;display:block}
+  .dist .val{font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+  .dist .bar2{height:6px;border-radius:9999px;background:var(--track-bg);overflow:hidden}
+  .dist .bar2 i{display:block;height:100%;border-radius:9999px}
+
+  .vlist{display:flex;flex-direction:column}
+  .vrow{display:flex;align-items:center;gap:10px;height:40px;border-top:1px solid var(--border-subtle)}
+  .vrow:first-child{border-top:none}
+  .vrow .lv{font-family:var(--font-mono);font-size:9px;letter-spacing:.1em;color:var(--text-tertiary);width:22px}
+  .vrow .nm{font-size:11.5px;color:var(--text)}
+  .vrow .rt{margin-left:auto;display:flex;align-items:center;gap:8px}
+  .vrow .rt em{font-family:var(--font-mono);font-size:9.5px;color:var(--text-tertiary);font-style:normal}
+  .check2{width:14px;height:14px;border-radius:50%;display:grid;place-items:center;background:var(--link-a);flex:none}
+  .check2 svg{width:8px;height:8px;stroke:var(--bg);stroke-width:2.6;fill:none}
 
   /* ---------- 设置页 ---------- */
   .settings{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
@@ -511,6 +636,10 @@
     </div>
     <div class="right">
       <span class="pill"><i class="dot glow"></i>2 条链路已聚合</span>
+      <button class="theme-btn" id="themeBtn" aria-label="切换深色/浅色主题">
+        <svg class="ic-moon" viewBox="0 0 16 16"><path d="M13.5 9.85A5.6 5.6 0 0 1 6.15 2.5a5.6 5.6 0 1 0 7.35 7.35Z"/></svg>
+        <svg class="ic-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M14.5 8h-1.6M3.1 8H1.5M12.4 3.6l-1.13 1.13M4.73 11.27L3.6 12.4M12.4 12.4l-1.13-1.13M4.73 4.73L3.6 3.6"/></svg>
+      </button>
       <div class="wbtn"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></div>
       <div class="wbtn"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx=".6"/></svg></div>
       <div class="wbtn close"><svg viewBox="0 0 12 12"><path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8"/></svg></div>
@@ -534,14 +663,17 @@
           <span>应用加速</span>
         </div>
         <div class="nav-item" data-p="p4">
+          <svg viewBox="0 0 24 24"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+          <span>链路详情</span>
+        </div>
+        <div class="nav-item" data-p="p5">
           <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12M20 17h0"/><circle cx="16" cy="7" r="1.6"/><circle cx="10" cy="12" r="1.6"/><circle cx="18" cy="17" r="1.6"/></svg>
           <span>设置</span>
         </div>
       </nav>
       <div class="side-foot">
         CORE SERVICE<br><b>● RUNNING</b><br>
-        入口 E1 · 系统代理<br>
-        阈值 100 MB
+        入口 E1 · 系统代理
       </div>
     </aside>
 
@@ -554,29 +686,29 @@
           <!-- 合并示意图 -->
           <svg viewBox="0 0 300 116" style="width:300px;height:116px;overflow:visible">
             <!-- 链路 A 标签 -->
-            <circle cx="8" cy="26" r="3.2" fill="#4ea89a"/>
-            <text x="19" y="22" font-family="Roboto Mono, monospace" font-size="8.5" letter-spacing="1.4" fill="#8d9196">WLAN · 链路 A</text>
-            <text x="19" y="36" font-family="Roboto Mono, monospace" font-size="12" font-weight="600" fill="#7fc9bb">12.6<tspan font-size="8.5" font-weight="500" fill="#8d9196"> MB/s</tspan></text>
+            <circle cx="8" cy="26" r="3.2" fill="var(--link-a)"/>
+            <text x="19" y="22" font-family="Roboto Mono, monospace" font-size="8.5" letter-spacing="1.4" fill="var(--text-tertiary)">WLAN · 链路 A</text>
+            <text x="19" y="36" font-family="Roboto Mono, monospace" font-size="12" font-weight="600" fill="var(--link-a-text)">12.6<tspan font-size="8.5" font-weight="500" fill="var(--text-tertiary)"> MB/s</tspan></text>
             <!-- 链路 B 标签 -->
-            <circle cx="8" cy="90" r="3.2" fill="#d8a44c"/>
-            <text x="19" y="86" font-family="Roboto Mono, monospace" font-size="8.5" letter-spacing="1.4" fill="#8d9196">热点 · 链路 B</text>
-            <text x="19" y="100" font-family="Roboto Mono, monospace" font-size="12" font-weight="600" fill="#e8bb6d">15.3<tspan font-size="8.5" font-weight="500" fill="#8d9196"> MB/s</tspan></text>
+            <circle cx="8" cy="90" r="3.2" fill="var(--link-b)"/>
+            <text x="19" y="86" font-family="Roboto Mono, monospace" font-size="8.5" letter-spacing="1.4" fill="var(--text-tertiary)">热点 · 链路 B</text>
+            <text x="19" y="100" font-family="Roboto Mono, monospace" font-size="12" font-weight="600" fill="var(--link-b-text)">15.3<tspan font-size="8.5" font-weight="500" fill="var(--text-tertiary)"> MB/s</tspan></text>
 
             <!-- 虚线汇聚 -->
-            <path d="M96 30 C140 30 150 52 176 56" fill="none" stroke="#4ea89a" stroke-width="1.6"
+            <path d="M96 30 C140 30 150 52 176 56" fill="none" stroke="var(--link-a)" stroke-width="1.6"
                   stroke-dasharray="5 4" stroke-linecap="round" opacity=".85"/>
-            <path d="M100 94 C144 94 152 66 176 60" fill="none" stroke="#d8a44c" stroke-width="1.6"
+            <path d="M100 94 C144 94 152 66 176 60" fill="none" stroke="var(--link-b)" stroke-width="1.6"
                   stroke-dasharray="5 4" stroke-linecap="round" opacity=".85"/>
 
             <!-- 合并节点 -->
-            <circle cx="180" cy="58" r="5.2" fill="none" stroke="#eae7e2" stroke-width="1.4"/>
-            <circle cx="180" cy="58" r="2.4" fill="#eae7e2"/>
+            <circle cx="180" cy="58" r="5.2" fill="none" stroke="var(--text)" stroke-width="1.4"/>
+            <circle cx="180" cy="58" r="2.4" fill="var(--text)"/>
 
             <!-- COMBINED 标签 -->
-            <text x="196" y="46" font-family="Roboto Mono, monospace" font-size="8" letter-spacing="1.5" fill="#8d9196">COMBINED</text>
+            <text x="196" y="46" font-family="Roboto Mono, monospace" font-size="8" letter-spacing="1.5" fill="var(--text-tertiary)">COMBINED</text>
             <!-- 箭头 -->
-            <path d="M196 58 H228" stroke="#eae7e2" stroke-width="3.4" stroke-linecap="round"/>
-            <path d="M222 51.5 L231 58 L222 64.5" fill="#eae7e2"/>
+            <path d="M196 58 H228" stroke="var(--text)" stroke-width="3.4" stroke-linecap="round"/>
+            <path d="M222 51.5 L231 58 L222 64.5" fill="var(--text)"/>
           </svg>
 
           <!-- 总速率 -->
@@ -593,29 +725,29 @@
           <!-- 吞吐曲线 -->
           <div>
             <div class="lbl" style="margin-bottom:6px">吞吐 · 最近 3 秒</div>
-            <svg viewBox="0 0 320 118" style="width:100%;height:118px;overflow:visible">
+            <svg viewBox="0 0 320 118" style="width:100%;height:118px;overflow:visible;color:var(--text-tertiary)">
               <defs>
                 <linearGradient id="gA" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#4ea89a" stop-opacity=".62"/>
-                  <stop offset="100%" stop-color="#4ea89a" stop-opacity=".12"/>
+                  <stop offset="0%" stop-color="var(--link-a)" stop-opacity=".62"/>
+                  <stop offset="100%" stop-color="var(--link-a)" stop-opacity=".12"/>
                 </linearGradient>
                 <linearGradient id="gB" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#d8a44c" stop-opacity=".52"/>
-                  <stop offset="100%" stop-color="#d8a44c" stop-opacity=".08"/>
+                  <stop offset="0%" stop-color="var(--link-b)" stop-opacity=".52"/>
+                  <stop offset="100%" stop-color="var(--link-b)" stop-opacity=".08"/>
                 </linearGradient>
               </defs>
               <!-- 参考线 -->
-              <line x1="0" y1="30" x2="320" y2="30" stroke="#23262a" stroke-width="1"/>
-              <line x1="0" y1="66" x2="320" y2="66" stroke="#23262a" stroke-width="1"/>
-              <line x1="0" y1="102" x2="320" y2="102" stroke="#23262a" stroke-width="1"/>
+              <line x1="0" y1="30" x2="320" y2="30" stroke="currentColor" stroke-opacity="0.16" stroke-width="1"/>
+              <line x1="0" y1="66" x2="320" y2="66" stroke="currentColor" stroke-opacity="0.16" stroke-width="1"/>
+              <line x1="0" y1="102" x2="320" y2="102" stroke="currentColor" stroke-opacity="0.16" stroke-width="1"/>
               <!-- 链路 A 面积（底层，从底边到 A 曲线） -->
               <path d="M0 104 L42 80 L92 64 L146 52 L196 60 L244 74 L286 86 L320 93 L320 112 L0 112 Z" fill="url(#gA)"/>
               <!-- 链路 B 增量面积（堆叠在 A 之上，从 A 曲线到总量曲线） -->
               <path d="M0 104 L42 62 L92 38 L146 20 L196 26 L244 48 L286 74 L320 88 L320 93 L286 86 L244 74 L196 60 L146 52 L92 64 L42 80 Z" fill="url(#gB)"/>
               <!-- 总速率线 -->
               <path d="M0 104 L42 62 L92 38 L146 20 L196 26 L244 48 L286 74 L320 88"
-                    fill="none" stroke="#f7f4ef" stroke-width="1.6" stroke-linejoin="round"/>
-              <circle cx="320" cy="88" r="2.6" fill="#f7f4ef"/>
+                    fill="none" stroke="var(--node-accent)" stroke-width="1.6" stroke-linejoin="round"/>
+              <circle cx="320" cy="88" r="2.6" fill="var(--node-accent)"/>
             </svg>
           </div>
         </div>
@@ -746,8 +878,8 @@
           <div class="grid-wrap">
             <div class="grid-head">
               <div class="legend">
-                <span><i style="background:#4ea89a"></i>WLAN</span>
-                <span><i style="background:#d8a44c"></i>手机热点</span>
+                <span><i style="background:var(--link-a)"></i>WLAN</span>
+                <span><i style="background:var(--link-b)"></i>手机热点</span>
               </div>
               <div class="meta" style="font-family:var(--font-mono);font-size:9.5px;color:var(--text-tertiary);letter-spacing:.05em">14 块 · 每块 8 MB</div>
             </div>
@@ -766,12 +898,12 @@
               <div class="meta" style="font-family:var(--font-mono);font-size:9.5px;color:var(--text-tertiary);letter-spacing:.05em">按字节占比</div>
             </div>
             <div class="cbar">
-              <i style="width:47%;background:#4ea89a"></i>
-              <i style="width:53%;background:#d8a44c"></i>
+              <i style="width:47%;background:var(--link-a)"></i>
+              <i style="width:53%;background:var(--link-b)"></i>
             </div>
             <div style="display:flex;flex-direction:column;gap:7px">
-              <div class="crow"><i style="background:#4ea89a"></i>WLAN<span class="r">2.9 GB · 47%</span></div>
-              <div class="crow"><i style="background:#d8a44c"></i>手机热点<span class="r">3.3 GB · 53%</span></div>
+              <div class="crow"><i style="background:var(--link-a)"></i>WLAN<span class="r">2.9 GB · 47%</span></div>
+              <div class="crow"><i style="background:var(--link-b)"></i>手机热点<span class="r">3.3 GB · 53%</span></div>
             </div>
           </div>
 
@@ -781,14 +913,14 @@
               <div>链路</div><div>进度</div><div>占比</div><div>速率</div><div>已下载</div>
             </div>
             <div class="trow">
-              <div class="nm"><i style="background:#4ea89a"></i>WLAN <span class="streampill">4 流</span></div>
+              <div class="nm"><i style="background:var(--link-a)"></i>WLAN <span class="streampill">4 流</span></div>
               <div><div class="bar"><i style="width:47%"></i></div></div>
               <div class="num hi">47%</div>
               <div class="num">8.7 MB/s</div>
               <div class="num">2.9 GB</div>
             </div>
             <div class="trow">
-              <div class="nm"><i style="background:#d8a44c"></i>手机热点 <span class="streampill">4 流</span></div>
+              <div class="nm"><i style="background:var(--link-b)"></i>手机热点 <span class="streampill">4 流</span></div>
               <div><div class="bar b"><i style="width:53%"></i></div></div>
               <div class="num hi">53%</div>
               <div class="num">9.9 MB/s</div>
@@ -804,25 +936,25 @@
             </div>
             <div class="streams">
               <div class="srow2">
-                <div class="ln"><i style="background:#4ea89a"></i>WLAN</div>
+                <div class="ln"><i style="background:var(--link-a)"></i>WLAN</div>
                 <div>Stream #1</div>
                 <div class="d">Chunk #3 · 范围请求 206 · 8 MB</div>
                 <div class="r">2.2 MB/s</div>
               </div>
               <div class="srow2">
-                <div class="ln"><i style="background:#d8a44c"></i>手机热点</div>
+                <div class="ln"><i style="background:var(--link-b)"></i>手机热点</div>
                 <div>Stream #2</div>
                 <div class="d">Chunk #7 · 范围请求 206 · 8 MB</div>
                 <div class="r">2.6 MB/s</div>
               </div>
               <div class="srow2">
-                <div class="ln"><i style="background:#4ea89a"></i>WLAN</div>
+                <div class="ln"><i style="background:var(--link-a)"></i>WLAN</div>
                 <div>Stream #3</div>
                 <div class="d">Chunk #4 · 范围请求 206 · 8 MB</div>
                 <div class="r">2.1 MB/s</div>
               </div>
               <div class="srow2">
-                <div class="ln"><i style="background:#d8a44c"></i>手机热点</div>
+                <div class="ln"><i style="background:var(--link-b)"></i>手机热点</div>
                 <div>Stream #4</div>
                 <div class="d">Chunk #8 · 范围请求 206 · 8 MB</div>
                 <div class="r">2.5 MB/s</div>
@@ -895,19 +1027,19 @@
                 <div>进程</div><div style="text-align:left">出口策略</div><div style="text-align:left">连接数</div><div>状态</div>
               </div>
               <div class="trow" style="grid-template-columns:1fr 130px 90px 80px">
-                <div class="nm"><i style="background:#4ea89a"></i>steam.exe <span class="streampill">PROXY</span></div>
+                <div class="nm"><i style="background:var(--link-a)"></i>steam.exe <span class="streampill">PROXY</span></div>
                 <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">加权轮询 1:1</div>
                 <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">24</div>
                 <div style="text-align:right"><span class="tag a">加速中</span></div>
               </div>
               <div class="trow" style="grid-template-columns:1fr 130px 90px 80px">
-                <div class="nm"><i style="background:#d8a44c"></i>wegame.exe <span class="streampill">PROXY</span></div>
+                <div class="nm"><i style="background:var(--link-b)"></i>wegame.exe <span class="streampill">PROXY</span></div>
                 <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">加权轮询 1:1</div>
                 <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">12</div>
                 <div style="text-align:right"><span class="tag b">加速中</span></div>
               </div>
               <div class="trow" style="grid-template-columns:1fr 130px 90px 80px">
-                <div class="nm"><i style="background:#8d9196"></i>epicgameslauncher.exe <span class="streampill">DIRECT</span></div>
+                <div class="nm"><i style="background:var(--neutral)"></i>epicgameslauncher.exe <span class="streampill">DIRECT</span></div>
                 <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">直连（未启用）</div>
                 <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">0</div>
                 <div style="text-align:right"><span class="tag">未加速</span></div>
@@ -950,8 +1082,148 @@
         </div>
       </section>
 
-      <!-- ============ P4 设置 ============ -->
+      <!-- ============ P4 链路详情 ============ -->
       <section class="page" id="p4">
+        <div class="content" style="padding-top:18px">
+
+          <div>
+            <div class="sec-head">
+              <div class="lbl">链路详情</div>
+              <div class="meta">3 张网卡 · 2 张已启用 · 加权轮询 1 : 1</div>
+            </div>
+            <div class="link-cards">
+
+              <div class="lcard a">
+                <div class="hd"><i style="background:var(--link-a)"></i><div class="nm">WLAN</div><div class="kind">WIFI</div></div>
+                <div class="big">12.6<small>MB/s</small></div>
+                <div class="sub">Intel AX211 · IfIndex 11</div>
+                <div class="mgrid">
+                  <div><div class="k">延迟</div><div class="v">12<small>ms</small></div></div>
+                  <div><div class="k">丢包</div><div class="v">0.0<small>%</small></div></div>
+                  <div><div class="k">累计流量</div><div class="v">4.2<small>GB</small></div></div>
+                  <div><div class="k">权重</div><div class="v">1×</div></div>
+                </div>
+                <div class="bind">出口绑定 <b>IP_UNICAST_IF</b> · Network 序</div>
+              </div>
+
+              <div class="lcard b">
+                <div class="hd"><i style="background:var(--link-b)"></i><div class="nm">手机热点</div><div class="kind">USB</div></div>
+                <div class="big">15.3<small>MB/s</small></div>
+                <div class="sub">iPhone USB · IfIndex 14</div>
+                <div class="mgrid">
+                  <div><div class="k">延迟</div><div class="v">67<small>ms</small></div></div>
+                  <div><div class="k">丢包</div><div class="v">0.3<small>%</small></div></div>
+                  <div><div class="k">累计流量</div><div class="v">4.9<small>GB</small></div></div>
+                  <div><div class="k">权重</div><div class="v">1×</div></div>
+                </div>
+                <div class="bind">出口绑定 <b style="color:var(--link-b-text)">IP_UNICAST_IF</b> · Network 序</div>
+              </div>
+
+              <div class="lcard c">
+                <div class="hd"><i style="background:var(--link-c)"></i><div class="nm">以太网</div><div class="kind">ETH</div></div>
+                <div class="big">— <small>MB/s</small></div>
+                <div class="sub">Realtek RTL8168 · IfIndex 8</div>
+                <div class="mgrid">
+                  <div><div class="k">延迟</div><div class="v">—</div></div>
+                  <div><div class="k">丢包</div><div class="v">—</div></div>
+                  <div><div class="k">累计流量</div><div class="v">0<small>B</small></div></div>
+                  <div><div class="k">权重</div><div class="v">—</div></div>
+                </div>
+                <div class="bind">未连接 · 插入网线后自动启用</div>
+              </div>
+
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div class="panel">
+              <div class="ph">
+                <div class="lbl">实时速率分布</div>
+                <div class="meta" style="font-family:var(--font-mono);font-size:9.5px;color:var(--text-tertiary)">合计 27.9 MB/s</div>
+              </div>
+              <div class="pb">
+                <div class="dist">
+                  <div class="row">
+                    <div class="top"><div class="nm"><i style="background:var(--link-a)"></i>WLAN</div><div class="val">12.6 MB/s · 45%</div></div>
+                    <div class="bar2"><i style="width:45%;background:var(--link-a)"></i></div>
+                  </div>
+                  <div class="row">
+                    <div class="top"><div class="nm"><i style="background:var(--link-b)"></i>手机热点</div><div class="val">15.3 MB/s · 55%</div></div>
+                    <div class="bar2"><i style="width:55%;background:var(--link-b)"></i></div>
+                  </div>
+                  <div class="row" style="opacity:.5">
+                    <div class="top"><div class="nm"><i style="background:var(--link-c)"></i>以太网</div><div class="val">未连接</div></div>
+                    <div class="bar2"><i style="width:0%;background:var(--link-c)"></i></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="ph">
+                <div class="lbl">出口绑定验证</div>
+                <div class="meta" style="font-family:var(--font-mono);font-size:9.5px;color:var(--link-a-text)">三级全通过</div>
+              </div>
+              <div class="pb" style="padding-top:4px;padding-bottom:6px">
+                <div class="vlist">
+                  <div class="vrow">
+                    <div class="lv">L1</div>
+                    <div class="nm">本地地址绑定</div>
+                    <div class="rt"><em>192.168.1.2</em><div class="check2"><svg viewBox="0 0 12 12"><path d="M2.5 6.2l2.4 2.4L9.5 3.8"/></svg></div></div>
+                  </div>
+                  <div class="vrow">
+                    <div class="lv">L2</div>
+                    <div class="nm">路由预期</div>
+                    <div class="rt"><em>IfIndex 11</em><div class="check2"><svg viewBox="0 0 12 12"><path d="M2.5 6.2l2.4 2.4L9.5 3.8"/></svg></div></div>
+                  </div>
+                  <div class="vrow">
+                    <div class="lv">L3</div>
+                    <div class="nm">远端回显源地址</div>
+                    <div class="rt"><em>一致</em><div class="check2"><svg viewBox="0 0 12 12"><path d="M2.5 6.2l2.4 2.4L9.5 3.8"/></svg></div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="sec-head">
+              <div class="lbl">接口明细</div>
+              <div class="meta">MTU 1500 · 双栈 IPv4 / IPv6</div>
+            </div>
+            <div class="tbl">
+              <div class="thead" style="grid-template-columns:150px 150px 1fr 80px 96px">
+                <div>链路</div><div style="text-align:left">接口</div><div style="text-align:left">IPv4</div><div style="text-align:left">MTU</div><div>状态</div>
+              </div>
+              <div class="trow" style="grid-template-columns:150px 150px 1fr 80px 96px;height:42px">
+                <div class="nm"><i style="background:var(--link-a)"></i>WLAN</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">en0 / IfIndex 11</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">192.168.1.2 / 24</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">1500</div>
+                <div style="text-align:right"><span class="tag a">已启用</span></div>
+              </div>
+              <div class="trow" style="grid-template-columns:150px 150px 1fr 80px 96px;height:42px">
+                <div class="nm"><i style="background:var(--link-b)"></i>手机热点</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">feth0 / IfIndex 14</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">10.44.148.209 / 24</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">1500</div>
+                <div style="text-align:right"><span class="tag b">已启用</span></div>
+              </div>
+              <div class="trow" style="grid-template-columns:150px 150px 1fr 80px 96px;height:42px;opacity:.6">
+                <div class="nm"><i style="background:var(--link-c)"></i>以太网</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">eth0 / IfIndex 8</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">—</div>
+                <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-secondary)">1500</div>
+                <div style="text-align:right"><span class="tag">未连接</span></div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+      <!-- ============ P5 设置 ============ -->
+      <section class="page" id="p5">
         <div class="content" style="padding-top:18px">
           <div class="settings">
             <div style="display:flex;flex-direction:column;gap:16px">
@@ -963,7 +1235,7 @@
                 </div>
                 <div class="pb">
                   <div class="srow">
-                    <i style="width:6px;height:6px;border-radius:50%;background:#4ea89a;display:block"></i>
+                    <i style="width:6px;height:6px;border-radius:50%;background:var(--link-a);display:block"></i>
                     <div>
                       <div class="nm">WLAN</div>
                       <div class="ds">192.168.1.2 · IfIndex 11</div>
@@ -974,7 +1246,7 @@
                     </div>
                   </div>
                   <div class="srow">
-                    <i style="width:6px;height:6px;border-radius:50%;background:#d8a44c;display:block"></i>
+                    <i style="width:6px;height:6px;border-radius:50%;background:var(--link-b);display:block"></i>
                     <div>
                       <div class="nm">手机热点</div>
                       <div class="ds">10.44.148.209 · IfIndex 14</div>
@@ -985,7 +1257,7 @@
                     </div>
                   </div>
                   <div class="srow" style="opacity:.55">
-                    <i style="width:6px;height:6px;border-radius:50%;background:#7e93bd;display:block"></i>
+                    <i style="width:6px;height:6px;border-radius:50%;background:var(--link-c);display:block"></i>
                     <div>
                       <div class="nm">以太网</div>
                       <div class="ds">未连接 · IfIndex 8</div>
@@ -1120,7 +1392,7 @@
                       <div class="nm">主题</div>
                       <div class="ds">跟随系统</div>
                     </div>
-                    <div class="rt"><div class="seg"><span>浅色</span><span class="on">深色</span><span>系统</span></div></div>
+                    <div class="rt"><div class="seg" id="themeSeg"><span data-theme-opt="light">浅色</span><span data-theme-opt="dark" class="on">深色</span><span data-system>系统</span></div></div>
                   </div>
                 </div>
               </div>
@@ -1136,7 +1408,6 @@
   <div class="statusbar">
     <span class="it"><i></i>Core 服务 <b>运行中</b></span>
     <span class="it"><i></i>入口 <b>系统代理 127.0.0.1:7890</b></span>
-    <span class="it"><i class="warn"></i>接管阈值 <b>100 MB</b></span>
     <span class="sp"></span>
     <span class="it">聚合 <b>27.9 MB/s</b></span>
     <span class="it">v0.1.0</span>
@@ -1161,6 +1432,31 @@
 
   var h = location.hash.replace('#','');
   if (h && document.getElementById(h)) show(h);
+
+  /* ---- 主题切换 ---- */
+  function setTheme(t){
+    document.documentElement.dataset.theme = t;
+    var opts = document.querySelectorAll('[data-theme-opt]');
+    for (var i=0;i<opts.length;i++) opts[i].classList.toggle('on', opts[i].getAttribute('data-theme-opt') === t);
+  }
+
+  var tb = document.getElementById('themeBtn');
+  if (tb) tb.addEventListener('click', function(){
+    setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  var seg = document.getElementById('themeSeg');
+  if (seg) seg.addEventListener('click', function(e){
+    var t = e.target.getAttribute('data-theme-opt');
+    if (t) { setTheme(t); return; }
+    if (e.target.hasAttribute('data-system')) {
+      setTheme(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+    }
+  });
+
+  /* 便于截图/分享：?theme=light|dark 直接指定 */
+  var mt = location.search.match(/theme=(light|dark)/);
+  if (mt) setTheme(mt[1]);
 </script>
 </body>
 </html>

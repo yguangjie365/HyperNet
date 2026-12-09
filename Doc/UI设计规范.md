@@ -1,10 +1,10 @@
-# HyPerNet UI 设计规范 v1.0
+# HyPerNet UI 设计规范 v1.1
 
-- 版本：v1.0
+- 版本：v1.1（用户确认四项决策，补齐浅色模式与链路详情页）
 - 日期：2026-12-09
 - 设计蓝本：`SourceCode/plexo`（Plexo v2 设计系统）
 - 适用：HyPerNet 桌面端（Tauri 2 / WebView2，Windows 10/11）
-- 状态：**待用户确认效果图后定稿**
+- 状态：**设计方向已确认，token 冻结，可进入 P0-1 前端实现**
 
 ---
 
@@ -26,7 +26,7 @@
 
 ## 1. 设计基因（六条不可妥协的原则）
 
-1. **石墨底，不发蓝**。背景是中性偏暖的深灰（`#1b1e20`），不是纯黑也不是深蓝。整个界面像一块仪表板，而非网页。
+1. **石墨底，不发蓝；浅色是纯白，不是米黄**。深色背景用中性偏暖的深灰（`#1b1e20`），不是纯黑也不是深蓝；浅色背景用纯白 `#ffffff`、卡片 `#fafafa`。两套主题共用同一组语义 token，只有值不同——**任何时候都不允许在组件里写死颜色**。
 2. **数字用等宽，标签用大写**。任何会跳动的数字（速率、字节、百分比、耗时）必须 `Roboto Mono` + `tabular-nums`，防止宽度抖动。分区标题必须大写 + 字距 `0.12em` + 9~11px + 次级灰。
 3. **双色即链路**。青绿（teal）与琥珀（amber）不是装饰色，是**链路身份色**。一张网卡从头到尾只有一种颜色，贯穿图例、图表、进度块、表格行。
 4. **靠边框分区，不靠阴影**。卡片用 `1px` 细边框 + 极淡底色区分层级；阴影只用于浮层（popover/dialog）。
@@ -78,11 +78,53 @@
 | `--color-danger-border` | `#4a2a2a` | 危险按钮边框 |
 | `--node-accent` | `#f7f4ef` | 图表总速率描边（近白，取自品牌节点色） |
 
-### 2.4 浅色主题（跟随系统）
+### 2.4 浅色主题（完整 token，值取自 Plexo 明色版）
 
-关键差异：`--bg` `#ffffff`、`--bg-secondary` `#fafafa`、`--text` `#1d1d1f`、`--border` `#e0e0e2`；链路色改为浅底版本（teal `#1f8a70` / amber `#d97706` / steel `#4f64a5`），淡底改为 `#e6f6f2` / `#fef3c7` / `#edf0f8`。
+| Token | 值 | 用途 |
+|---|---|---|
+| `--bg` | `#ffffff` | 窗口底色 |
+| `--bg-secondary` | `#fafafa` | 卡片 / 面板 |
+| `--bg-tertiary` | `#f0f0f0` | 次级面板 |
+| `--input-bg` | `#ffffff` | 输入框、分段槽 |
+| `--track-bg` | `#e4e4e6` | 进度轨道、未完成方块 |
+| `--text` | `#1d1d1f` | 主文字 |
+| `--text-secondary` | `#6e6e73` | 次级文字 |
+| `--text-tertiary` | `#737377` | 三级文字 / 大写标签 |
+| `--border` | `#e0e0e2` | 常规边框 |
+| `--border-subtle` | `#ececee` | 极淡分隔线 |
+| `--border-strong` | `#b9b9bb` | 强调边框 |
+| `--hero-bg` | `linear-gradient(180deg,#fbfbfc,#f4f5f7)` | 顶部分区 |
+| `--hero-border` | `#e2e4e8` | 顶部分区下边框 |
 
-> **Hero 区在浅色主题下仍保持深色面板**（`hero-bg` 浅色版为 `#fbfbfc→#f4f5f7` 的浅灰渐变，不做深色）。这是 Plexo 的刻意设计：顶部速度区是"仪表"，随主题切换但保持自身对比度。
+链路色（浅色版为深饱和色 + 浅淡底，与深色版**同色系不同明度**）：
+
+| 链路 | solid | bg | border | text |
+|---|---|---|---|---|
+| A / Wi-Fi（teal） | `#1f8a70` | `#e6f6f2` | `#b8e6dc` | `#0e6b54` |
+| B / 热点（amber） | `#d97706` | `#fef3c7` | `#fde68a` | `#92400e` |
+| C / 以太网（steel） | `#4f64a5` | `#edf0f8` | `#cbd3ed` | `#374984` |
+| 中性 | `#6b7280` | `#f3f4f6` | `#e5e7eb` | `#4b5563` |
+
+功能色：`--color-accent` `#d97706`（实底上用白字）、`--color-success` `#1f8a70`、`--color-danger` `#dc2626`（底 `#fef2f2` / 边 `#fecaca`）、`--node-accent` `#5f6e78`（图表总速率描边，浅色下是深灰蓝而非白）。
+
+> **更正（v1.1）**：Hero 区**跟随主题变浅**，不是"始终深色面板"。Plexo 明色版的 `--hero-bg` 是 `#fbfbfc→#f4f5f7` 浅灰渐变，与白色页面靠 `hero-border` `#e2e4e8` 区分。此前 v1.0 描述有误。
+>
+> **浅色下的图表参考线不能再用 `--border`**：`#ececee` 在白底上几乎不可见。Plexo 源码的解法是用 `currentColor` + `stroke-opacity: 0.12`（即低透明度文字色），两套主题都成立。
+
+### 2.5 主题切换机制
+
+Plexo 依赖 Electron 的 `nativeTheme.themeSource` + CSS `prefers-color-scheme`。HyPerNet 采用更灵活的实现：
+
+```css
+:root { /* 深色为默认值 */ }
+:root[data-theme="light"] { /* 浅色覆盖 */ }
+```
+
+- 三态：**浅色 / 深色 / 跟随系统**（设置页分段控件）。
+- 快捷切换：标题栏右侧 26×26 图标按钮（深色显示月亮、浅色显示太阳，与 Plexo `ThemeToggle` 一致）。
+- "跟随系统"时监听 `prefers-color-scheme` 变更并同步 `data-theme`。
+- 切换带 `background .18s ease` 过渡；`prefers-reduced-motion` 下取消。
+- 选择持久化到配置，重启保持。
 
 ---
 
@@ -326,42 +368,54 @@ HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
 │ 200px  ├─────────────────────────────────────────────────┤
 │        │  内容区（滚动，20px 内边距）                     │
 │ 导航    │                                                 │
-│ 4 项    │                                                 │
+│ 5 项    │                                                 │
 │        │                                                 │
 ├────────┴─────────────────────────────────────────────────┤
-│ 状态栏 32px：服务 Core 运行中 · 入口 系统代理:7890 · 阈值 100MB│
+│ 状态栏 32px：服务 Core 运行中 · 入口 系统代理:7890 · 聚合速率│
 └──────────────────────────────────────────────────────────┘
 ```
 
 - 窗口最小尺寸：**960 × 640**；默认 **1180 × 760**。
-- 侧栏：200px 固定，导航项 34px 高，选中态用 `--bg-tertiary` + 左侧 2px accent 竖条。
-- 状态栏常驻，展示全局健康度（服务、入口、阈值）——这是"可操作、可显示状态"需求的落点。
+- 侧栏：200px 固定，导航项 34px 高，选中态用 `--surface-active` + 左侧 2px accent 竖条。
+- 状态栏常驻，展示全局健康度（服务运行态、流量入口、聚合速率）——这是"可操作、可显示状态"需求的落点。
+- **接管阈值不在状态栏常驻**：只在设置页展示（用户决策：避免主界面信息过载）。
 
-### 7.2 四个页面
+### 7.2 五个页面
 
 **P1 总览（Overview）**
-- Hero：聚合速率 + 链路合并示意图（两条虚线汇入节点）+ 吞吐曲线。
-- 中部：活跃任务列表（下载接管 + 应用加速混合，各带类型徽章）。
-- 右侧/下部：链路卡片两枚（A/B），显示速率、ping、分配权重。
+- Hero 三栏：链路合并示意图（两条虚线汇入节点 + 白色箭头 + `COMBINED` 标签）/ 聚合速率 38px / 吞吐曲线（标注 `吞吐 · 最近 3 秒`）。
+- 活跃任务列表（下载接管 + 应用加速 + 已暂停混合，各带类型徽章；暂停行整体 `opacity .74`）。
+- 链路状态：两枚链路卡片（A/B），显示当前速率、延迟、IfIndex。
+- 底部今日统计五栏：今日加速 / 平均速率 / 峰值 / 节省时间 / 已完成任务。
 
 **P2 下载接管（Downloads）**
-- 选中任务详情：文件名 + 大小 + 进度 + 剩余时间。
-- 分块进度网格（标志性）。
-- 各链路贡献横向条（按字节比例染色）。
-- Stream 表格（链路 / 进度 / 占比 / 速率 / 已下载）。
-- 底部操作：暂停 / 取消 / 在文件夹中显示。
+- 文件头：扩展名方块 + 文件名 + 大小/进度/剩余 + 右侧当前速率。
+- 分块进度网格（标志性，铺满一行）。
+- 各链路贡献横向条（按字节比例染色）+ 图例。
+- 链路表格（链路 / 进度 / 占比 / 速率 / 已下载）。
+- 连接明细：Stream #N · Chunk #M · 范围请求 206 · 单流速率。
+- 底部操作：保存路径提示 + 暂停 / 取消。
 
 **P3 应用加速（Apps）**
-- Steam / WeGame 卡片：进程是否运行、连接数、实时速率、命中规则数、代理端口。
-- **明确标注"连接级加速，不接管文件下载"**。
-- 应用规则列表（进程名 → 加速开关 → 出口策略）。
-- 浏览器扩展状态卡片（Edge / Chrome / Native Messaging 通道）。
+- Steam / WeGame 卡片：连接数、速率、命中规则数（用链路色淡底）。
+- **明确标注"连接级加速，不接管文件下载"**（说明块带信息图标）。
+- 加速规则表（进程 / 出口策略 / 连接数 / 状态）。
+- 浏览器接管通道（Edge / Chrome + Native Messaging 状态）。
+- 底部统计条：今日加速流量 / 当前连接 / 平均速率 / 命中规则 / 加速时长。
 
-**P4 设置（Settings）**
-- 链路管理（启用/禁用、权重、颜色）。
-- 下载阈值（100MB 滑块 + 说明）。
+**P4 链路详情（Links）** —— 独立成页
+- 三张链路大卡：名称+类型徽章、当前速率 26px、型号+IfIndex、2×2 指标网格（延迟 / 丢包 / 累计流量 / 权重）、出口绑定方式（`IP_UNICAST_IF` · Network 序）。
+- 未连接链路整体 `opacity .6`，速率显示 `—`，并提示"插入网线后自动启用"。
+- 两栏：左「实时速率分布」（三条横条 + 百分比）/ 右「出口绑定验证」（L1 本地地址 / L2 路由预期 / L3 远端回显，逐项勾选）。
+- 接口明细表：链路 / 接口 / IPv4 / MTU / 状态。
+
+**P5 设置（Settings）**
+- 链路管理（启用/禁用开关、权重分段 1×/2×/3×、颜色）。
+- **下载接管阈值（100 MB 滑块 + 说明）——阈值唯一展示位置**。
+- 下载行为（每服务器并发流、保存位置、完成后打开文件夹）。
 - 入口模式（系统代理 E1 / TUN E2 / WFP E3），带推荐标记与风险提示。
-- 服务与权限、开机启动、主题。
+- 服务与权限（Core 服务、命名管道、开机自启）。
+- 外观（浅色 / 深色 / 系统）。
 
 ### 7.3 空状态
 
@@ -396,13 +450,13 @@ HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
 ## 10. 设计 token 汇总（可直接落地为 CSS 变量）
 
 ```css
-:root {
-  /* 深色（默认） */
+:root {                                  /* 深色（默认） */
   --bg: #1b1e20;
   --bg-secondary: #202325;
   --bg-tertiary: #202325;
   --input-bg: #242729;
   --track-bg: #262a2d;
+  --surface-active: #272b2e;
 
   --text: #eae7e2;
   --text-secondary: #a9adb2;
@@ -415,22 +469,20 @@ HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
   --hero-bg: linear-gradient(180deg, #202325 0%, #1b1e20 100%);
   --hero-border: #2b2f33;
 
-  --color-link-a: #4ea89a;  --color-link-a-bg: #22312e;
-  --color-link-a-border: #3a5450; --color-link-a-text: #7fc9bb;
-  --color-link-b: #d8a44c;  --color-link-b-bg: #33291a;
-  --color-link-b-border: #54421f; --color-link-b-text: #e8bb6d;
-  --color-link-c: #7e93bd;  --color-link-c-bg: #232a38;
-  --color-link-c-border: #3a4660; --color-link-c-text: #a7b8db;
-  --color-neutral: #8d9196; --color-neutral-bg: #26292c;
-  --color-neutral-border: #3a3f44; --color-neutral-text: #a9adb2;
+  --link-a: #4ea89a; --link-a-bg: #22312e; --link-a-border: #3a5450; --link-a-text: #7fc9bb;
+  --link-b: #d8a44c; --link-b-bg: #33291a; --link-b-border: #54421f; --link-b-text: #e8bb6d;
+  --link-c: #7e93bd; --link-c-bg: #232a38; --link-c-border: #3a4660; --link-c-text: #a7b8db;
+  --neutral: #8d9196; --neutral-bg: #26292c; --neutral-border: #3a3f44; --neutral-text: #a9adb2;
 
-  --color-accent: #d8a44c;
-  --color-accent-onsolid: #1b1408;
-  --color-success: #4ea89a;
-  --color-danger: #eda3a3;
-  --color-danger-bg: #2c1c1c;
-  --color-danger-border: #4a2a2a;
+  --accent: #d8a44c; --accent-onsolid: #1b1408;
+  --success: #4ea89a;
+  --danger: #eda3a3; --danger-bg: #2c1c1c; --danger-border: #4a2a2a;
   --node-accent: #f7f4ef;
+
+  --inset-bg: rgba(255,255,255,.06);
+  --inset-border: rgba(255,255,255,.1);
+  --win-border: #0d0f10;
+  --win-shadow: 0 30px 70px rgba(20,24,28,.38), 0 6px 18px rgba(20,24,28,.22);
 
   --radius: 8px;
   --radius-sm: 4.8px;
@@ -440,20 +492,66 @@ HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
 
   --font-sans: 'Manrope', -apple-system, 'Segoe UI Variable', 'Segoe UI', sans-serif;
   --font-mono: 'Roboto Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+}
 
-  --shadow-popover: 0 8px 24px rgba(0,0,0,.45), 0 2px 6px rgba(0,0,0,.3);
+:root[data-theme="light"] {              /* 浅色（完整值见 §2.4） */
+  --bg: #ffffff;
+  --bg-secondary: #fafafa;
+  --bg-tertiary: #f0f0f0;
+  --input-bg: #ffffff;
+  --track-bg: #e4e4e6;
+  --surface-active: #ececee;
+
+  --text: #1d1d1f;
+  --text-secondary: #6e6e73;
+  --text-tertiary: #737377;
+
+  --border: #e0e0e2;
+  --border-subtle: #ececee;
+  --border-strong: #b9b9bb;
+
+  --hero-bg: linear-gradient(180deg, #fbfbfc 0%, #f4f5f7 100%);
+  --hero-border: #e2e4e8;
+
+  --link-a: #1f8a70; --link-a-bg: #e6f6f2; --link-a-border: #b8e6dc; --link-a-text: #0e6b54;
+  --link-b: #d97706; --link-b-bg: #fef3c7; --link-b-border: #fde68a; --link-b-text: #92400e;
+  --link-c: #4f64a5; --link-c-bg: #edf0f8; --link-c-border: #cbd3ed; --link-c-text: #374984;
+  --neutral: #6b7280; --neutral-bg: #f3f4f6; --neutral-border: #e5e7eb; --neutral-text: #4b5563;
+
+  --accent: #d97706; --accent-onsolid: #ffffff;
+  --success: #1f8a70;
+  --danger: #dc2626; --danger-bg: #fef2f2; --danger-border: #fecaca;
+  --node-accent: #5f6e78;
+
+  --inset-bg: rgba(0,0,0,.035);
+  --inset-border: rgba(0,0,0,.07);
+  --win-border: #d2d3d6;
+  --win-shadow: 0 24px 60px rgba(30,35,40,.16), 0 4px 14px rgba(30,35,40,.08);
 }
 ```
 
 ---
 
-## 11. 待确认事项
+## 11. 已确认决策（2026-12-09）
 
-1. 是否接受 **Windows 右侧窗口按钮**（而非 Plexo 的左侧交通灯）？
-2. 侧栏 4 项导航（总览 / 下载接管 / 应用加速 / 设置）是否够用，是否需要"链路详情"独立页？
-3. 主色是否锁定琥珀 `#d8a44c`？还是希望 HyPerNet 有自己的品牌色（如青绿为主、琥珀为副）？
-4. 下载阈值 100MB 是否要在总览页常驻显示？
+| # | 决策项 | 结论 |
+|---|---|---|
+| 1 | 窗口控件位置 | **Windows 右侧**（最小化/最大化/关闭），不用 Plexo 的左侧交通灯；保留左侧字标 + 右侧状态胶囊的节奏 |
+| 2 | 主题模式 | **深色 + 浅色双模式**，另加"跟随系统"；主色沿用 Plexo 风格（琥珀 accent + 青绿/琥珀双链路色） |
+| 3 | 导航结构 | **「链路详情」独立成页**，侧栏共 5 项：总览 / 下载接管 / 应用加速 / 链路详情 / 设置 |
+| 4 | 100MB 阈值 | **只在设置页展示**，总览页与状态栏均不常驻 |
 
 ---
 
-*本规范与 `Design/ui-preview.html` 效果图配套；效果图确认后冻结 token，进入 P0-1 前端实现。*
+## 12. 实现注意事项（从效果图自查中固化）
+
+1. **所有颜色必须走 CSS 变量**。效果图初版在 SVG（合并示意图、吞吐曲线）与卡片背景里硬编码了十六进制值，浅色模式下会残留深色块——这是双主题最容易翻车的地方。
+2. **SVG 中可直接使用 `fill="var(--link-a)"` / `stroke="var(--text)"`**，内联 SVG 会按 CSS 值解析，无需 JS 换色。
+3. **图表参考线用 `currentColor` + `stroke-opacity: .12`**，不要用 `--border`（浅色下不可见）。
+4. **分块方块要 `flex:1` 铺满**，不要固定 12px 宽——否则宽容器里出现大片空白，且方块失去"等权"语义。
+5. **媒体查询断点要大于窗口宽 + 内边距**（1180 + 32 → 断点 1216），否则正常桌面宽度下会被误缩放。
+6. **尽量用标准图标 path**（lucide），手绘 path 在深色细描边下容易糊成一团。
+
+---
+
+*本规范与 `Design/ui-preview.html` 效果图配套。效果图支持 `#p1`~`#p5` 直达页面、`?theme=light|dark` 指定主题。*
