@@ -32,7 +32,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 pub use egress::EgressPool;
-pub use egress::HealthProber;
+pub use egress::{AutoWeighter, HealthProber};
 pub use scheduler::{EgressHealth, Scheduler};
 
 /// 按首字节识别协议并处理连接：`0x05` → SOCKS5，其余 → HTTP CONNECT。

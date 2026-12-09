@@ -77,7 +77,7 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
         let (idx, adapter) = pool.pick();
         match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
             Ok((s, guard)) => {
-                connected = Some((adapter, s, guard));
+                connected = Some((idx, adapter, s, guard));
                 break;
             }
             Err(e) => {
@@ -86,7 +86,7 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
             }
         }
     }
-    let (adapter, mut upstream, _guard) = match connected {
+    let (idx, adapter, mut upstream, _guard) = match connected {
         Some(v) => v,
         None => {
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -97,6 +97,8 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
     let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
     let _ = client.flush();
     let bytes = egress::relay(client, &mut upstream)?;
+    // 容量估计数据源：relay 字节进滑动窗口（P1 AutoWeighter 消费）
+    pool.record_bytes(idx, bytes);
     eprintln!(
         "[{peer}] HTTP CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         adapter.name, adapter.if_index, adapter.ipv4

@@ -22,6 +22,10 @@ use crate::scheduler::{BusyGuard, Scheduler};
 pub struct EgressPool {
     adapters: Vec<Adapter>,
     scheduler: Scheduler,
+    /// 滑动窗口吞吐计量（容量估计数据源）。
+    meter: ThroughputMeter,
+    /// 池创建时刻（meter 时间轴原点）。
+    started: Instant,
 }
 
 impl EgressPool {
@@ -44,11 +48,30 @@ impl EgressPool {
         Ok(Self {
             adapters,
             scheduler: Scheduler::new(n),
+            meter: ThroughputMeter::new(n),
+            started: Instant::now(),
         })
     }
 
     pub fn adapters(&self) -> &[Adapter] {
         &self.adapters
+    }
+
+    /// 池创建时刻（meter 时间轴原点）。
+    pub fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// 记录一次经 `idx` 出口转发的字节数（relay 结束时调用）。
+    pub fn record_bytes(&self, idx: usize, bytes: u64) {
+        self.meter
+            .record_at(idx, bytes, self.started.elapsed().as_secs());
+    }
+
+    /// `idx` 出口的滑动窗口吞吐（B/s）。
+    pub fn throughput(&self, idx: usize) -> f64 {
+        self.meter
+            .throughput_at(idx, self.started.elapsed().as_secs())
     }
 
     /// 调度下一个出口，返回 (索引, 网卡)。
@@ -200,6 +223,56 @@ mod prober_tests {
     }
 }
 
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn meter_accumulates_within_same_second() {
+        let m = ThroughputMeter::new(2);
+        m.record_at(0, 100, 5);
+        m.record_at(0, 200, 5); // 同一秒应累加而非开新桶
+        m.record_at(0, 300, 5);
+        // 覆盖时长 = 5 - 5 + 1 = 1s → 600 B/s
+        assert!((m.throughput_at(0, 5) - 600.0).abs() < 1.0);
+        assert_eq!(m.throughput_at(1, 5), 0.0, "未记录的出口吞吐应为 0");
+    }
+
+    #[test]
+    fn meter_buckets_age_out_of_window() {
+        let m = ThroughputMeter::new(1);
+        m.record_at(0, 1000, 0);
+        m.record_at(0, 1000, 5);
+        // now=9：两个桶都在窗口内（0+10>9, 5+10>9），span = 9-0+1=10 → 200 B/s
+        assert!((m.throughput_at(0, 9) - 200.0).abs() < 1.0);
+        // now=10：0 号桶过期（0+10<=10），只剩 5 号桶，span = 10-5+1=6 → 166.7
+        let t = m.throughput_at(0, 10);
+        assert!((t - 1000.0 / 6.0).abs() < 1.0, "过期桶应淘汰且按实际覆盖时长归一化");
+        // now=100：全部过期 → 0
+        assert_eq!(m.throughput_at(0, 100), 0.0);
+    }
+
+    #[test]
+    fn auto_weights_requires_all_observations() {
+        assert_eq!(auto_weights(&[Some(10.0), None]), None, "尚无观测的出口不应产出权重");
+        assert_eq!(auto_weights(&[Some(10.0)]), None, "单出口池无调度意义");
+        assert_eq!(auto_weights(&[Some(0.0), Some(0.0)]), None, "全零观测不产出");
+    }
+
+    #[test]
+    fn auto_weights_normalizes_and_clamps() {
+        // 100:1 的容量比会被压到比例下限（慢链路 0.25）→ 相对权重 [1.0, 0.25]
+        let w = auto_weights(&[Some(100.0), Some(1.0)]).unwrap();
+        assert!((w[0] - 1.0).abs() < 1e-9, "最快链路权重 = 1.0");
+        assert!((w[1] - AUTO_WEIGHT_MIN).abs() < 1e-9, "慢链路比例应被抬到下限");
+        assert!(w[0] > w[1], "快链路权重仍应显著更高");
+
+        // 正常比例 2:1 → 相对权重 [1.0, 0.5]，SWRR 按比例消费
+        let w = auto_weights(&[Some(2.0), Some(1.0)]).unwrap();
+        assert!((w[0] / w[1] - 2.0).abs() < 1e-6, "权重比应等于容量比");
+    }
+}
+
 /// 单向拷贝：从 src 读到 dst，返回转发字节数。
 fn pump(src: &mut TcpStream, dst: &mut TcpStream) -> std::io::Result<u64> {
     use std::io::{Read, Write};
@@ -236,6 +309,159 @@ pub const PROBE_MAX_INTERVAL: Duration = Duration::from_secs(15);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 扫描周期。
 pub const PROBE_SCAN_PERIOD: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------------------
+// 容量估计（P1）：滑动窗口吞吐观测 -> 自动权重
+// ---------------------------------------------------------------------------
+
+/// 吞吐窗口长度（秒）。太短抖、太长钝——10s 在"响应负载变化"与
+/// "平滑突发"之间折中。
+pub const WINDOW_SECS: u64 = 10;
+/// 容量观测门槛：窗口吞吐低于此值不视为容量证据（空闲/偶发流量
+/// 的吞吐只反映当前分配量，不代表链路容量）。
+pub const MIN_CAPACITY_SAMPLE_BPS: f64 = 512.0 * 1024.0;
+/// 容量 EMA 平滑系数（新观测权重）。容量估计必须保守。
+pub const CAPACITY_EMA_ALPHA: f64 = 0.3;
+/// 自动权重下限：防止观测抖动把某出口压到接近 0。
+pub const AUTO_WEIGHT_MIN: f64 = 0.25;
+/// 自动权重更新周期。
+pub const AUTO_WEIGHT_PERIOD: Duration = Duration::from_secs(5);
+
+/// 每出口滑动窗口吞吐计量。时间轴为相对秒（由调用方注入，纯函数可测）。
+///
+/// 桶粒度 1s；`record` 只累加当前桶，`throughput` 按窗口内实际覆盖
+/// 时长归一化——刚开始有流量时不会因"除以整个窗口"而低估。
+pub struct ThroughputMeter {
+    windows: Vec<std::sync::Mutex<VecDeque<(u64, u64)>>>,
+    window_secs: u64,
+}
+
+use std::collections::VecDeque;
+
+impl ThroughputMeter {
+    pub fn new(n: usize) -> Self {
+        Self {
+            windows: (0..n).map(|_| std::sync::Mutex::new(VecDeque::new())).collect(),
+            window_secs: WINDOW_SECS,
+        }
+    }
+
+    /// 记录一次转发字节数（`now_secs` 为相对时间轴的秒）。
+    pub fn record_at(&self, idx: usize, bytes: u64, now_secs: u64) {
+        let mut w = self.windows[idx].lock().unwrap();
+        match w.back_mut() {
+            Some((sec, total)) if *sec == now_secs => {
+                *total = total.saturating_add(bytes);
+                return;
+            }
+            _ => {}
+        }
+        // 淘汰窗口外旧桶，推入新桶
+        while w.front().is_some_and(|(s, _)| *s + self.window_secs <= now_secs) {
+            w.pop_front();
+        }
+        w.push_back((now_secs, bytes));
+    }
+
+    /// 窗口吞吐（B/s）。无样本返回 0。
+    pub fn throughput_at(&self, idx: usize, now_secs: u64) -> f64 {
+        let w = self.windows[idx].lock().unwrap();
+        let fresh: Vec<(u64, u64)> = w
+            .iter()
+            .copied()
+            .filter(|(s, _)| *s + self.window_secs > now_secs)
+            .collect();
+        if fresh.is_empty() {
+            return 0.0;
+        }
+        let bytes: u64 = fresh.iter().map(|(_, b)| b).sum();
+        let oldest = fresh[0].0;
+        // 覆盖时长：从最早新鲜桶到当前（至少 1s，避免除零）
+        let span = (now_secs - oldest + 1).min(self.window_secs);
+        bytes as f64 / span as f64
+    }
+}
+
+/// 自动权重计算的纯逻辑（可单测）。
+///
+/// 输入每出口的容量 EMA（None = 尚无有效观测）。全部出口都有观测
+/// 且最大值 > 0 才产出权重；单出口池返回 None（无调度可言）。
+///
+/// 返回**相对权重**（容量最大者为 1.0），慢链路相对比例不低于
+/// [`AUTO_WEIGHT_MIN`]——绝对值无意义，SWRR 只消费相对比例，
+/// 约束必须作用在比例上（对归一化后的绝对值做 clamp 是无效的，
+/// 第一版就错在这里，测试抓到）。
+pub fn auto_weights(ema: &[Option<f64>]) -> Option<Vec<f64>> {
+    if ema.len() < 2 || ema.iter().any(Option::is_none) {
+        return None;
+    }
+    let vals: Vec<f64> = ema.iter().map(|v| v.unwrap()).collect();
+    let max = vals.iter().copied().fold(0.0, f64::max);
+    if max <= 0.0 {
+        return None;
+    }
+    Some(
+        vals.iter()
+            .map(|v| (v / max).clamp(AUTO_WEIGHT_MIN, 1.0))
+            .collect(),
+    )
+}
+
+/// 自动权重线程（P1）：周期性把容量估计写入调度器权重。
+///
+/// 观测纪律：
+/// - 只把「高负载（busy>0）且吞吐达 [`MIN_CAPACITY_SAMPLE_BPS`]」的
+///   窗口视为容量证据——空闲链路的吞吐只是分配量的镜像，拿它降权
+///   会形成自指反馈（SWRR 把流量挪走 → 吞吐下降 → 权重再降 → 归零）；
+/// - EMA 平滑；手动设权后 60s 内不覆盖（[`Scheduler::manual_override_active`]）；
+/// - 冷却中的出口不更新估计（探测中，数据不可信）。
+pub struct AutoWeighter;
+
+impl AutoWeighter {
+    pub fn spawn(pool: Arc<EgressPool>) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        std::thread::Builder::new()
+            .name("hypernet-auto-weight".into())
+            .spawn(move || {
+                let n = pool.adapters().len();
+                let mut ema: Vec<Option<f64>> = vec![None; n];
+                loop {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(AUTO_WEIGHT_PERIOD);
+
+                    if pool.scheduler().manual_override_active() {
+                        continue;
+                    }
+                    let busy = pool.scheduler().busy_snapshot();
+                    let cooling: Vec<usize> =
+                        pool.scheduler().cooling_indices().into_iter().map(|(i, _)| i).collect();
+                    for i in 0..n {
+                        if cooling.contains(&i) || busy[i] == 0 {
+                            continue;
+                        }
+                        let tput = pool.throughput(i);
+                        if tput < MIN_CAPACITY_SAMPLE_BPS {
+                            continue;
+                        }
+                        ema[i] = Some(match ema[i] {
+                            Some(e) => CAPACITY_EMA_ALPHA * tput + (1.0 - CAPACITY_EMA_ALPHA) * e,
+                            None => tput,
+                        });
+                    }
+                    if let Some(w) = auto_weights(&ema) {
+                        for (i, weight) in w.iter().enumerate() {
+                            pool.scheduler().set_weight_auto(i, *weight);
+                        }
+                    }
+                }
+            })
+            .expect("启动自动权重线程失败");
+        stop
+    }
+}
 
 /// 冷却出口的主动探测线程（P1）。
 ///

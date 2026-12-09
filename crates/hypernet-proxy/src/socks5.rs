@@ -169,7 +169,7 @@ fn do_connect(
         let (idx, adapter) = pool.pick();
         match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
             Ok((s, guard)) => {
-                connected = Some((adapter, s, guard));
+                connected = Some((idx, adapter, s, guard));
                 break;
             }
             Err(e) => {
@@ -178,7 +178,7 @@ fn do_connect(
             }
         }
     }
-    let (adapter, mut upstream, _guard) = match connected {
+    let (idx, adapter, mut upstream, _guard) = match connected {
         Some(v) => v,
         None => {
             reply(client, REP_GENERAL_FAILURE)?;
@@ -193,6 +193,8 @@ fn do_connect(
     }
 
     let bytes = egress::relay(client, &mut upstream)?;
+    // 容量估计数据源：relay 字节进滑动窗口（P1 AutoWeighter 消费）
+    pool.record_bytes(idx, bytes);
     eprintln!(
         "[{peer}] SOCKS5 CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         adapter.name, adapter.if_index, adapter.ipv4

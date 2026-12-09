@@ -61,7 +61,12 @@ pub struct Scheduler {
     slots: std::sync::Mutex<Vec<EgressSlot>>,
     cooldown_base: Duration,
     cooldown_max: Duration,
+    /// 手动设置权重的截止时刻（UI 调权后 60s 内自动容量估计不覆盖）。
+    manual_until: std::sync::Mutex<Option<Instant>>,
 }
+
+/// 手动权重保护期：UI `set_weight` 后这段时间内 AutoWeighter 不覆盖。
+pub const MANUAL_OVERRIDE_SECS: u64 = 60;
 
 impl Scheduler {
     pub fn new(n: usize) -> Self {
@@ -89,6 +94,7 @@ impl Scheduler {
             slots: std::sync::Mutex::new(slots),
             cooldown_base: base,
             cooldown_max: max,
+            manual_until: std::sync::Mutex::new(None),
         }
     }
 
@@ -158,7 +164,31 @@ impl Scheduler {
     }
 
     /// 权重设置（运行时可调，UI 用）。
+    ///
+    /// 手动设置后进入 [`MANUAL_OVERRIDE_SECS`] 保护期——自动容量估计
+    /// 不覆盖用户刚刚做的决定。
     pub fn set_weight(&self, idx: usize, weight: f64) {
+        let w = if weight <= 0.0 { 1.0 } else { weight };
+        let mut slots = self.slots.lock().unwrap();
+        slots[idx].weight = w;
+        *self.manual_until.lock().unwrap() =
+            Some(Instant::now() + Duration::from_secs(MANUAL_OVERRIDE_SECS));
+    }
+
+    /// 自动权重更新是否被手动保护期挡住。
+    pub fn manual_override_active(&self) -> bool {
+        let mut g = self.manual_until.lock().unwrap();
+        match *g {
+            Some(t) if t > Instant::now() => true,
+            _ => {
+                *g = None;
+                false
+            }
+        }
+    }
+
+    /// 自动权重更新专用：不触发手动保护期（AutoWeighter 用）。
+    pub fn set_weight_auto(&self, idx: usize, weight: f64) {
         let w = if weight <= 0.0 { 1.0 } else { weight };
         self.slots.lock().unwrap()[idx].weight = w;
     }
