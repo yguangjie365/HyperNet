@@ -23,3 +23,12 @@
 - 优先级调整：命名管道安全、环回校验、服务生命周期验收前移 P0；gVisor/smoltcp 改 P0 并行验证后决策；IPv6 确定为 P0 仅 IPv4。
 - 当前待确认收敛为一项：安装包格式（MSI 或 Inno Setup）。
 
+## v1.2 / v0.3 第二轮评审修订（2026-12-09）
+
+- `评审处理清单.md` 升级 v2.0，记录第二轮全部建议的采纳状态与证据等级。
+- 决策 1：smoltcp 从对等双轨降级为 2 人周时限的可行性 spike，P0 以 gVisor 闭环为第一优先级；证据为 Issue #680（Windows/Wintun ICMP 丢包）与 hosted usage 仅支持 Linux。
+- 决策 2：显式解决"模拟级别与写盘路径"冲突——UI 连接用 IDENTIFICATION、Bridge 下载写盘连接用 IMPERSONATION，配套客户端认证服务端（GetNamedPipeServerProcessId）+ 服务端认证客户端的双向认证、窄窗口模拟与 RevertToSelf 序列。
+- 低成本修正：WFP DOS→NT 路径转换（FwpmGetAppIdFromFileName0）作为 P0 门禁；浏览器验收指标改为与 Parallel downloading 运行时生效绑定，删除 50–100 MB 旧表述；Tauri Channel 明确为单向遥测下行，上行控制走管道；sc.exe failure + failureflag 1 显式配置与 5 秒重启验收；多源 IP 限流效应仅作诊断记录不纳入验收。
+- 证据更新：Chromium 2 MiB 常量已直接核实；smoltcp 缺陷、模拟级别约束、sc failure 配置均多源核实。
+- 当前唯一待确认仍为安装包格式。
+
