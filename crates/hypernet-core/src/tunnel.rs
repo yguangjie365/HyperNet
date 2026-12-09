@@ -16,7 +16,7 @@
 //! 删除路由时内核已经没有这个接口，只能靠系统自愈（不可靠）。
 
 use std::io::{BufRead, BufReader};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -88,6 +88,8 @@ struct TunnelState {
     phase: Phase,
     tun_name: String,
     if_index: Option<u32>,
+    /// 当前配置的 TUN IPv4；健康检查用于确认适配器地址仍然存在。
+    tun_ip: Option<Ipv4Addr>,
     /// 删除路由必须用与添加时相同的 LUID，所以保留下来。
     luid: Option<u64>,
     tun2socks_pid: Option<u32>,
@@ -122,6 +124,7 @@ impl TunnelManager {
                     phase: Phase::Stopped,
                     tun_name: String::new(),
                     if_index: None,
+                    tun_ip: None,
                     luid: None,
                     tun2socks_pid: None,
                     proxy: None,
@@ -168,6 +171,7 @@ impl TunnelManager {
             if g.phase == Phase::Starting {
                 g.phase = Phase::Stopped;
                 g.if_index = None;
+                g.tun_ip = None;
                 g.luid = None;
                 g.tun2socks_pid = None;
                 g.nte_ctx = None;
@@ -180,7 +184,23 @@ impl TunnelManager {
     /// start 的实际执行体。失败时必须先 cleanup（rollback + kill）再返回 Err。
     fn start_inner(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
         // ---- 1. 内置代理（幂等：端口与出口集合相同则复用）----
-        self.ensure_proxy(&cfg.if_indices, cfg.proxy_port)?;
+        self.ensure_proxy(&cfg.if_indices, cfg.proxy_port, false)?;
+        if self.cancelled() {
+            bail!("数据面启动已取消");
+        }
+
+        // 预检（安全护栏）：在接管系统路由之前，先确认本地代理真的能通过
+        // 出口转发。代理实例可能因上一次运行的异常而处于“能握手、CONNECT
+        // 即断”的状态；若直接安装 /1 路由，会把整机 IPv4（含 Agent 程序）
+        // 黑洞。预检失败先重建代理再试一次，仍失败则拒绝启动。
+        if let Err(e) = self.proxy_health_check(cfg.proxy_port) {
+            logging::warn(format!("代理预检失败，重建代理后重试: {e:#}"));
+            self.ensure_proxy(&cfg.if_indices, cfg.proxy_port, true)
+                .context("重建内置代理失败")?;
+            self.proxy_health_check(cfg.proxy_port)
+                .context("代理预检失败，拒绝启动数据面（避免接管路由后断网）")?;
+        }
+        logging::info(format!("代理预检通过（127.0.0.1:{}）", cfg.proxy_port));
         if self.cancelled() {
             bail!("数据面启动已取消");
         }
@@ -300,6 +320,7 @@ impl TunnelManager {
             g.phase = Phase::Running;
             g.tun_name = cfg.tun_name.clone();
             g.if_index = Some(if_index);
+            g.tun_ip = Some(cfg.tun_ip);
             g.luid = Some(luid);
             g.tun2socks_pid = Some(pid);
             g.error = None;
@@ -382,6 +403,7 @@ impl TunnelManager {
             let mut g = self.inner.state.lock().unwrap();
             g.phase = Phase::Stopped;
             g.if_index = None;
+            g.tun_ip = None;
             g.luid = None;
             g.tun2socks_pid = None;
             g.nte_ctx = None;
@@ -436,22 +458,31 @@ impl TunnelManager {
         }
     }
 
+    /// 通过本地代理做一次真实 SOCKS5 CONNECT 健康检查（不经过 TUN）。
+    ///
+    /// 这是启动预检与运行时看门狗的共同入口：只有代理真的能把 TCP
+    /// 连接送出去，才允许安装 `/1` 路由。
+    fn proxy_health_check(&self, port: u16) -> Result<()> {
+        proxy_connect_check(port, &probe_targets(), Duration::from_secs(4))
+    }
+
     /// 启动内置代理。
     ///
     /// 复用条件：端口与**出口集合**都未变。出口集合变了必须重建——
     /// 否则用户改链路配置后重启数据面，流量仍走旧出口（审查 H2）。
-    fn ensure_proxy(&self, if_indices: &[u32], port: u16) -> Result<()> {
+    /// `force=true` 用于预检失败后强制重建（代理实例可能已损坏）。
+    fn ensure_proxy(&self, if_indices: &[u32], port: u16, force: bool) -> Result<()> {
         // 1. 判定复用 / 冲突 / 重建
         {
             let g = self.inner.state.lock().unwrap();
             if let Some(p) = &g.proxy {
-                if p.port == port && p.if_indices == if_indices {
-                    return Ok(());
-                }
                 if p.port != port {
                     bail!("代理已在 {} 端口运行，与请求的 {port} 冲突", p.port);
                 }
-                // 端口同、出口不同 → 走下面的重建
+                if !force && p.if_indices == if_indices {
+                    return Ok(());
+                }
+                // force，或端口同、出口不同 → 走下面的重建
             }
         }
 
@@ -461,7 +492,11 @@ impl TunnelManager {
             old.prober_stop.store(true, Ordering::SeqCst);
             old.weighter_stop.store(true, Ordering::SeqCst);
             drop(old.listener); // 释放 Arc；accept 线程在退出循环时释放自己那份
-            logging::info("出口集合变更，重建内置代理与调度状态");
+            logging::info(if force {
+                "代理预检失败，重建内置代理与调度状态"
+            } else {
+                "出口集合变更，重建内置代理与调度状态"
+            });
             // 给 accept/prober/weighter 线程一点时间退出，避免端口半关状态
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -706,6 +741,83 @@ fn add_split_routes(
     Ok(())
 }
 
+/// 代理健康检查目标：选 TCP 可达、几乎不拒绝连接的公共地址。
+///
+/// 只要任意一个目标 CONNECT 成功，就说明「本地代理 → 出口网卡」链路可用；
+/// 目标本身不要求业务语义。
+fn probe_targets() -> [SocketAddrV4; 2] {
+    [
+        SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443),
+        SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53),
+    ]
+}
+
+/// 通过 `127.0.0.1:port` 的 SOCKS5 代理对目标做一次完整 CONNECT。
+///
+/// 成功条件：TCP 连上代理、无认证握手成功、CONNECT 应答 REP=0。
+/// 这能覆盖「代理能握手但转发路径损坏」的情况——也是整机断网的根因。
+fn proxy_connect_check(
+    port: u16,
+    targets: &[SocketAddrV4],
+    timeout: Duration,
+) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let proxy = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let mut last_err = String::from("无探测目标");
+    for target in targets {
+        let mut stream = match TcpStream::connect_timeout(&proxy, timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = format!("连接本地代理失败: {e}");
+                continue;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+
+        if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+            last_err = "写 SOCKS5 握手失败".into();
+            continue;
+        }
+        let mut greeting = [0u8; 2];
+        match stream.read_exact(&mut greeting) {
+            Ok(()) if greeting == [0x05, 0x00] => {}
+            Ok(()) => {
+                last_err = format!("SOCKS5 握手被拒: {greeting:?}");
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("读 SOCKS5 握手失败: {e}");
+                continue;
+            }
+        }
+
+        let mut request = Vec::with_capacity(10);
+        request.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+        request.extend_from_slice(&target.ip().octets());
+        request.extend_from_slice(&target.port().to_be_bytes());
+        if stream.write_all(&request).is_err() {
+            last_err = "写 CONNECT 请求失败".into();
+            continue;
+        }
+
+        let mut reply = [0u8; 10];
+        match stream.read_exact(&mut reply) {
+            Ok(()) if reply[0] == 0x05 && reply[1] == 0x00 => return Ok(()),
+            Ok(()) => {
+                last_err = format!("CONNECT 被拒: REP={}", reply[1]);
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("读 CONNECT 应答失败: {e}");
+                continue;
+            }
+        }
+    }
+    bail!("{last_err}")
+}
+
 /// 回滚网络配置（幂等，重复调用安全）。
 fn rollback_net(inner: &Arc<Inner>) {
     if inner.net_rolled_back.swap(true, Ordering::SeqCst) {
@@ -737,10 +849,21 @@ fn rollback_net(inner: &Arc<Inner>) {
     g.luid = None;
 }
 
-/// 监控线程：每秒轮询子进程，异常退出时回滚网络并标记错误。
+/// 监控线程：每秒轮询子进程；每 3s 检查适配器/路由/代理健康。
+///
+/// 任何一项连续 2 次失败都立即回滚网络并停止数据面——这是 TUN 全局
+/// 接管场景的“断网保险”：代理一旦不能转发，/1 路由会把整机流量黑洞，
+/// 必须在数秒内退回直连。
 fn watcher(inner: Arc<Inner>) {
+    let mut tick: u64 = 0;
+    let mut health_failures: u32 = 0;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        if inner.stop_requested.load(Ordering::SeqCst) {
+            return; // stop()/取消已接管
+        }
+        tick += 1;
+
         let exited = {
             let mut g = inner.child.lock().unwrap();
             match g.as_mut() {
@@ -755,6 +878,7 @@ fn watcher(inner: Arc<Inner>) {
                 let mut g = inner.state.lock().unwrap();
                 g.phase = Phase::Stopped;
                 g.if_index = None;
+                g.tun_ip = None;
                 g.luid = None;
                 g.tun2socks_pid = None;
                 g.nte_ctx = None;
@@ -763,7 +887,119 @@ fn watcher(inner: Arc<Inner>) {
             }
             return;
         }
+
+        if tick % 3 != 0 {
+            continue;
+        }
+
+        // 快照后释放锁：健康检查可能耗时数秒（代理 CONNECT）
+        let snapshot = {
+            let g = inner.state.lock().unwrap();
+            if g.phase != Phase::Running {
+                return;
+            }
+            (
+                g.if_index,
+                g.tun_ip,
+                g.luid,
+                g.tun_name.clone(),
+                g.routes.clone(),
+                g.proxy.as_ref().map(|p| p.port),
+            )
+        };
+
+        let mut failure: Option<String> = None;
+
+        if let (Some(if_index), Some(tun_ip)) = (snapshot.0, snapshot.1) {
+            if let Ok(adapters) = hypernet_nics::enumerate_adapters() {
+                let healthy = adapters.iter().any(|a| {
+                    a.if_index == if_index
+                        && a.ipv4 == Some(tun_ip)
+                        && a.dad_state == Some(4)
+                });
+                if !healthy {
+                    failure = Some(format!(
+                        "TUN 适配器 {if_index}（{tun_ip}）不存在或地址未就绪"
+                    ));
+                }
+            }
+            if failure.is_none() {
+                if let Ok(routes) = route2::dump_routes() {
+                    if let Some(luid) = snapshot.2 {
+                        for (dest, prefix, _hop) in &snapshot.4 {
+                            let found = routes.iter().any(|r| {
+                                r.destination == *dest
+                                    && r.prefix_length == *prefix
+                                    && r.interface_luid == luid
+                            });
+                            if !found {
+                                failure = Some(format!("路由 {dest}/{prefix} 丢失"));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if failure.is_none() {
+            if let Some(port) = snapshot.5 {
+                if let Err(e) =
+                    proxy_connect_check(port, &probe_targets(), Duration::from_secs(2))
+                {
+                    failure = Some(format!("本地代理健康检查失败: {e}"));
+                }
+            }
+        }
+
+        match failure {
+            None => {
+                if health_failures > 0 {
+                    logging::info("数据面健康检查恢复正常");
+                }
+                health_failures = 0;
+            }
+            Some(why) => {
+                health_failures += 1;
+                logging::warn(format!(
+                    "数据面健康检查失败({health_failures}/2): {why}（tun={}）",
+                    snapshot.3
+                ));
+                if health_failures >= 2 {
+                    fail_and_rollback(
+                        &inner,
+                        format!("数据面健康检查失败，已自动回滚: {why}"),
+                    );
+                    return;
+                }
+            }
+        }
     }
+}
+
+/// 看门狗失败时的紧急回滚：停路由、杀子进程、标记错误。
+///
+/// 与 `stop()` 共用回滚路径；若 `stop_requested` 已被置位（用户主动停止），
+/// 直接返回，避免覆盖正常停止的状态。
+fn fail_and_rollback(inner: &Arc<Inner>, reason: String) {
+    if inner.stop_requested.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    logging::error(reason.clone());
+    rollback_net(inner);
+    if let Some(mut child) = inner.child.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let mut g = inner.state.lock().unwrap();
+    g.phase = Phase::Stopped;
+    g.if_index = None;
+    g.tun_ip = None;
+    g.luid = None;
+    g.tun2socks_pid = None;
+    g.nte_ctx = None;
+    g.routes.clear();
+    g.error = Some(reason);
 }
 
 /// 把 tun2socks 的 stderr 接进 Core 日志（带前缀，与 Core 自身日志区分）。
@@ -798,5 +1034,39 @@ mod tests {
         assert!(!is_tun2socks_name(std::path::Path::new(
             r"C:\Tools\tun2socks"
         )));
+    }
+
+    /// 启动一个最小 SOCKS5 服务端，CONNECT 应答由 `rep` 决定。
+    fn mock_socks5(rep: u8) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            s.read_exact(&mut greeting).unwrap();
+            s.write_all(&[0x05, 0x00]).unwrap();
+            let mut head = [0u8; 4];
+            s.read_exact(&mut head).unwrap();
+            let mut addr = [0u8; 6]; // IPv4 + port
+            s.read_exact(&mut addr).unwrap();
+            let mut reply = vec![0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+            s.write_all(&mut reply).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn proxy_health_check_passes_when_connect_succeeds() {
+        let port = mock_socks5(0x00);
+        let targets = [SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443)];
+        assert!(proxy_connect_check(port, &targets, Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn proxy_health_check_fails_when_connect_rejected() {
+        let port = mock_socks5(0x05);
+        let targets = [SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443)];
+        assert!(proxy_connect_check(port, &targets, Duration::from_secs(2)).is_err());
     }
 }

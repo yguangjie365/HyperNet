@@ -109,9 +109,32 @@ fn ensure_bom(path: &PathBuf) -> std::io::Result<()> {
     fs::write(path, out)
 }
 
+/// 安装 panic 钩子：服务模式没有控制台，默认 panic 输出无处可去。
+///
+/// 直接追加写 `panic.log`（独立文件、不经过 LOGGER 互斥锁），
+/// 避免“panic 发生在持有日志锁时”导致二次死锁。
+fn install_panic_hook(dir: PathBuf) {
+    let path = dir.join("panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let line = format!("{} [PANIC] {info}\n", now_stamp());
+        let is_empty = fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            if is_empty {
+                let _ = f.write_all(&UTF8_BOM);
+            }
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+        eprint!("{line}");
+    }));
+}
+
 pub fn init(for_service: bool) -> std::io::Result<()> {
     let dir = log_dir(for_service);
     fs::create_dir_all(&dir)?;
+    // 服务模式没有控制台，panic 默认写到无效 stderr 会彻底丢失；
+    // 独立写 panic.log（不走 LOGGER 锁，避免 panic 时自锁）。
+    install_panic_hook(dir.clone());
     let path = dir.join("core.log");
 
     // 超过上限就轮转一次（保留 core.log.1）
