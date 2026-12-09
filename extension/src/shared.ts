@@ -57,3 +57,38 @@ export async function loadSettings(): Promise<Settings> {
 export function shouldTakeOver(totalBytes: number, thresholdBytes: number): boolean {
   return totalBytes > 0 && totalBytes >= thresholdBytes;
 }
+
+// ---------------------------------------------------------------------------
+// 诊断日志：写入 chrome.storage.local，供选项页展示以定位决策链断点。
+// 仅在排障期保留；每条带时间，最多 100 条，避免无限增长。
+// ---------------------------------------------------------------------------
+
+export interface DiagnosticEntry {
+  time: string;
+  event: string;
+  detail: string;
+}
+
+const DIAG_KEY = "diagnostics";
+const DIAG_LIMIT = 100;
+
+export async function diag(event: string, detail: string): Promise<void> {
+  try {
+    const values = await chrome.storage.local.get([DIAG_KEY]);
+    const existing = Array.isArray(values[DIAG_KEY]) ? (values[DIAG_KEY] as DiagnosticEntry[]) : [];
+    const entry: DiagnosticEntry = {
+      time: new Date().toISOString().slice(11, 23),
+      event,
+      detail,
+    };
+    await chrome.storage.local.set({
+      [DIAG_KEY]: [...existing, entry].slice(-DIAG_LIMIT),
+    });
+  } catch {
+    // 诊断不可写入时不影响主流程。
+  }
+}
+
+export async function clearDiagnostics(): Promise<void> {
+  await chrome.storage.local.set({ [DIAG_KEY]: [] });
+}

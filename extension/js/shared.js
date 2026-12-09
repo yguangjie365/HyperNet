@@ -46,3 +46,25 @@ export async function loadSettings() {
 export function shouldTakeOver(totalBytes, thresholdBytes) {
     return totalBytes > 0 && totalBytes >= thresholdBytes;
 }
+const DIAG_KEY = "diagnostics";
+const DIAG_LIMIT = 100;
+export async function diag(event, detail) {
+    try {
+        const values = await chrome.storage.local.get([DIAG_KEY]);
+        const existing = Array.isArray(values[DIAG_KEY]) ? values[DIAG_KEY] : [];
+        const entry = {
+            time: new Date().toISOString().slice(11, 23),
+            event,
+            detail,
+        };
+        await chrome.storage.local.set({
+            [DIAG_KEY]: [...existing, entry].slice(-DIAG_LIMIT),
+        });
+    }
+    catch {
+        // 诊断不可写入时不影响主流程。
+    }
+}
+export async function clearDiagnostics() {
+    await chrome.storage.local.set({ [DIAG_KEY]: [] });
+}

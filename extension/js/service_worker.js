@@ -8,7 +8,7 @@
  * 边界：扩展只做"是否接管"的判断，不做下载；接管后由 Native Messaging
  *       转交 Bridge → Core 的 Range 分块引擎。
  */
-import { Msg, NATIVE_HOST, loadSettings, shouldTakeOver } from "./shared.js";
+import { Msg, NATIVE_HOST, diag, loadSettings, shouldTakeOver } from "./shared.js";
 function safeListen(registration, callback, label) {
     if (!registration) {
         console.warn(`[HyPerNet] ${label} unavailable; listener skipped`);
@@ -31,19 +31,24 @@ async function probeHead(url) {
             credentials: "omit",
             cache: "no-store",
         });
-        if (!response.ok)
+        if (!response.ok) {
+            await diag("HEAD", `HTTP ${response.status} ${response.statusText} — ${url}`);
             return null;
+        }
         const rawLength = response.headers.get("content-length");
         const parsed = rawLength === null ? Number.NaN : Number(rawLength);
         const acceptRanges = (response.headers.get("accept-ranges") ?? "").toLowerCase();
-        return {
+        const result = {
             bytes: Number.isFinite(parsed) && parsed > 0 ? parsed : null,
             supportsRange: acceptRanges.includes("bytes"),
             // 重定向链末端的 URL 才是分块判定的依据；此处如实透出，供后续协议使用。
             finalUrl: response.url || url,
         };
+        await diag("HEAD", `bytes=${result.bytes ?? "null"} range=${result.supportsRange} final=${result.finalUrl}`);
+        return result;
     }
-    catch {
+    catch (error) {
+        await diag("HEAD", `异常 ${String(error)} — ${url}`);
         return null;
     }
 }
@@ -78,16 +83,21 @@ async function decide(downloadId, totalBytes) {
     decided.add(downloadId);
     const item = pending.get(downloadId);
     pending.delete(downloadId);
-    if (!item)
+    if (!item) {
+        await diag("DECIDE", `id=${downloadId} 跳过：pending 已清空`);
         return;
+    }
     const settings = await loadSettings();
-    if (!settings.enabled || !shouldTakeOver(totalBytes, settings.thresholdBytes))
+    const takeOver = settings.enabled && shouldTakeOver(totalBytes, settings.thresholdBytes);
+    await diag("DECIDE", `id=${downloadId} bytes=${totalBytes} threshold=${settings.thresholdBytes} enabled=${settings.enabled} → ${takeOver ? "接管" : "放行"}`);
+    if (!takeOver)
         return;
     try {
         await chrome.downloads.cancel(downloadId);
+        await diag("CANCEL", `id=${downloadId} 原生下载已取消`);
     }
-    catch {
-        // 下载项可能已结束；此时不再接管，避免重复下载。
+    catch (error) {
+        await diag("CANCEL", `id=${downloadId} 取消失败：${String(error)}`);
         return;
     }
     try {
@@ -99,12 +109,15 @@ async function decide(downloadId, totalBytes) {
             totalBytes,
             // headers/cookies 需额外授权，骨架阶段不采集；由后续步骤按信任边界补齐。
         });
+        await diag("BRIDGE", `id=${downloadId} takeOver 已发送`);
     }
     catch (error) {
+        await diag("BRIDGE", `id=${downloadId} 发送失败：${String(error)}`);
         console.warn("[HyPerNet] native host unavailable:", error);
     }
 }
 safeListen(chrome.downloads.onCreated, (item) => {
+    void diag("CREATED", `id=${item.id} url=${item.url} total=${item.totalBytes ?? "unknown"}`);
     pending.set(item.id, {
         url: item.url,
         filename: item.filename,
@@ -115,7 +128,10 @@ safeListen(chrome.downloads.onCreated, (item) => {
         if (probe !== null && probe.bytes !== null) {
             await decide(item.id, probe.bytes);
         }
-        // HEAD 不可用：保留 pending，交给 onChanged 降级路径。
+        else {
+            // HEAD 不可用：保留 pending，交给 onChanged 降级路径。
+            await diag("FALLBACK", `id=${item.id} HEAD 无长度，等待 onChanged`);
+        }
     })();
 }, "downloads.onCreated");
 safeListen(chrome.downloads.onChanged, (delta) => {
@@ -124,6 +140,7 @@ safeListen(chrome.downloads.onChanged, (delta) => {
         return;
     if (!pending.has(delta.id))
         return;
+    void diag("CHANGED", `id=${delta.id} totalBytes=${current}`);
     void decide(delta.id, current);
 }, "downloads.onChanged");
 safeListen(chrome.downloads.onComplete, (item) => {

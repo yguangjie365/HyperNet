@@ -1,5 +1,5 @@
 /** 选项页：阈值/开关配置、host 权限引导、调试信息。 */
-import { loadSettings } from "./shared.js";
+import { clearDiagnostics, diag, loadSettings } from "./shared.js";
 /** host 权限须在有用户手势的上下文中申请（MV3 硬约束）。 */
 const HOST_ORIGINS = ["http://*/*", "https://*/*"];
 const FLAGS_URL = "chrome://flags/#parallel-downloading";
@@ -8,11 +8,25 @@ const thresholdInput = document.getElementById("threshold");
 const statusEl = document.getElementById("status");
 const permEl = document.getElementById("perm");
 const extIdEl = document.getElementById("ext-id");
+const diagView = document.getElementById("diag-view");
 function bytesToMiB(bytes) {
     return Math.round(bytes / (1024 * 1024));
 }
 function MiBtoBytes(mib) {
     return Math.round(mib * 1024 * 1024);
+}
+function renderDiagnostics(entries) {
+    diagView.textContent =
+        entries.length === 0
+            ? "（暂无记录）"
+            : entries.map((e) => `${e.time}  ${e.event.padEnd(8)}  ${e.detail}`).join("\n");
+}
+async function refreshDiagnostics() {
+    const values = await chrome.storage.local.get(["diagnostics"]);
+    const entries = Array.isArray(values["diagnostics"])
+        ? values["diagnostics"]
+        : [];
+    renderDiagnostics(entries);
 }
 void (async () => {
     const settings = await loadSettings();
@@ -21,6 +35,8 @@ void (async () => {
     extIdEl.textContent = chrome.runtime.id;
     const granted = await chrome.permissions.contains({ origins: HOST_ORIGINS });
     permEl.textContent = granted ? "已授权" : "未授权";
+    await refreshDiagnostics();
+    chrome.storage.onChanged.addListener(() => void refreshDiagnostics());
 })();
 document.getElementById("save")?.addEventListener("click", () => {
     const mib = Number(thresholdInput.value);
@@ -44,5 +60,11 @@ document.getElementById("grant")?.addEventListener("click", () => {
 document.getElementById("copy-flags")?.addEventListener("click", () => {
     void navigator.clipboard.writeText(FLAGS_URL).then(() => {
         statusEl.textContent = "地址已复制，请粘贴到地址栏";
+    });
+});
+document.getElementById("diag-clear")?.addEventListener("click", () => {
+    void clearDiagnostics().then(() => {
+        void diag("OPTIONS", "诊断日志已清空");
+        statusEl.textContent = "诊断日志已清空";
     });
 });

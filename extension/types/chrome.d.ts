@@ -51,6 +51,7 @@ declare namespace chrome {
       get(keys: string[]): Promise<Record<string, unknown>>;
       set(items: Record<string, unknown>): Promise<void>;
     };
+    const onChanged: { addListener(callback: () => void): void };
   }
 
   namespace permissions {
