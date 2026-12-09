@@ -4,9 +4,8 @@
 //! 开启前把原值备份到 `%LOCALAPPDATA%\HyPerNet\sysproxy-backup.json`，
 //! 关闭、应用退出或上次异常残留时还原。
 //!
-//! 首版只代理 HTTPS（`ProxyServer=https=127.0.0.1:<port>`）：
-//! 本项目的 HTTP 入口只支持 CONNECT，普通 HTTP 请求直连，避免断网。
-//! 后续实现 HTTP 正向代理后再同时代理 HTTP。
+//! 同时代理 HTTP 与 HTTPS：`ProxyServer=http=...;https=...`。
+//! HTTP 由代理的正向转发处理，HTTPS 由 CONNECT 处理。
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -233,8 +232,12 @@ pub fn enable(port: u16) -> Result<(), String> {
     if backup_path().exists() {
         // 已启用（或上次异常残留）：更新代理地址即可，不覆盖原备份
         let h = open_key(KEY_READ | KEY_WRITE)?;
-        let result = set_sz(h, "ProxyServer", &format!("https=127.0.0.1:{port}"))
-            .and_then(|_| set_dword(h, "ProxyEnable", 1));
+        let result = set_sz(
+            h,
+            "ProxyServer",
+            &format!("http=127.0.0.1:{port};https=127.0.0.1:{port}"),
+        )
+        .and_then(|_| set_dword(h, "ProxyEnable", 1));
         unsafe {
             RegCloseKey(h);
         }
@@ -250,7 +253,13 @@ pub fn enable(port: u16) -> Result<(), String> {
         over: read_sz(h, "ProxyOverride"),
     };
     let result = write_backup(&backup)
-        .and_then(|_| set_sz(h, "ProxyServer", &format!("https=127.0.0.1:{port}")))
+        .and_then(|_| {
+            set_sz(
+                h,
+                "ProxyServer",
+                &format!("http=127.0.0.1:{port};https=127.0.0.1:{port}"),
+            )
+        })
         .and_then(|_| set_sz(h, "ProxyOverride", BYPASS))
         .and_then(|_| set_dword(h, "ProxyEnable", 1));
     unsafe {

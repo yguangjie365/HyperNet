@@ -1,4 +1,11 @@
-//! HTTP CONNECT 服务端（浏览器系统代理、`curl -x` 等）。
+//! HTTP 代理服务端：CONNECT（HTTPS）与正向代理（普通 HTTP）。
+//!
+//! 系统代理（E1）会同时把 HTTP/HTTPS 指到本端口：
+//! - `CONNECT host:port` → 建隧道后双向转发（HTTPS）
+//! - `GET http://host/path` 等绝对 URL → 改写成 origin-form 后转发（HTTP）
+//!
+//! 普通 HTTP 转发强制 `Connection: close`，即一条代理连接只承载一个请求；
+//! 这样无需实现多请求的 proxy keep-alive 重写，客户端会为下一个请求新建连接。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddrV4, TcpStream};
@@ -6,20 +13,108 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use hypernet_nics::Adapter;
 
 use crate::egress::{self, EgressPool};
+use crate::scheduler::BusyGuard;
+
+/// 请求头上限，防止恶意客户端用超长头部耗尽内存。
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// 解析 CONNECT 请求行，返回 host:port。
 fn parse_connect(line: &str) -> Result<(String, u16)> {
     let mut parts = line.trim_end().split_whitespace();
     let method = parts.next().unwrap_or("");
     if !method.eq_ignore_ascii_case("CONNECT") {
-        bail!("仅支持 CONNECT，收到: {method}");
+        bail!("不是 CONNECT 请求: {method}");
     }
     let authority = parts.next().context("CONNECT 缺少 host:port")?;
     let (host, port) = authority.rsplit_once(':').context("authority 缺少端口")?;
     let port: u16 = port.parse().context("端口无效")?;
+    if host.is_empty() {
+        bail!("CONNECT 缺少主机名");
+    }
     Ok((host.to_string(), port))
+}
+
+#[derive(Debug)]
+struct ForwardRequest {
+    method: String,
+    host: String,
+    port: u16,
+    /// 发给上游的 origin-form 路径（含查询串）。
+    origin: String,
+    version: String,
+    /// 原始 authority（host[:port]），用于补齐 Host 头。
+    authority: String,
+}
+
+/// 解析正向代理请求行：`METHOD http://host[:port]/path HTTP/1.x`。
+fn parse_forward(line: &str) -> Result<ForwardRequest> {
+    let mut parts = line.trim_end().split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let uri = parts.next().context("请求行缺少 URL")?;
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    if method.is_empty() || method.eq_ignore_ascii_case("CONNECT") {
+        bail!("不支持的方法: {method}");
+    }
+    let lower = uri.to_ascii_lowercase();
+    if !lower.starts_with("http://") {
+        bail!("仅支持 http:// 绝对 URL（HTTPS 请用 CONNECT）: {uri}");
+    }
+    let rest = &uri["http://".len()..];
+    let (authority, origin) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        bail!("缺少主机名: {uri}");
+    }
+    if authority.contains('@') || authority.starts_with('[') {
+        bail!("暂不支持带认证信息或 IPv6 的 URL: {authority}");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.parse().context("URL 端口无效")?;
+            (h.to_string(), port)
+        }
+        None => (authority.to_string(), 80),
+    };
+    if host.is_empty() {
+        bail!("缺少主机名: {uri}");
+    }
+    Ok(ForwardRequest {
+        method: method.to_string(),
+        host,
+        port,
+        origin: origin.to_string(),
+        version: version.to_string(),
+        authority: authority.to_string(),
+    })
+}
+
+/// 选出口并连接目标。连接失败时轮换下一次 pick。
+fn connect_egress<'a>(
+    pool: &'a EgressPool,
+    peer: &str,
+    target: SocketAddrV4,
+) -> Result<(usize, Adapter, TcpStream, BusyGuard<'a>)> {
+    let n = pool.adapters().len();
+    let mut last_err = None;
+    for _ in 0..n {
+        let (idx, adapter) = pool.pick();
+        match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
+            Ok((s, guard)) => return Ok((idx, adapter.clone(), s, guard)),
+            Err(e) => {
+                crate::log(format!(
+                    "[{peer}] 出口 {} 连接 {target} 失败: {e:#}",
+                    adapter.name
+                ));
+                last_err = Some(e);
+            }
+        }
+    }
+    bail!("所有出口均失败: {last_err:?}")
 }
 
 /// 处理一条 HTTP 代理连接。
@@ -41,7 +136,14 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
     if reader.read_line(&mut line).is_err() || line.is_empty() {
         return Ok(());
     }
-    // 读完请求头剩余行（直到空行）。
+    if line.len() > MAX_HEADER_BYTES {
+        let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+        bail!("请求行过长");
+    }
+
+    // 读完请求头剩余行（直到空行），保留原始行以便正向代理转发。
+    let mut headers: Vec<String> = Vec::new();
+    let mut header_bytes = line.len();
     loop {
         let mut l = String::new();
         match reader.read_line(&mut l) {
@@ -50,67 +152,153 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
                 if l.trim().is_empty() {
                     break;
                 }
+                header_bytes += l.len();
+                if header_bytes > MAX_HEADER_BYTES {
+                    let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                    bail!("请求头超过 {MAX_HEADER_BYTES} 字节");
+                }
+                headers.push(l);
             }
             Err(_) => break,
         }
     }
 
-    let (host, port) = match parse_connect(&line) {
+    let method = line.split_whitespace().next().unwrap_or("");
+    if method.eq_ignore_ascii_case("CONNECT") {
+        // ---- HTTPS 隧道 ----
+        let (host, port) = match parse_connect(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                bail!("{e}");
+            }
+        };
+        let ip = egress::resolve_ipv4(&host, port).map_err(|e| {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            e
+        })?;
+        let target = SocketAddrV4::new(ip, port);
+        let (idx, adapter, mut upstream, _guard) = match connect_egress(pool, peer, target) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                bail!("{e:#}");
+            }
+        };
+
+        let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        let _ = client.flush();
+        // 进入转发前清除握手超时（MN-10）：长连接转发不能带读超时
+        let _ = client.set_read_timeout(None);
+        // MN-2：BufReader 预读可能把空行之后的隧道首字节读进内部缓冲，
+        // 直接 relay 会丢包；先把剩余字节写给 upstream。
+        let buffered = reader.buffer().to_vec();
+        if !buffered.is_empty() {
+            upstream.write_all(&buffered)?;
+            crate::log(format!(
+                "[{peer}] 回放 HTTP 缓冲中的 {} 字节隧道数据",
+                buffered.len()
+            ));
+        }
+        let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
+        crate::log(format!(
+            "[{peer}] HTTP CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
+            adapter.name, adapter.if_index, adapter.ipv4
+        ));
+        return Ok(());
+    }
+
+    // ---- 普通 HTTP 正向代理 ----
+    let req = match parse_forward(&line) {
         Ok(v) => v,
         Err(e) => {
             let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
             bail!("{e}");
         }
     };
-    let ip = egress::resolve_ipv4(&host, port).map_err(|e| {
+    let ip = egress::resolve_ipv4(&req.host, req.port).map_err(|e| {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
         e
     })?;
-    let target = SocketAddrV4::new(ip, port);
-
-    // 选出口。连接失败时再调度一次（调度器每次 pick 会轮换）。
-    let n = pool.adapters().len();
-    let mut connected = None;
-    let mut last_err = None;
-    for _ in 0..n {
-        let (idx, adapter) = pool.pick();
-        match pool.tcp_connect(idx, target, Duration::from_secs(8)) {
-            Ok((s, guard)) => {
-                connected = Some((idx, adapter, s, guard));
-                break;
-            }
-            Err(e) => {
-                crate::log(format!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name));
-                last_err = Some(e);
-            }
-        }
-    }
-    let (idx, adapter, mut upstream, _guard) = match connected {
-        Some(v) => v,
-        None => {
+    let target = SocketAddrV4::new(ip, req.port);
+    let (idx, adapter, mut upstream, _guard) = match connect_egress(pool, peer, target) {
+        Ok(v) => v,
+        Err(e) => {
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-            bail!("所有出口均失败: {last_err:?}");
+            bail!("{e:#}");
         }
     };
 
-    let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-    let _ = client.flush();
-    // 进入转发前清除握手超时（MN-10）：长连接转发不能带读超时
+    // 改写请求行 + 过滤 hop-by-hop 头，强制 Connection: close。
+    let mut out = Vec::with_capacity(header_bytes + 64);
+    out.extend_from_slice(
+        format!("{} {} {}\r\n", req.method, req.origin, req.version).as_bytes(),
+    );
+    let mut has_host = false;
+    for h in &headers {
+        let name = h.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        if name == "connection" || name == "proxy-connection" || name == "proxy-authorization" {
+            continue;
+        }
+        if name == "host" {
+            has_host = true;
+        }
+        out.extend_from_slice(h.as_bytes());
+    }
+    if !has_host {
+        out.extend_from_slice(format!("Host: {}\r\n", req.authority).as_bytes());
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    upstream.write_all(&out)?;
+
+    // 清握手超时，并回放 BufReader 预读的请求体
     let _ = client.set_read_timeout(None);
-    // MN-2：BufReader 预读（约 8KB）可能把空行之后紧跟的隧道首字节
-    // （early data / 流水线 CONNECT）读进内部缓冲——直接 relay 会让这些
-    // 字节随 BufReader 一起被丢弃，TLS 握手随机失败。缓冲里剩余的字节
-    // 属于隧道数据，先写给 upstream。
     let buffered = reader.buffer().to_vec();
     if !buffered.is_empty() {
         upstream.write_all(&buffered)?;
-        crate::log(format!("[{peer}] 回放 HTTP 缓冲中的 {} 字节隧道数据", buffered.len()));
     }
-    // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
+
     let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
     crate::log(format!(
-        "[{peer}] HTTP CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
-        adapter.name, adapter.if_index, adapter.ipv4
+        "[{peer}] HTTP {} {}://{}{} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
+        req.method,
+        "http",
+        req.authority,
+        req.origin,
+        adapter.name,
+        adapter.if_index,
+        adapter.ipv4
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_forward_with_path_and_query() {
+        let r = parse_forward("GET http://example.com/a?b=1 HTTP/1.1").unwrap();
+        assert_eq!(r.method, "GET");
+        assert_eq!(r.host, "example.com");
+        assert_eq!(r.port, 80);
+        assert_eq!(r.origin, "/a?b=1");
+        assert_eq!(r.authority, "example.com");
+    }
+
+    #[test]
+    fn parse_forward_with_port_and_no_path() {
+        let r = parse_forward("POST http://1.2.3.4:8080 HTTP/1.0").unwrap();
+        assert_eq!(r.host, "1.2.3.4");
+        assert_eq!(r.port, 8080);
+        assert_eq!(r.origin, "/");
+        assert_eq!(r.authority, "1.2.3.4:8080");
+    }
+
+    #[test]
+    fn parse_forward_rejects_origin_form_and_https() {
+        assert!(parse_forward("GET /relative HTTP/1.1").is_err());
+        assert!(parse_forward("GET https://example.com/ HTTP/1.1").is_err());
+        assert!(parse_forward("CONNECT example.com:443 HTTP/1.1").is_err());
+    }
 }

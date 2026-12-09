@@ -114,21 +114,58 @@ export function createSettings(): View {
   const tunnelBtn = h('button', { class: 'btn small', onclick: () => void toggleTunnel() }, '启动')
   let tunnelBusy = false
 
-  // ---- E1 系统代理（仅 HTTPS，HKCU）----
+  // ---- E1 系统代理（HTTP/HTTPS，HKCU）----
   const SYS_PROXY_KEY = 'hypernet.sysproxy'
-  const SYS_PROXY_PORT = 8080
+  const SYS_PROXY_PORT_KEY = 'hypernet.sysproxy.port'
+  const storedPort = Number(localStorage.getItem(SYS_PROXY_PORT_KEY) || '8080')
+  let sysProxyPort =
+    Number.isInteger(storedPort) && storedPort >= 1024 && storedPort <= 65535 ? storedPort : 8080
   let sysProxyOn = localStorage.getItem(SYS_PROXY_KEY) === '1'
   let sysProxyBusy = false
+  const sysProxyPortInput = h('input', {
+    type: 'number',
+    min: '1024',
+    max: '65535',
+    value: String(sysProxyPort),
+    'aria-label': '系统代理端口',
+    style: {
+      width: '76px',
+      background: 'var(--panel-2)',
+      color: 'var(--text)',
+      border: '1px solid var(--line)',
+      borderRadius: '4px',
+      padding: '2px 4px',
+    },
+  }) as HTMLInputElement
+  sysProxyPortInput.addEventListener('change', () => {
+    const p = Number(sysProxyPortInput.value)
+    if (Number.isInteger(p) && p >= 1024 && p <= 65535) {
+      sysProxyPort = p
+      localStorage.setItem(SYS_PROXY_PORT_KEY, String(p))
+    } else {
+      sysProxyPortInput.value = String(sysProxyPort)
+    }
+  })
   const sysProxyStatus = h(
     'div',
     { class: 'ds', style: { marginTop: '4px', lineHeight: '1.5' } },
-    sysProxyOn ? '已启用 · 127.0.0.1:8080（仅 HTTPS）' : '未启用 · 仅 HTTPS 走代理',
+    sysProxyOn
+      ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
+      : '未启用 · HTTP/HTTPS 走系统代理',
   )
   const sysProxySw = switchEl(sysProxyOn, () => void toggleSysProxy())
 
   async function toggleSysProxy(): Promise<void> {
     if (sysProxyBusy) return
     const target = !sysProxyOn
+    const port = Number(sysProxyPortInput.value)
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      sysProxyStatus.textContent = '端口无效（1024-65535）'
+      sysProxySw.classList.toggle('on', sysProxyOn)
+      return
+    }
+    sysProxyPort = port
+    localStorage.setItem(SYS_PROXY_PORT_KEY, String(port))
     sysProxyBusy = true
     sysProxySw.classList.toggle('on', target)
     sysProxyStatus.textContent = target ? '正在启用…' : '正在关闭…'
@@ -136,10 +173,10 @@ export function createSettings(): View {
       const mod = await import('@tauri-apps/api/core')
       if (target) {
         const started = await mod.invoke<{ ok: boolean; error?: string }>('proxy_start', {
-          port: SYS_PROXY_PORT,
+          port,
         })
         if (!started.ok) throw new Error(started.error || '代理启动失败')
-        await mod.invoke('system_proxy_enable', { port: SYS_PROXY_PORT })
+        await mod.invoke('system_proxy_enable', { port })
       } else {
         await mod.invoke('system_proxy_disable')
         await mod.invoke('proxy_stop')
@@ -147,8 +184,8 @@ export function createSettings(): View {
       sysProxyOn = target
       localStorage.setItem(SYS_PROXY_KEY, target ? '1' : '0')
       sysProxyStatus.textContent = target
-        ? '已启用 · 127.0.0.1:8080（仅 HTTPS）'
-        : '未启用 · 仅 HTTPS 走代理'
+        ? `已启用 · 127.0.0.1:${port}（HTTP/HTTPS）`
+        : '未启用 · HTTP/HTTPS 走系统代理'
     } catch (e) {
       sysProxySw.classList.toggle('on', sysProxyOn)
       sysProxyStatus.textContent = `切换失败：${e instanceof Error ? e.message : String(e)}`
@@ -248,7 +285,14 @@ export function createSettings(): View {
             'div',
             { style: { flex: '1' } },
             h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统代理', h('span', { class: 'tag a' }, 'E1 推荐')),
-            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, '127.0.0.1:8080 · 无需管理员 · 仅 HTTPS（WinINET）'),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, '无需管理员 · 覆盖 WinINET 的 HTTP/HTTPS'),
+            h(
+              'div',
+              { class: 'ds', style: { marginTop: '4px', display: 'flex', alignItems: 'center' } },
+              '代理端口',
+              sysProxyPortInput,
+              '· 出口按候选网卡自动选择',
+            ),
             sysProxyStatus,
           ),
           h('div', { class: 'rt' }, sysProxySw),
@@ -352,8 +396,8 @@ export function createSettings(): View {
       sysProxyOn = sysOn
       sysProxySw.classList.toggle('on', sysOn)
       sysProxyStatus.textContent = sysOn
-        ? '已启用 · 127.0.0.1:8080（仅 HTTPS）'
-        : '未启用 · 仅 HTTPS 走代理'
+        ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
+        : '未启用 · HTTP/HTTPS 走系统代理'
     }
     linkMeta.textContent = `${s.links.length} 张网卡`
     replace(

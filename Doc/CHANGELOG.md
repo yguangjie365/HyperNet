@@ -272,6 +272,13 @@ $ --tunnel-stop
 - **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
 - 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。
 
+## v4.11 E1 收口：HTTP 正向代理 + 端口配置（2026-12-09）
+
+- **HTTP 正向代理**：解析 `METHOD http://host/path` 绝对 URL，改写为 origin-form 转发；过滤 hop-by-hop 头并强制 `Connection: close`（一条代理连接一个请求），普通 HTTP 与 HTTPS（CONNECT）都能走 E1。
+- **系统代理覆盖 HTTP/HTTPS**：`ProxyServer=http=127.0.0.1:<port>;https=127.0.0.1:<port>`；UI 系统代理行增加端口输入（1024-65535，localStorage 持久化），状态显示 HTTP/HTTPS。
+- 验证：`curl -x http://127.0.0.1:8080 http://ip.3322.net` 返回 `111.163.141.206`；HTTP CONNECT、HTTPS、SOCKS5 均通过；proxy 35 项单测全过；Tauri 生产包构建通过。
+- 已知：单出口连接超时仍为 8s，链路不稳时个别请求会超过客户端超时；后续可做双出口并发竞速或更短超时。
+
 ## v4.10 代理 CONNECT 根因修复 + E1 系统代理（2026-12-09）
 
 - **根因**：Windows `accept` 会让新连接继承监听 socket 的非阻塞模式；监听器为 stop 快速退出被设为非阻塞，导致代理处理线程 `read_exact` 在请求尚未到达时立即返回 `WSAEWOULDBLOCK(10035)`——表现为 SOCKS5 握手成功、CONNECT 即被重置。独立 proxy-probe 使用阻塞监听器，因此一直正常。修复：`detect_and_handle` 入口强制 `set_nonblocking(false)`。
