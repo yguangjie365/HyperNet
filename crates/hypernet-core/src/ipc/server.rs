@@ -241,8 +241,11 @@ fn dispatch(
                 tun2socks_path: params.tun2socks_path.clone(),
             };
             logging::info(format!(
-                "engine.tunnel.start tun={} ip={} 出口={:?}",
-                cfg.tun_name, cfg.tun_ip, cfg.if_indices
+                "engine.tunnel.start tun={} ip={} 出口={:?} tun2socks={:?}",
+                cfg.tun_name,
+                cfg.tun_ip,
+                cfg.if_indices,
+                cfg.tun2socks_path.as_deref().unwrap_or("<默认路径解析>")
             ));
             // 注意：这是耗时操作（等适配器 + DAD 约 4~6s），客户端超时要给足
             match state.tunnel.start(&cfg) {
