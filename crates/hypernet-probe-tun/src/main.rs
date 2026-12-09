@@ -283,7 +283,7 @@ fn cmd_routes() -> Result<()> {
 /// 唯一会「动真格」的地方是两条 /1 路由：生效期间本机真实出站流量会被导向
 /// TUN（而 TUN 尚未接用户态栈），表现为短暂断网。因此默认立即回滚，
 /// 并注册 Ctrl+C 兜底与手动清理提示。
-fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()> {
+fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr, no_session: bool) -> Result<()> {
     use hypernet_nics::route;
     use hypernet_nics::txn::NetworkTransaction;
     use hypernet_nics::wintun::{self, WintunAdapter};
@@ -312,18 +312,30 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
     // 只创建适配器时接口会长时间停在非 Up 状态（第一版没开 session，
     // 接口 52 等 8 秒仍是 Down，导致加路由前置条件阻塞）。
     // 这里只开不读——P0-2 不消费数据，ring 满了驱动丢包即可。
-    let session = adapter.start_session(4)?;
-    println!("✅ session 已开启（ring 4MB）");
+    //
+    // `--no-session`：Wintun 的 session 是**独占**的，同一适配器只能有一个。
+    // P0-3 要把适配器交给 tun2socks 独占，此时本方必须不 start session，
+    // 只保留适配器句柄（保持其存活）与网络配置。
+    let session = if no_session {
+        println!("   跳过 Wintun session（留给 tun2socks 独占）");
+        None
+    } else {
+        let s = adapter.start_session(4)?;
+        println!("✅ session 已开启（ring 4MB）");
+        Some(s)
+    };
 
     txn.on_rollback("close wintun adapter", move || {
         println!("  [undo] 关闭适配器 {adapter_name}");
         drop(adapter);
     });
     // 逆序回滚保证 session 先于 adapter 释放（Wintun 要求 EndSession 在 CloseAdapter 前）
-    txn.on_rollback("end wintun session", move || {
-        println!("  [undo] 结束 session");
-        drop(session);
-    });
+    if let Some(s) = session {
+        txn.on_rollback("end wintun session", move || {
+            println!("  [undo] 结束 session");
+            drop(s);
+        });
+    }
 
     let if_index = route::luid_to_if_index(luid).context("LUID 转接口索引失败")?;
     TUN_IF_INDEX.store(if_index, Ordering::SeqCst);
@@ -475,7 +487,12 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
 
     println!("已登记回滚动作，共 {} 步", txn.step_count());
     if hold_ms > 0 {
-        println!("保持 {hold_ms}ms 后回滚…");
+        println!(
+            "\n保持 {}s 期间：可启动 tun2socks 接管 TUN",
+            hold_ms / 1000
+        );
+        println!("  tun2socks -device wintun://{name} -proxy http://127.0.0.1:8080");
+        println!("  此时本机上网流量会经 TUN；Ctrl+C 可提前结束并回滚");
         std::thread::sleep(std::time::Duration::from_millis(hold_ms));
     }
 
@@ -562,7 +579,8 @@ fn main() -> Result<()> {
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
             .unwrap_or_else(|| std::net::Ipv4Addr::new(10, 99, 0, 1));
-        return cmd_route(name, hold_ms, tun_ip);
+        let no_session = args.iter().any(|a| a == "--no-session");
+        return cmd_route(name, hold_ms, tun_ip, no_session);
     }
 
     if args.len() < 3 {
@@ -571,8 +589,9 @@ fn main() -> Result<()> {
         eprintln!("  hypernet-probe-tun create <wintun.dll> [名称]   创建适配器（需管理员）");
         eprintln!("  hypernet-probe-tun txn    [名称] [--commit]     网络事务回滚验证（需管理员）");
         eprintln!("  hypernet-probe-tun routes                          打印 IPv4 路由表（无需管理员）");
-        eprintln!("  hypernet-probe-tun route  [名称] [--hold ms] [--ip A.B.C.D]");
+        eprintln!("  hypernet-probe-tun route  [名称] [--hold ms] [--ip A.B.C.D] [--no-session]");
         eprintln!("                                                  适配器+IP+/1路由+回滚闭环（需管理员）");
+        eprintln!("                                                  --no-session 留给 tun2socks 独占");
         std::process::exit(2);
     }
     let dll = Path::new(&args[2]);
