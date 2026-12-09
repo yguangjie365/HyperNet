@@ -10,5 +10,7 @@
 //! 不会影响已实机验证的调度器与隧道生命周期。
 
 pub mod chunks;
+pub mod engine;
+pub mod http;
 pub mod integrity;
 pub mod window;
