@@ -1,0 +1,316 @@
+/* ==========================================================================
+   应用外壳：标题栏 / 侧栏 / 状态栏 / 主区
+   标题栏 44px 为 Windows 触控命中区（Plexo 在 macOS 是 32px）。
+   ========================================================================== */
+
+/* ---------- 标题栏 ---------- */
+.titlebar {
+  height: var(--titlebar-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: var(--gutter);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg);
+}
+
+.titlebar .brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.brand-mark {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, var(--link-a), var(--link-b));
+  flex: none;
+}
+
+.brand-name {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.titlebar .right {
+  display: flex;
+  align-items: center;
+  height: 100%;
+}
+
+/* 窗口按钮：44×44 命中区 */
+.wbtn {
+  width: 44px;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+  opacity: 0.8;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+.wbtn:hover {
+  background: var(--surface-active);
+  opacity: 1;
+}
+.wbtn.close:hover {
+  background: #c0392b;
+  color: #fff;
+}
+.wbtn svg {
+  width: 11px;
+  height: 11px;
+  stroke: currentColor;
+  stroke-width: 1.2;
+  fill: none;
+}
+
+/* 主题切换：26px / r6，对齐 Plexo ThemeToggle */
+.theme-btn {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  margin-right: 10px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+}
+.theme-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-active);
+}
+.theme-btn svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* 深色显示月亮、浅色显示太阳（与 Plexo ThemeToggle 语义一致） */
+:root[data-theme='light'] .ic-moon {
+  display: none;
+}
+:root[data-theme='dark'] .ic-sun {
+  display: none;
+}
+
+/* ---------- 主体 ---------- */
+.app-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.sidebar {
+  width: var(--sidebar-w);
+  flex: none;
+  border-right: 1px solid var(--border-subtle);
+  padding: 14px 10px;
+  display: flex;
+  flex-direction: column;
+}
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-item {
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border-radius: 7px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  position: relative;
+  text-align: left;
+  width: 100%;
+}
+.nav-item:hover {
+  background: var(--border-subtle);
+  color: var(--text);
+}
+.nav-item.on {
+  background: var(--surface-active);
+  color: var(--text);
+}
+.nav-item.on::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.nav-item svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  fill: none;
+  flex: none;
+  opacity: 0.85;
+}
+.nav-item.on svg {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.side-foot {
+  margin-top: auto;
+  padding: 10px;
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  line-height: 1.7;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+}
+.side-foot b {
+  color: var(--link-a-text);
+  font-weight: 500;
+}
+
+.main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.view {
+  display: none;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.view.on {
+  display: flex;
+}
+
+/* 视图内滚动区（Hero / 文件头 / 底栏固定，中间内容滚动） */
+.view-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* ---------- Hero ---------- */
+.hero {
+  flex: none;
+  background: var(--hero-bg);
+  border-bottom: 1px solid var(--hero-border);
+  padding: 24px var(--gutter);
+  display: grid;
+  grid-template-columns: 300px 1fr 320px;
+  gap: 24px;
+  align-items: center;
+}
+
+.hero-speed-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.hero-speed {
+  font-family: var(--font-mono);
+  font-size: 38px;
+  font-weight: 600;
+  line-height: 0.88;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-unit {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  letter-spacing: -0.01em;
+}
+
+.hero-sub {
+  margin-top: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  letter-spacing: 0.02em;
+}
+.hero-sub b {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+/* ---------- 内容区 ---------- */
+.content {
+  padding: 18px var(--gutter) 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* ---------- 状态栏 ---------- */
+.statusbar {
+  height: var(--statusbar-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 0 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-tertiary);
+  letter-spacing: 0.06em;
+}
+.statusbar .it {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.statusbar .it i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  display: block;
+  background: var(--link-a);
+}
+.statusbar .it i.warn {
+  background: var(--accent);
+}
+.statusbar .sp {
+  flex: 1;
+}
+.statusbar b {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+/* 窄窗口：Hero 收成两栏 */
+@media (max-width: 1040px) {
+  .hero {
+    grid-template-columns: 1fr 280px;
+  }
+  .hero > :first-child {
+    display: none;
+  }
+}

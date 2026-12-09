@@ -1,0 +1,136 @@
+/**
+ * 应用级状态：当前视图、主题、数据快照分发。
+ *
+ * 视图只订阅、不持有全局状态，便于后续把 MockSource 换成 IpcSource 而不动视图。
+ */
+
+import { createDataSource, type DataSource } from './datasource'
+import type { Link, Snapshot } from './types'
+
+export type ViewId = 'p1' | 'p2' | 'p3' | 'p4' | 'p5'
+export type ThemeMode = 'light' | 'dark' | 'system'
+
+const THEME_KEY = 'hypernet.theme'
+const VALID_VIEWS: ViewId[] = ['p1', 'p2', 'p3', 'p4', 'p5']
+
+type SnapshotListener = (s: Snapshot) => void
+type ViewListener = (v: ViewId) => void
+type ThemeListener = (t: ThemeMode, resolved: 'light' | 'dark') => void
+
+class AppState {
+  private _source: DataSource | null = null
+  private _snapshot: Snapshot | null = null
+  private _view: ViewId = 'p1'
+  private _theme: ThemeMode = 'dark'
+  private _resolved: 'light' | 'dark' = 'dark'
+
+  private snapListeners = new Set<SnapshotListener>()
+  private viewListeners = new Set<ViewListener>()
+  private themeListeners = new Set<ThemeListener>()
+
+  private media: MediaQueryList = window.matchMedia('(prefers-color-scheme: dark)')
+
+  get source(): DataSource {
+    if (!this._source) throw new Error('AppState 未初始化')
+    return this._source
+  }
+
+  get snapshot(): Snapshot {
+    if (!this._snapshot) throw new Error('AppState 未初始化')
+    return this._snapshot
+  }
+
+  get view(): ViewId {
+    return this._view
+  }
+
+  get theme(): ThemeMode {
+    return this._theme
+  }
+
+  get resolvedTheme(): 'light' | 'dark' {
+    return this._resolved
+  }
+
+  init(links: Link[]): void {
+    this._source = createDataSource(links)
+    this._snapshot = this._source.snapshot()
+
+    this._source.subscribe((s) => {
+      this._snapshot = s
+      for (const fn of this.snapListeners) fn(s)
+    })
+
+    this.initTheme()
+    this.initView()
+  }
+
+  onSnapshot(fn: SnapshotListener): void {
+    this.snapListeners.add(fn)
+    if (this._snapshot) fn(this._snapshot)
+  }
+
+  onView(fn: ViewListener): void {
+    this.viewListeners.add(fn)
+    fn(this._view)
+  }
+
+  onTheme(fn: ThemeListener): void {
+    this.themeListeners.add(fn)
+    fn(this._theme, this._resolved)
+  }
+
+  setView(v: ViewId): void {
+    if (v === this._view) return
+    this._view = v
+    if (history.replaceState) history.replaceState(null, '', `#${v}`)
+    for (const fn of this.viewListeners) fn(v)
+  }
+
+  /* ---------------- 主题 ---------------- */
+
+  private initTheme(): void {
+    // 调试/截图便利：?theme=light|dark|system 可强制指定，优先级高于本地存储
+    const forced = new URLSearchParams(location.search).get('theme') as ThemeMode | null
+    const stored = localStorage.getItem(THEME_KEY) as ThemeMode | null
+    const initial =
+      forced === 'light' || forced === 'dark' || forced === 'system'
+        ? forced
+        : stored === 'light' || stored === 'dark' || stored === 'system'
+          ? stored
+          : 'dark'
+    this.setTheme(initial, false)
+
+    this.media.addEventListener('change', () => {
+      if (this._theme === 'system') this.applyTheme()
+    })
+  }
+
+  setTheme(mode: ThemeMode, persist = true): void {
+    this._theme = mode
+    if (persist) localStorage.setItem(THEME_KEY, mode)
+    this.applyTheme()
+  }
+
+  /** 在 light / dark 之间快速切换（标题栏按钮）。 */
+  toggleTheme(): void {
+    const next: ThemeMode = this._resolved === 'dark' ? 'light' : 'dark'
+    this.setTheme(next)
+  }
+
+  private applyTheme(): void {
+    const resolved: 'light' | 'dark' =
+      this._theme === 'system' ? (this.media.matches ? 'dark' : 'light') : this._theme
+    this._resolved = resolved
+    document.documentElement.dataset.theme = resolved
+    for (const fn of this.themeListeners) fn(this._theme, resolved)
+  }
+
+  private initView(): void {
+    const h = location.hash.replace('#', '') as ViewId
+    if (VALID_VIEWS.includes(h)) this._view = h
+    for (const fn of this.viewListeners) fn(this._view)
+  }
+}
+
+export const app = new AppState()

@@ -1,0 +1,79 @@
+/**
+ * 应用入口：装配外壳与视图，接数据源。
+ *
+ * 数据源选择：
+ * - 在 Tauri 中运行 → 调 `list_adapters` 拿真实网卡，再交给 MockSource 生成实时速率
+ * - 浏览器中直接开 Vite → 用内置演示链路，便于纯前端调试
+ */
+
+import './styles/index.css'
+import { h } from './lib/dom'
+import { app } from './lib/app'
+import { adaptersToLinks, demoLinks, type RawAdapter } from './lib/datasource'
+import type { Link } from './lib/types'
+import { createTitlebar } from './components/titlebar'
+import { createSidebar } from './components/sidebar'
+import { createStatusbar } from './components/statusbar'
+import { createOverview } from './views/overview'
+import { createDownloads } from './views/downloads'
+import { createApps } from './views/apps'
+import { createLinks } from './views/links'
+import { createSettings } from './views/settings'
+import type { View } from './views/types'
+
+function isTauri(): boolean {
+  return '__TAURI_INTERNALS__' in window
+}
+
+async function loadLinks(): Promise<Link[]> {
+  if (!isTauri()) return demoLinks()
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    const raw = await invoke<RawAdapter[]>('list_adapters')
+    const links = adaptersToLinks(raw ?? [])
+    return links.length ? links : demoLinks()
+  } catch (err) {
+    console.warn('[HyPerNet] 网卡枚举失败，改用演示数据：', err)
+    return demoLinks()
+  }
+}
+
+async function boot(): Promise<void> {
+  const links = await loadLinks()
+  app.init(links)
+
+  const views: View[] = [
+    createOverview(),
+    createDownloads(),
+    createApps(),
+    createLinks(),
+    createSettings(),
+  ]
+
+  const main = h('main', { class: 'main' }, ...views.map((v) => v.el))
+  const root = document.getElementById('app')
+  if (!root) throw new Error('缺少 #app 容器')
+
+  root.append(createTitlebar(), h('div', { class: 'app-body' }, createSidebar(), main), createStatusbar())
+
+  const activeView = (): View | undefined => views.find((v) => v.el.classList.contains('on'))
+
+  app.onView((id) => {
+    for (const v of views) v.el.classList.toggle('on', v.el.id === id)
+    activeView()?.update(app.snapshot)
+  })
+
+  // 每秒只重绘当前可见视图，隐藏视图在切换时补一次
+  app.onSnapshot((s) => {
+    const current = activeView()
+    if (current) current.update(s)
+  })
+}
+
+boot().catch((err) => {
+  console.error('[HyPerNet] 启动失败', err)
+  const root = document.getElementById('app')
+  if (root) {
+    root.textContent = `启动失败：${err instanceof Error ? err.message : String(err)}`
+  }
+})

@@ -1,0 +1,136 @@
+/**
+ * 前端数据模型。
+ *
+ * 字段语义与 `crates/hypernet-protocol` 保持一致（协议为唯一真源）；
+ * Core 服务就绪后，由 IPC 适配层把 `engine.*` / `download.*` 响应映射到这些类型。
+ */
+
+export type LinkId = 'a' | 'b' | 'c'
+
+export type LinkKind = 'WIFI' | 'USB' | 'ETH' | 'NET'
+
+export interface Link {
+  id: LinkId
+  /** 用户可见名称（可自定义，缺省为系统网卡名） */
+  name: string
+  kind: LinkKind
+  ifIndex: number
+  ipv4: string | null
+  /** 驱动描述，如 "Intel AX211" */
+  description: string
+  up: boolean
+  enabled: boolean
+  /** 当前速率，MB/s */
+  speed: number
+  latencyMs: number | null
+  lossPct: number
+  /** 本会话累计字节 */
+  totalBytes: number
+  /** 调度权重 */
+  weight: number
+}
+
+export type DownloadStatus = 'active' | 'paused' | 'complete' | 'error'
+
+export interface LinkShare {
+  id: LinkId
+  bytes: number
+  speed: number
+  streams: number
+}
+
+export interface Chunk {
+  /** chunk 序号（1-based），与连接明细一一对应 */
+  n: number
+  status: 'pending' | 'active' | 'done'
+  /** 归属链路；未归属为 null（必须显示为中性灰，不能借用 accent） */
+  link: LinkId | null
+}
+
+export interface DownloadTask {
+  kind: 'download'
+  id: string
+  name: string
+  /** 扩展名徽章，如 ISO / ZIP */
+  ext: string
+  totalBytes: number
+  doneBytes: number
+  speed: number
+  status: DownloadStatus
+  savePath: string
+  resumable: boolean
+  /** 各链路字节/速率/流数 */
+  shares: LinkShare[]
+  chunks: Chunk[]
+  streams: StreamRow[]
+}
+
+export interface StreamRow {
+  id: number
+  link: LinkId
+  chunk: number
+  rangeStart: number
+  speed: number
+}
+
+export interface AppTask {
+  kind: 'app'
+  id: string
+  app: 'steam' | 'wegame' | 'other'
+  name: string
+  exe: string
+  running: boolean
+  connections: number
+  speed: number
+  rules: number
+}
+
+export type Task = DownloadTask | AppTask
+
+export interface AppRule {
+  exe: string
+  label: string
+  strategy: string
+  connections: number
+  enabled: boolean
+  link: LinkId | null
+}
+
+export interface Snapshot {
+  links: Link[]
+  tasks: Task[]
+  rules: AppRule[]
+
+  /** 聚合速率 MB/s */
+  totalSpeed: number
+  avgSpeed: number
+  peakSpeed: number
+  /** 曲线：每秒一个采样点，归一化后由图表绘制 */
+  history: { a: number[]; total: number[] }
+
+  todayBytes: number
+  savedSeconds: number
+  completedTasks: number
+  /** 今日应用加速流量 */
+  todayAppBytes: number
+  appConnections: number
+  rulesHit: number
+  accelSeconds: number
+
+  core: {
+    running: boolean
+    entry: string
+    pipe: string
+    version: string
+  }
+  extensions: { edge: boolean; chrome: boolean }
+}
+
+export function findDownload(s: Snapshot): DownloadTask | null {
+  const t = s.tasks.find((x) => x.kind === 'download' && x.status !== 'complete')
+  return (t as DownloadTask | undefined) ?? null
+}
+
+export function linkById(s: Snapshot, id: LinkId): Link | undefined {
+  return s.links.find((l) => l.id === id)
+}

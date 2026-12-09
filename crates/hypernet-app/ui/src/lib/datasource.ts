@@ -1,0 +1,398 @@
+/**
+ * 数据源抽象。
+ *
+ * UI 只依赖 `DataSource` 接口，不关心数据来自哪里：
+ * - 当前：`MockSource` —— 真实网卡信息（Tauri `list_adapters`）+ 模拟的实时速率/任务进度
+ * - 后续：`IpcSource` —— 通过命名管道从 Core 服务取真实数据（P0-1 完成后替换）
+ *
+ * 这样做的好处是 UI 层不会被 Core 的落地进度阻塞，且替换时不需要改任何视图代码。
+ */
+
+import type {
+  AppRule,
+  AppTask,
+  Chunk,
+  DownloadTask,
+  Link,
+  LinkId,
+  Snapshot,
+  StreamRow,
+} from './types'
+import { extBadge } from './format'
+
+export interface DataSource {
+  snapshot(): Snapshot
+  subscribe(fn: (s: Snapshot) => void): () => void
+  dispose(): void
+
+  setLinkEnabled(id: LinkId, on: boolean): void
+  setLinkWeight(id: LinkId, w: number): void
+  pauseDownload(id: string): void
+  resumeDownload(id: string): void
+  cancelDownload(id: string): void
+}
+
+const MB = 1024 * 1024
+const GB = 1024 * MB
+
+/** 演示/降级用的两条链路（真实网卡不可用时）。 */
+export function demoLinks(): Link[] {
+  return [
+    {
+      id: 'a',
+      name: 'WLAN',
+      kind: 'WIFI',
+      ifIndex: 11,
+      ipv4: '192.168.1.2',
+      description: 'Intel AX211',
+      up: true,
+      enabled: true,
+      speed: 12.6,
+      latencyMs: 12,
+      lossPct: 0,
+      totalBytes: 4.2 * GB,
+      weight: 1,
+    },
+    {
+      id: 'b',
+      name: '手机热点',
+      kind: 'USB',
+      ifIndex: 14,
+      ipv4: '10.44.148.209',
+      description: 'iPhone USB',
+      up: true,
+      enabled: true,
+      speed: 15.3,
+      latencyMs: 67,
+      lossPct: 0.3,
+      totalBytes: 4.9 * GB,
+      weight: 1,
+    },
+  ]
+}
+
+const RULES: AppRule[] = [
+  { exe: 'steam.exe', label: 'Steam', strategy: '加权轮询 1:1', connections: 24, enabled: true, link: 'a' },
+  { exe: 'wegame.exe', label: 'WeGame', strategy: '加权轮询 1:1', connections: 12, enabled: true, link: 'b' },
+  {
+    exe: 'epicgameslauncher.exe',
+    label: 'Epic Games',
+    strategy: '直连（未启用）',
+    connections: 0,
+    enabled: false,
+    link: null,
+  },
+]
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v))
+}
+
+/** 每条链路的稳态基准速率（MB/s），按类型区分。 */
+function baseSpeed(kind: Link['kind']): number {
+  if (kind === 'WIFI') return 12.5
+  if (kind === 'USB') return 15.5
+  if (kind === 'ETH') return 26
+  return 8
+}
+
+function buildChunks(ratio: number, total: number, links: LinkId[]): Chunk[] {
+  const out: Chunk[] = []
+  for (let n = 1; n <= total; n++) {
+    const at = n / total
+    if (at <= ratio - 0.14) out.push({ n, status: 'done', link: links[n % links.length] ?? null })
+    else if (at <= ratio + 0.02) out.push({ n, status: 'active', link: links[(n + 1) % links.length] ?? null })
+    else out.push({ n, status: 'pending', link: null })
+  }
+  return out
+}
+
+function buildStreams(dl: DownloadTask): StreamRow[] {
+  const rows: StreamRow[] = []
+  let id = 1
+  for (const sh of dl.shares) {
+    for (let i = 0; i < sh.streams; i++) {
+      rows.push({
+        id,
+        link: sh.id,
+        chunk: 3 + id * 2,
+        rangeStart: 0,
+        speed: sh.speed / Math.max(1, sh.streams),
+      })
+      id++
+    }
+  }
+  return rows
+}
+
+class MockSource implements DataSource {
+  private state: Snapshot
+  private timer = 0
+  private listeners = new Set<(s: Snapshot) => void>()
+  private download: DownloadTask
+  private elapsed = 0
+
+  constructor(links: Link[]) {
+    const chunks = buildChunks(0.58, 14, ['a', 'b'])
+
+    this.download = {
+      kind: 'download',
+      id: 'dl-1',
+      name: 'ubuntu-24.04.2-desktop-amd64.iso',
+      ext: extBadge('ubuntu-24.04.2-desktop-amd64.iso'),
+      totalBytes: 6.2 * GB,
+      doneBytes: 6.2 * GB * 0.58,
+      speed: 18.6,
+      status: 'active',
+      savePath: 'D:\\Downloads',
+      resumable: true,
+      shares: [
+        { id: 'a', bytes: 2.9 * GB, speed: 8.7, streams: 4 },
+        { id: 'b', bytes: 3.3 * GB, speed: 9.9, streams: 4 },
+      ],
+      chunks,
+      streams: [],
+    }
+    this.download.streams = buildStreams(this.download)
+
+    const apps: AppTask[] = [
+      {
+        kind: 'app',
+        id: 'app-steam',
+        app: 'steam',
+        name: 'Steam',
+        exe: 'steam.exe',
+        running: true,
+        connections: 24,
+        speed: 9.3,
+        rules: 6,
+      },
+      {
+        kind: 'app',
+        id: 'app-wegame',
+        app: 'wegame',
+        name: 'WeGame',
+        exe: 'wegame.exe',
+        running: true,
+        connections: 12,
+        speed: 3.1,
+        rules: 3,
+      },
+    ]
+
+    const enabled = links.filter((l) => l.enabled && l.up)
+    const total = enabled.reduce((s, l) => s + l.speed, 0)
+
+    this.state = {
+      links,
+      tasks: [this.download, ...apps],
+      rules: RULES.map((r) => ({ ...r })),
+      totalSpeed: total,
+      avgSpeed: 31.4,
+      peakSpeed: 39.4,
+      history: {
+        a: Array.from({ length: 60 }, () => 9 + Math.random() * 6),
+        total: Array.from({ length: 60 }, () => 22 + Math.random() * 10),
+      },
+      todayBytes: 12.4 * GB,
+      savedSeconds: 504,
+      completedTasks: 6,
+      todayAppBytes: 8.6 * GB,
+      appConnections: 36,
+      rulesHit: 9,
+      accelSeconds: 8040,
+      core: {
+        running: true,
+        entry: '系统代理 127.0.0.1:7890',
+        pipe: '\\\\.\\pipe\\hypernet-core',
+        version: '0.1.0',
+      },
+      extensions: { edge: true, chrome: true },
+    }
+  }
+
+  snapshot(): Snapshot {
+    return this.state
+  }
+
+  subscribe(fn: (s: Snapshot) => void): () => void {
+    this.listeners.add(fn)
+    return () => this.listeners.delete(fn)
+  }
+
+  dispose(): void {
+    window.clearInterval(this.timer)
+    this.listeners.clear()
+  }
+
+  start(): void {
+    this.timer = window.setInterval(() => this.tick(), 1000)
+  }
+
+  private tick(): void {
+    const s = this.state
+    this.elapsed++
+
+    // 链路速率：向稳态基准做低通，叠加抖动，模拟真实波动
+    for (const l of s.links) {
+      if (!l.up || !l.enabled) {
+        l.speed = 0
+        continue
+      }
+      const target = baseSpeed(l.kind) * (0.82 + Math.random() * 0.36)
+      l.speed = clamp(l.speed + (target - l.speed) * 0.35, 0.2, 60)
+      l.totalBytes += l.speed * MB
+      if (l.latencyMs != null) {
+        l.latencyMs = Math.max(4, Math.round(l.latencyMs + (Math.random() - 0.5) * 3))
+      }
+    }
+
+    const enabled = s.links.filter((l) => l.enabled && l.up)
+    s.totalSpeed = enabled.reduce((sum, l) => sum + l.speed, 0)
+
+    // 曲线：滑动窗口
+    s.history.a.push(enabled[0]?.speed ?? 0)
+    s.history.total.push(s.totalSpeed)
+    if (s.history.a.length > 60) s.history.a.shift()
+    if (s.history.total.length > 60) s.history.total.shift()
+
+    // 平均速率取窗口均值（避免展示写死的假数据）
+    s.avgSpeed = s.history.total.reduce((x, y) => x + y, 0) / s.history.total.length
+
+    // 下载推进
+    const dl = this.download
+    if (dl.status === 'active' && s.totalSpeed > 0) {
+      dl.doneBytes = Math.min(dl.totalBytes, dl.doneBytes + s.totalSpeed * MB)
+      dl.speed = s.totalSpeed
+      const ratio = dl.doneBytes / dl.totalBytes
+      dl.chunks = buildChunks(ratio, 14, ['a', 'b'])
+
+      // 贡献按链路权重分摊
+      const share = enabled.map((l) => ({ id: l.id, speed: l.speed }))
+      const sum = share.reduce((a, b) => a + b.speed, 0) || 1
+      dl.shares = share.map((x) => ({
+        id: x.id,
+        speed: x.speed,
+        bytes: dl.doneBytes * (x.speed / sum),
+        streams: 4,
+      }))
+      dl.streams = buildStreams(dl)
+    } else {
+      dl.speed = 0
+    }
+
+    // 应用加速随总带宽小幅波动
+    for (const t of s.tasks) {
+      if (t.kind === 'app' && t.running) {
+        t.speed = clamp(t.speed + (Math.random() - 0.5) * 0.8, 0.4, 14)
+        t.connections = Math.max(1, t.connections + (Math.random() > 0.7 ? (Math.random() > 0.5 ? 1 : -1) : 0))
+      }
+    }
+    s.appConnections = s.tasks.reduce((n, t) => n + (t.kind === 'app' ? t.connections : 0), 0)
+
+    s.todayBytes += s.totalSpeed * MB
+    s.accelSeconds += 1
+    if (s.totalSpeed > s.peakSpeed) s.peakSpeed = s.totalSpeed
+
+    for (const fn of this.listeners) fn(s)
+  }
+
+  setLinkEnabled(id: LinkId, on: boolean): void {
+    const l = this.state.links.find((x) => x.id === id)
+    if (!l) return
+    l.enabled = on
+    if (!on) l.speed = 0
+    for (const fn of this.listeners) fn(this.state)
+  }
+
+  setLinkWeight(id: LinkId, w: number): void {
+    const l = this.state.links.find((x) => x.id === id)
+    if (!l) return
+    l.weight = w
+    for (const fn of this.listeners) fn(this.state)
+  }
+
+  pauseDownload(id: string): void {
+    const t = this.state.tasks.find((x) => x.id === id)
+    if (t && t.kind === 'download') t.status = 'paused'
+    for (const fn of this.listeners) fn(this.state)
+  }
+
+  resumeDownload(id: string): void {
+    const t = this.state.tasks.find((x) => x.id === id)
+    if (t && t.kind === 'download') t.status = 'active'
+    for (const fn of this.listeners) fn(this.state)
+  }
+
+  cancelDownload(id: string): void {
+    this.state.tasks = this.state.tasks.filter((x) => x.id !== id)
+    for (const fn of this.listeners) fn(this.state)
+  }
+}
+
+export function createDataSource(links: Link[]): DataSource {
+  const src = new MockSource(links.length ? links : demoLinks())
+  src.start()
+  return src
+}
+
+/** 把 Tauri `list_adapters` 的返回映射成 UI 的 Link 模型。 */
+export interface RawAdapter {
+  if_index: number
+  name: string
+  description: string
+  ipv4: string | null
+  prefix_length: number | null
+  if_type: number
+  oper_status: number
+  looks_virtual: boolean
+}
+
+export function adaptersToLinks(adapters: RawAdapter[]): Link[] {
+  const isUp = (a: RawAdapter) => a.oper_status === 1
+  const isLoopback = (a: RawAdapter) =>
+    /loopback|回环/i.test(a.name) || (a.if_type === 24 && !a.ipv4)
+  /** 虚拟网卡（Hyper-V / VMware / VirtualBox / TAP / Wintun）不作为聚合链路：
+   *  它们的"带宽"是宿主机内存，参与调度没有意义，还会抢占真实链路的位置。 */
+  const isVirtual = (a: RawAdapter) =>
+    a.looks_virtual ||
+    /hyper-?v|vethernet|vmware|virtualbox|virtual adapter|tap-|wintun|npcap|loopback|bluetooth|蓝牙/i.test(
+      `${a.name} ${a.description}`,
+    )
+
+  const usable = adapters.filter((a) => isUp(a) && a.ipv4 && !isLoopback(a))
+  const physical = usable.filter((a) => !isVirtual(a))
+  // 物理网卡优先；只有在没有物理网卡时才退回（例如纯虚拟化环境）
+  const picked = physical.length > 0 ? physical : usable
+
+  const kindOf = (a: RawAdapter): Link['kind'] => {
+    const d = `${a.name} ${a.description}`.toLowerCase()
+    if (/wi-?fi|wifi|wireless|802\.11|wlan/.test(d)) return 'WIFI'
+    if (/usb|tether|rndis|手机|iphone/.test(d)) return 'USB'
+    if (/ethernet|以太网|realtek|i219|i225|i226|gbe/.test(d)) return 'ETH'
+    return 'NET'
+  }
+
+  const ids: LinkId[] = ['a', 'b', 'c']
+  return picked.slice(0, 3).map((a, i) => {
+    const kind = kindOf(a)
+    // 延迟初始值按链路类型估算（有线的低、Wi-Fi 中等、USB 热点最高）；
+    // Core 服务就绪后由真实探测值覆盖。
+    const latency = kind === 'ETH' ? 3 : kind === 'USB' ? 65 : kind === 'WIFI' ? 12 : 20
+    return {
+      id: ids[i],
+      name: a.name || a.description || `链路 ${i + 1}`,
+      kind,
+      ifIndex: a.if_index,
+      ipv4: a.ipv4,
+      description: a.description,
+      up: true,
+      enabled: true,
+      speed: baseSpeed(kind),
+      latencyMs: latency,
+      lossPct: 0,
+      totalBytes: 0,
+      weight: 1,
+    }
+  })
+}

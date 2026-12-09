@@ -1,0 +1,153 @@
+/* ==========================================================================
+   HyPerNet 设计 token
+   来源：Doc/UI设计规范.md v1.1 §2 / §10（深色取自 Plexo 石墨仪表盘，
+   浅色取自 Plexo 明色 token——同色系不同明度）。
+   铁律：组件层不允许写死颜色，一律引用这里的变量。
+   ========================================================================== */
+
+@font-face {
+  font-family: 'Manrope';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('/fonts/Manrope-Variable.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Roboto Mono';
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url('/fonts/RobotoMono-Variable.woff2') format('woff2');
+}
+
+/* ---------- 深色（默认） ---------- */
+:root {
+  --bg: #1b1e20;
+  --bg-secondary: #202325;
+  --bg-tertiary: #202325;
+  --input-bg: #242729;
+  --track-bg: #262a2d;
+  --surface-active: #272b2e;
+
+  --text: #eae7e2;
+  --text-secondary: #a9adb2;
+  --text-tertiary: #8d9196;
+
+  --border: #2b2f33;
+  --border-subtle: #23262a;
+  --border-strong: #33383c;
+
+  --hero-bg: linear-gradient(180deg, #202325 0%, #1b1e20 100%);
+  --hero-border: #2b2f33;
+
+  --link-a: #4ea89a;
+  --link-a-bg: #22312e;
+  --link-a-border: #3a5450;
+  --link-a-text: #7fc9bb;
+
+  --link-b: #d8a44c;
+  --link-b-bg: #33291a;
+  --link-b-border: #54421f;
+  --link-b-text: #e8bb6d;
+
+  --link-c: #7e93bd;
+  --link-c-bg: #232a38;
+  --link-c-border: #3a4660;
+  --link-c-text: #a7b8db;
+
+  --neutral: #8d9196;
+  --neutral-bg: #26292c;
+  --neutral-border: #3a3f44;
+  --neutral-text: #a9adb2;
+
+  --accent: #d8a44c;
+  --accent-onsolid: #1b1408;
+  --success: #4ea89a;
+  --danger: #eda3a3;
+  --danger-bg: #2c1c1c;
+  --danger-border: #4a2a2a;
+  --node-accent: #f7f4ef;
+
+  --inset-bg: rgba(255, 255, 255, 0.06);
+  --inset-border: rgba(255, 255, 255, 0.1);
+  --win-border: #0d0f10;
+
+  --icon-muted: #33383c;
+  --scrollbar-thumb: #3a3f44;
+
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
+
+  --radius: 8px;
+  --radius-sm: 4.8px;
+  --radius-md: 6.4px;
+  --radius-lg: 8px;
+  --radius-xl: 11.2px;
+
+  --font-sans: 'Manrope', -apple-system, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'Roboto Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+
+  /* 应用骨架尺寸 */
+  --titlebar-h: 44px;
+  --statusbar-h: 32px;
+  --sidebar-w: 200px;
+  --gutter: 20px;
+}
+
+/* ---------- 浅色 ---------- */
+:root[data-theme='light'] {
+  --bg: #ffffff;
+  --bg-secondary: #fafafa;
+  --bg-tertiary: #f0f0f0;
+  --input-bg: #ffffff;
+  --track-bg: #e4e4e6;
+  --surface-active: #ececee;
+
+  --text: #1d1d1f;
+  --text-secondary: #6e6e73;
+  --text-tertiary: #737377;
+
+  --border: #e0e0e2;
+  --border-subtle: #ececee;
+  --border-strong: #b9b9bb;
+
+  --hero-bg: linear-gradient(180deg, #fbfbfc 0%, #f4f5f7 100%);
+  --hero-border: #e2e4e8;
+
+  --link-a: #1f8a70;
+  --link-a-bg: #e6f6f2;
+  --link-a-border: #b8e6dc;
+  --link-a-text: #0e6b54;
+
+  --link-b: #d97706;
+  --link-b-bg: #fef3c7;
+  --link-b-border: #fde68a;
+  --link-b-text: #92400e;
+
+  --link-c: #4f64a5;
+  --link-c-bg: #edf0f8;
+  --link-c-border: #cbd3ed;
+  --link-c-text: #374984;
+
+  --neutral: #6b7280;
+  --neutral-bg: #f3f4f6;
+  --neutral-border: #e5e7eb;
+  --neutral-text: #4b5563;
+
+  --accent: #d97706;
+  --accent-onsolid: #ffffff;
+  --success: #1f8a70;
+  --danger: #dc2626;
+  --danger-bg: #fef2f2;
+  --danger-border: #fecaca;
+  --node-accent: #5f6e78;
+
+  --inset-bg: rgba(0, 0, 0, 0.035);
+  --inset-border: rgba(0, 0, 0, 0.07);
+  --win-border: #d2d3d6;
+
+  --icon-muted: #c2c2c6;
+  --scrollbar-thumb: #d0d0d2;
+
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.06);
+}

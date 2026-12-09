@@ -1,0 +1,298 @@
+/** P5 设置：链路管理 / 下载阈值 / 下载行为 / 流量入口 / 服务与权限 / 外观。 */
+
+import { h, replace } from '../lib/dom'
+import { app } from '../lib/app'
+import { linkColor } from '../lib/link'
+import type { LinkId, Snapshot } from '../lib/types'
+import type { View } from './types'
+
+const THRESHOLD_MIN = 10
+const THRESHOLD_MAX = 1024
+
+function weightSeg(current: number, onChange: (w: number) => void): HTMLElement {
+  const seg = h('div', { class: 'seg' })
+  for (const w of [1, 2, 3]) {
+    seg.append(
+      h(
+        'button',
+        {
+          class: w === current ? 'on' : '',
+          onclick: (e: Event) => {
+            e.stopPropagation()
+            onChange(w)
+          },
+        },
+        `${w}×`,
+      ),
+    )
+  }
+  return seg
+}
+
+
+function concurrencySeg(current: number, onChange: (v: number) => void): HTMLElement {
+  const seg = h('div', { class: 'seg' })
+  for (const n of [4, 8, 16]) {
+    seg.append(
+      h(
+        'button',
+        {
+          class: n === current ? 'on' : '',
+          onclick: (e: Event) => {
+            e.stopPropagation()
+            onChange(n)
+          },
+        },
+        String(n),
+      ),
+    )
+  }
+  return seg
+}
+
+function switchEl(on: boolean, onChange: (v: boolean) => void): HTMLElement {
+  const sw = h('button', { class: `sw${on ? ' on' : ''}`, 'aria-label': '启用/停用' }, h('i'))
+  sw.addEventListener('click', (e) => {
+    e.stopPropagation()
+    onChange(!sw.classList.contains('on'))
+  })
+  return sw
+}
+
+export function createSettings(): View {
+  const linkRows = h('div', { class: 'panel-body' })
+  const linkMeta = h('div', { class: 'meta' })
+
+  // 阈值
+  const thValue = h('div', { class: 'meta' }, '100 MB')
+  const sliderFill = h('div', { class: 'fill', style: { width: '0%' } })
+  const sliderKnob = h('div', { class: 'knob', style: { left: '0%' } })
+  const slider = h('div', { class: 'slider', style: { cursor: 'default' } }, sliderFill, sliderKnob)
+  const thMin = h('span', null, `${THRESHOLD_MIN} MB`)
+  const thMax = h('span', null, `${THRESHOLD_MAX} MB`)
+
+  let threshold = 100
+
+  function paintThreshold(): void {
+    const ratio = (threshold - THRESHOLD_MIN) / (THRESHOLD_MAX - THRESHOLD_MIN)
+    const p = `${(ratio * 100).toFixed(1)}%`
+    sliderFill.style.width = p
+    sliderKnob.style.left = p
+    thValue.textContent = `${threshold} MB`
+  }
+
+  slider.addEventListener('click', (e: MouseEvent) => {
+    const rect = slider.getBoundingClientRect()
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
+    const raw = THRESHOLD_MIN + ratio * (THRESHOLD_MAX - THRESHOLD_MIN)
+    threshold = Math.max(THRESHOLD_MIN, Math.round(raw / 10) * 10)
+    paintThreshold()
+  })
+
+  // 主题分段
+  const themeSeg = h('div', { class: 'seg' })
+  const themeOpts: { id: 'light' | 'dark' | 'system'; label: string }[] = [
+    { id: 'light', label: '浅色' },
+    { id: 'dark', label: '深色' },
+    { id: 'system', label: '系统' },
+  ]
+  for (const o of themeOpts) {
+    themeSeg.append(
+      h('button', { class: '', onclick: () => app.setTheme(o.id) }, o.label),
+    )
+  }
+  function paintTheme(): void {
+    const btns = themeSeg.querySelectorAll('button')
+    themeOpts.forEach((o, i) => btns[i].classList.toggle('on', app.theme === o.id))
+  }
+  app.onTheme(() => paintTheme())
+  paintTheme()
+
+  // 服务状态
+  const coreTag = h('span', { class: 'tag a' }, '运行中')
+  const pipeTag = h('span', { class: 'tag a' }, '已连接')
+
+  const left = h(
+    'div',
+    { class: 'col' },
+    h(
+      'div',
+      { class: 'panel' },
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '链路管理'), linkMeta),
+      linkRows,
+    ),
+    h(
+      'div',
+      { class: 'panel' },
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '下载接管阈值'), thValue),
+      h(
+        'div',
+        { class: 'panel-body' },
+        slider,
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', fontFamily: 'var(--font-mono)', fontSize: '8.5px', color: 'var(--text-tertiary)', letterSpacing: '.06em' } }, thMin, thMax),
+        h(
+          'div',
+          { style: { fontSize: '11px', color: 'var(--text-secondary)', lineHeight: '1.55' } },
+          '小于阈值由浏览器原生下载；大于阈值由 HyPerNet 接管并多链路分块。',
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'panel' },
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '下载行为')),
+      h(
+        'div',
+        { class: 'panel-body' },
+        h(
+          'div',
+          { class: 'srow' },
+          h('div', null, h('div', { class: 'nm' }, '每服务器并发流'), h('div', { class: 'ds' }, '单条链路内的并行连接数')),
+          h('div', { class: 'rt' }, concurrencySeg(8, () => void 0)),
+        ),
+        h(
+          'div',
+          { class: 'field' },
+          h('div', { class: 'fl' }, '保存位置'),
+          h('div', { class: 'inp' }, h('input', { value: 'D:\\Downloads', readonly: true, 'aria-label': '保存位置' }), h('div', { class: 'rt' }, '更改')),
+        ),
+        h(
+          'div',
+          { class: 'srow' },
+          h('div', null, h('div', { class: 'nm' }, '完成后打开文件夹'), h('div', { class: 'ds' }, '仅对下载接管任务生效')),
+          h('div', { class: 'rt' }, switchEl(true, () => void 0)),
+        ),
+      ),
+    ),
+  )
+
+  const right = h(
+    'div',
+    { class: 'col' },
+    h(
+      'div',
+      { class: 'panel' },
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '流量入口模式'), h('div', { class: 'meta', style: { color: 'var(--link-a-text)' } }, '推荐 E1')),
+      h(
+        'div',
+        { class: 'panel-body' },
+        h(
+          'div',
+          { class: 'srow', style: { alignItems: 'flex-start' } },
+          h(
+            'div',
+            { style: { flex: '1' } },
+            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统代理', h('span', { class: 'tag a' }, 'E1 推荐')),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, '127.0.0.1:7890 · 无需管理员 · 覆盖 WinINET 应用'),
+          ),
+          h('div', { class: 'rt' }, switchEl(true, () => void 0)),
+        ),
+        h(
+          'div',
+          { class: 'srow', style: { alignItems: 'flex-start', opacity: '0.7' } },
+          h(
+            'div',
+            { style: { flex: '1' } },
+            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统级 TUN', h('span', { class: 'tag' }, 'E2')),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Wintun 虚拟网卡 + 定向路由 · 需 Core 服务'),
+          ),
+          h('div', { class: 'rt' }, switchEl(false, () => void 0)),
+        ),
+        h(
+          'div',
+          { class: 'srow', style: { alignItems: 'flex-start', opacity: '0.7' } },
+          h(
+            'div',
+            { style: { flex: '1' } },
+            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, 'WFP 进程重定向', h('span', { class: 'tag' }, 'E3')),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Callout 驱动 · 精确到进程 · P2 阶段评估'),
+          ),
+          h('div', { class: 'rt' }, switchEl(false, () => void 0)),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'panel' },
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '服务与权限'), h('div', { class: 'meta', style: { color: 'var(--link-a-text)' } }, '健康')),
+      h(
+        'div',
+        { class: 'panel-body' },
+        h(
+          'div',
+          { class: 'srow' },
+          h('div', null, h('div', { class: 'nm' }, 'HyPerNet Core'), h('div', { class: 'ds' }, 'SYSTEM · 自动启动')),
+          h('div', { class: 'rt' }, coreTag),
+        ),
+        h(
+          'div',
+          { class: 'srow' },
+          h('div', null, h('div', { class: 'nm' }, '命名管道'), h('div', { class: 'ds' }, '\\\\.\\pipe\\hypernet-core · DACL 已加固')),
+          h('div', { class: 'rt' }, pipeTag),
+        ),
+        h(
+          'div',
+          { class: 'srow' },
+          h('div', null, h('div', { class: 'nm' }, '开机自启'), h('div', { class: 'ds' }, '最小化到托盘')),
+          h('div', { class: 'rt' }, switchEl(true, () => void 0)),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'panel' },
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '外观')),
+      h(
+        'div',
+        { class: 'panel-body' },
+        h(
+          'div',
+          { class: 'srow' },
+          h('div', null, h('div', { class: 'nm' }, '主题'), h('div', { class: 'ds' }, '跟随系统或手动指定')),
+          h('div', { class: 'rt' }, themeSeg),
+        ),
+      ),
+    ),
+  )
+
+  const el = h(
+    'section',
+    { class: 'view', id: 'p5' },
+    h('div', { class: 'view-scroll' }, h('div', { class: 'content' }, h('div', { class: 'settings' }, left, right))),
+  )
+
+  paintThreshold()
+
+  function update(s: Snapshot): void {
+    linkMeta.textContent = `${s.links.length} 张网卡`
+    replace(
+      linkRows,
+      ...s.links.map((l) =>
+        h(
+          'div',
+          { class: 'srow', style: { opacity: l.up ? '1' : '0.55' } },
+          h('i', { style: { background: linkColor(l.id), width: '6px', height: '6px', borderRadius: '50%', display: 'block', flex: 'none' } }),
+          h(
+            'div',
+            { style: { minWidth: '0' } },
+            h('div', { class: 'nm' }, l.name),
+            h('div', { class: 'ds' }, `${l.ipv4 ?? '无地址'} · IfIndex ${l.ifIndex}`),
+          ),
+          h(
+            'div',
+            { class: 'rt' },
+            weightSeg(l.weight, (w: number) => app.source.setLinkWeight(l.id as LinkId, w)),
+            switchEl(l.enabled, (on: boolean) => app.source.setLinkEnabled(l.id as LinkId, on)),
+          ),
+        ),
+      ),
+    )
+
+    coreTag.textContent = s.core.running ? '运行中' : '未运行'
+    coreTag.className = 'tag ' + (s.core.running ? 'a' : '')
+    pipeTag.textContent = s.core.running ? '已连接' : '断开'
+    pipeTag.className = 'tag ' + (s.core.running ? 'a' : '')
+  }
+
+  return { el, update }
+}

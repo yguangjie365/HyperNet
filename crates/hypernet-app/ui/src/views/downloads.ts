@@ -1,0 +1,230 @@
+/** P2 下载接管：文件头 + 分块网格 + 链路贡献 + 链路表格 + 连接明细。 */
+
+import { h, replace } from '../lib/dom'
+import { app } from '../lib/app'
+import { fmtBytes, fmtSpeed, pct, splitSpeed } from '../lib/format'
+import { linkColor, linkText } from '../lib/link'
+import type { DownloadTask, Snapshot } from '../lib/types'
+import { createBlockGrid } from '../components/blockGrid'
+import type { View } from './types'
+
+function emptyState(): HTMLElement {
+  return h(
+    'div',
+    { class: 'empty' },
+    h('div', { class: 't' }, '当前没有进行中的下载接管任务'),
+    h('div', { class: 'meta' }, '浏览器扩展检测到 ≥ 100 MB 的下载时会自动接管'),
+  )
+}
+
+export function createDownloads(): View {
+  const grid = createBlockGrid()
+
+  const ext = h('div', { class: 'ext' }, 'FILE')
+  const name = h('div', { class: 'nm' }, '—')
+  const meta = h('div', { class: 'meta' }, '')
+  const bigSpeed = h('div', { class: 'big' })
+
+  const legend = h('div', { class: 'legend' })
+  const chunkMeta = h('div', { class: 'meta' })
+
+  const contribBar = h('div', { class: 'cbar' })
+  const contribRows = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } })
+
+  const tblBody = h('div')
+  const streamBody = h('div', { class: 'streams' })
+
+  const footHint = h('div', { class: 'hint' })
+  const pauseBtn = h(
+    'button',
+    { class: 'btn sec', onclick: () => current && app.source.pauseDownload(current.id) },
+    '暂停',
+  )
+  const cancelBtn = h(
+    'button',
+    { class: 'btn dgr', onclick: () => current && app.source.cancelDownload(current.id) },
+    '取消',
+  )
+  const footbar = h('div', { class: 'footbar' }, footHint, h('div', { class: 'sp' }), pauseBtn, cancelBtn)
+
+  let current: DownloadTask | null = null
+
+  const body = h(
+    'div',
+    { class: 'content' },
+    h(
+      'div',
+      { class: 'grid-wrap' },
+      h('div', { class: 'grid-head' }, legend, chunkMeta),
+      grid.el,
+    ),
+    h(
+      'div',
+      { class: 'contrib' },
+      h(
+        'div',
+        { class: 'sec-head', style: { marginBottom: '0' } },
+        h('div', { class: 'lbl' }, '各链路贡献'),
+        h('div', { class: 'meta' }, '按字节占比'),
+      ),
+      contribBar,
+      contribRows,
+    ),
+    h(
+      'div',
+      { class: 'tbl' },
+      h(
+        'div',
+        { class: 'thead cols-dl' },
+        h('div', null, '链路'),
+        h('div', null, '进度'),
+        h('div', null, '占比'),
+        h('div', null, '速率'),
+        h('div', null, '已下载'),
+      ),
+      tblBody,
+    ),
+    h(
+      'div',
+      null,
+      h(
+        'div',
+        { class: 'sec-head' },
+        h('div', { class: 'lbl' }, '连接明细'),
+        h('div', { class: 'meta' }, '按链路分配的并发流'),
+      ),
+      streamBody,
+    ),
+  )
+
+  const scroll = h('div', { class: 'view-scroll' }, body)
+
+  const el = h(
+    'section',
+    { class: 'view', id: 'p2' },
+    h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed)),
+    scroll,
+    footbar,
+  )
+
+  function update(s: Snapshot): void {
+    const dl = s.tasks.find((t) => t.kind === 'download' && t.status !== 'complete') as DownloadTask | undefined
+
+    if (!dl) {
+      current = null
+      replace(scroll, emptyState())
+      el.querySelector<HTMLElement>('.file-head')!.style.display = 'none'
+      footbar.style.display = 'none'
+      return
+    }
+
+    current = dl
+    el.querySelector<HTMLElement>('.file-head')!.style.display = ''
+    footbar.style.display = ''
+
+    ext.textContent = dl.ext
+    name.textContent = dl.name
+    const ratio = pct(dl.doneBytes, dl.totalBytes)
+    const remainSec = dl.speed > 0 ? (dl.totalBytes - dl.doneBytes) / (dl.speed * 1024 * 1024) : 0
+    meta.textContent =
+      `${fmtBytes(dl.doneBytes)} / ${fmtBytes(dl.totalBytes)} · ${ratio}%` +
+      (dl.status === 'paused' ? ' · 已暂停' : remainSec > 0 ? ` · 剩余 ${Math.ceil(remainSec / 60)}m` : '')
+
+    const sp = splitSpeed(dl.status === 'paused' ? 0 : dl.speed)
+    replace(bigSpeed, sp.v, h('small', null, sp.u))
+
+    // 图例
+    replace(
+      legend,
+      ...s.links
+        .filter((l) => l.enabled)
+        .map((l) => h('span', null, h('i', { style: { background: linkColor(l.id) } }), l.name)),
+    )
+    chunkMeta.textContent = `${dl.chunks.length} 块 · 每块 8 MB`
+
+    grid.update(dl.chunks)
+
+    // 贡献
+    const totalBytes = dl.shares.reduce((a, b) => a + b.bytes, 0) || 1
+    replace(
+      contribBar,
+      ...dl.shares.map((sh) =>
+        h('i', { style: { width: `${pct(sh.bytes, totalBytes)}%`, background: linkColor(sh.id) } }),
+      ),
+    )
+    replace(
+      contribRows,
+      ...dl.shares.map((sh) => {
+        const l = s.links.find((x) => x.id === sh.id)
+        return h(
+          'div',
+          { class: 'crow' },
+          h('i', { style: { background: linkColor(sh.id) } }),
+          l?.name ?? sh.id,
+          h('span', { class: 'r' }, `${fmtBytes(sh.bytes)} · ${pct(sh.bytes, totalBytes)}%`),
+        )
+      }),
+    )
+
+    // 表格
+    replace(
+      tblBody,
+      ...dl.shares.map((sh) => {
+        const l = s.links.find((x) => x.id === sh.id)
+        const share = pct(sh.bytes, totalBytes)
+        return h(
+          'div',
+          { class: 'trow cols-dl' },
+          h(
+            'div',
+            { class: 'cell-name' },
+            h('i', { style: { background: linkColor(sh.id) } }),
+            h('span', { class: 'txt' }, l?.name ?? sh.id),
+            h('span', { class: 'streampill' }, `${sh.streams} 流`),
+          ),
+          h(
+            'div',
+            null,
+            h(
+              'div',
+              { class: 'bar' + (sh.id === 'b' ? ' b' : '') },
+              h('i', { style: { width: `${share}%` } }),
+            ),
+          ),
+          h('div', { class: 'cell-num hi' }, `${share}%`),
+          h('div', { class: 'cell-num' }, fmtSpeed(sh.speed)),
+          h('div', { class: 'cell-num' }, fmtBytes(sh.bytes)),
+        )
+      }),
+    )
+
+    // 连接明细
+    replace(
+      streamBody,
+      ...dl.streams.map((st) =>
+        h(
+          'div',
+          { class: 'srow2' },
+          h(
+            'div',
+            { class: 'ln' },
+            h('i', { style: { background: linkColor(st.link) } }),
+            s.links.find((x) => x.id === st.link)?.name ?? st.link,
+          ),
+          h('div', null, `Stream #${st.id}`),
+          h('div', { class: 'd' }, `Chunk #${st.chunk} · 范围请求 206 · 8 MB`),
+          h('div', { class: 'r', style: { color: linkText(st.link) } }, fmtSpeed(st.speed)),
+        ),
+      ),
+    )
+
+    footHint.textContent = `保存到 ${dl.savePath}${dl.resumable ? ' · 可续传' : ''}`
+    pauseBtn.textContent = dl.status === 'paused' ? '继续' : '暂停'
+    pauseBtn.onclick = () => {
+      if (dl.status === 'paused') app.source.resumeDownload(dl.id)
+      else app.source.pauseDownload(dl.id)
+    }
+  }
+
+  return { el, update }
+}

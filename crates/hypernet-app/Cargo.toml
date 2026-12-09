@@ -1,0 +1,19 @@
+[package]
+name = "hypernet-app"
+version.workspace = true
+edition.workspace = true
+description = "HyPerNet 桌面端（Tauri 2 外壳）"
+
+[lib]
+name = "hypernet_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+hypernet-protocol = { path = "../hypernet-protocol" }
+hypernet-nics = { path = "../hypernet-nics" }

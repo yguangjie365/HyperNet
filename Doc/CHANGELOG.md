@@ -106,3 +106,20 @@
 - **规范 v1.1**：修正 v1.0 的误读——Hero 区在浅色下**跟随主题变浅灰**（`#fbfbfc→#f4f5f7`），并非"始终保持深色面板"；补齐浅色完整 token 表、主题切换机制、五页布局、六条实现注意事项（变量化、SVG var()、参考线、方块铺满、断点大于窗口宽、标准图标 path）。
 - git 提交：ff6eba9。
 
+## v2.0 UI 骨架与设计系统落码（2026-12-09）
+
+> 说明：按方案 P0-1 本应是 Core 服务基础设施，P0-4 才是 UI。因 UI 设计刚定稿，先把 **UI 骨架 + 设计系统**落成可运行代码（P0-4 的成果可直接复用），Core 服务按 P0-1 后续接入，二者通过 `DataSource` 接口解耦，不产生返工。
+
+- **新增 `crates/hypernet-app`**（Tauri 2 外壳）+ `ui/`（Vite 6 + TypeScript，无前端框架）。
+  - 窗口 1180×760，最小 960×640，`decorations: false` 自绘标题栏（Windows 右侧窗口按钮，44px）。
+  - 暴露两个只读命令：`list_adapters`（复用 `hypernet-nics::enumerate_adapters` 返回**真实网卡**）、`app_info`。
+  - 能力（capabilities）只授予最小窗口控制权限：minimize / toggle-maximize / close / start-dragging。
+- **设计系统 1:1 落码**：`styles/tokens.css` 完整迁移规范 v1.1 的深浅双套 token；`base/shell/components/views` 分层；字体 Manrope + Roboto Mono 内置（`public/fonts`），零外部请求。
+- **五个页面全部实现**：总览（Hero 合并图 + 吞量曲线 + 任务/链路/统计）、下载接管（分块网格 + 链路贡献 + 连接明细）、应用加速（进程卡片 + 规则表 + 扩展通道）、链路详情（链路大卡 + 速率分布 + 三级绑定验证 + 接口明细）、设置（链路管理/阈值/入口/服务/主题）。
+- **三态主题**：浅色 / 深色 / 跟随系统，标题栏 26px 按钮快捷切换，选择持久化到 localStorage，支持 `?theme=` 强制指定（调试/截图）。
+- **数据层解耦**：`DataSource` 接口 + `MockSource` 实现（真实网卡信息 + 模拟速率/进度）。Core 就绪后换 `IpcSource`，视图代码不动。
+- **渲染策略**：手写 `h()` 渲染函数 + 视图 `update()` 局部更新，每秒只重绘当前可见视图，图表仅更新 path 的 `d`（不重建 DOM，无闪烁、不丢滚动位置）。
+- **构建结果**：`tsc --noEmit` 通过；`vite build` 产物 CSS 27.8 KB / JS 47.1 KB（gzip 5.5 + 15.7 KB）；`cargo check -p hypernet-app` 通过。
+- **环境适配**：crates.io 官方源在本机超时，改用阿里云 sparse 镜像（用户级 `~/.cargo/config.toml`，不入仓库）；生成 `icons/icon.ico`（7 个尺寸，tauri-build 生成 Windows 资源必需）。
+- git 提交：（见下）。
+
