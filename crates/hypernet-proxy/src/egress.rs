@@ -279,23 +279,34 @@ mod capacity_tests {
 /// 若等连接结束才一次性记账，长连接的全部字节会堆在结束那一秒的桶里，
 /// 窗口吞吐变成"结束瞬间假峰值 + 其余时间 0"，容量估计完全失真。
 ///
-/// 读尽（FIN）后对 dst 执行 `shutdown(Write)` 传播半关闭（审查 MJ-1）：
-/// 客户端先关闭时，上游收到 FIN 才会关闭 keep-alive 连接——否则
-/// `u_read` 无超时阻塞，relay 永不返回，泄漏线程/socket/busy 计数。
+/// 读尽（FIN）或读写出错后，都对 dst 执行 `shutdown(Write)` 传播关闭
+/// （审查 MJ-1 / 复审 R2）：
+///
+/// 只处理 FIN 是不够的——客户端 RST、写失败等错误会让一端 pump 直接返回，
+/// 另一端仍可能阻塞在 read，relay 的两个 join 永远等不到，线程/socket/busy
+/// 计数泄漏。把 shutdown 放到所有退出路径上，对端才能收到 FIN 并关闭。
 fn pump(
     src: &mut TcpStream,
     dst: &mut TcpStream,
     on_bytes: &(dyn Fn(u64) + Send + Sync),
 ) -> std::io::Result<u64> {
+    let result = pump_loop(src, dst, on_bytes);
+    // 无论正常 EOF 还是错误，都向对端传播关闭；失败无需上报
+    let _ = dst.shutdown(std::net::Shutdown::Write);
+    result
+}
+
+fn pump_loop(
+    src: &mut TcpStream,
+    dst: &mut TcpStream,
+    on_bytes: &(dyn Fn(u64) + Send + Sync),
+) -> std::io::Result<u64> {
     use std::io::{Read, Write};
-    use std::net::Shutdown;
     let mut buf = [0u8; 32 * 1024];
     let mut total = 0u64;
     loop {
         let n = src.read(&mut buf)?;
         if n == 0 {
-            // src 读尽：向 dst 传播 FIN（写缓冲会被 flush）
-            let _ = dst.shutdown(Shutdown::Write);
             break;
         }
         dst.write_all(&buf[..n])?;
@@ -550,4 +561,55 @@ pub fn relay(
     let _ = client.shutdown(Shutdown::Both);
     let _ = upstream.shutdown(Shutdown::Both);
     Ok(up + down)
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// 建立一对已连接的 loopback socket：(对端, 本端)。
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn pump_relays_bytes_then_propagates_eof() {
+        let (mut client_peer, mut proxy_client) = pair();
+        let (mut proxy_upstream, mut server_peer) = pair();
+        server_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let counted = Arc::new(AtomicU64::new(0));
+        let counted_in_thread = counted.clone();
+        let handle = std::thread::spawn(move || {
+            let on_bytes = move |n: u64| {
+                counted_in_thread.fetch_add(n, Ordering::Relaxed);
+            };
+            pump(&mut proxy_client, &mut proxy_upstream, &on_bytes)
+        });
+
+        client_peer.write_all(b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        server_peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+
+        // 客户端半关闭：pump 读到 EOF 后必须把 FIN 传播给 upstream
+        client_peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut eof = [0u8; 1];
+        let n = server_peer.read(&mut eof).expect("upstream 应收到 EOF");
+        let total = handle.join().unwrap().unwrap();
+
+        assert_eq!(n, 0, "upstream 读端应看到 FIN");
+        assert_eq!(total, 5);
+        assert_eq!(counted.load(Ordering::Relaxed), 5);
+    }
 }

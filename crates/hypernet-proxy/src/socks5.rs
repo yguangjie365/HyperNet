@@ -218,7 +218,8 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
     // CR-1：控制连接必须有读超时。UDP 会话期间客户端通常不再发数据，
     // 空闲检测用的 client_is_closed→peek 若在阻塞 socket 上执行会永久挂起，
     // 主循环回不到 recv_from —— UDP 转发在首次空闲 500ms 后整体停摆
-    //（DNS/QUIC 全挂）。超时即视为"控制连接仍存活"。
+    //（DNS/QUIC 全挂）。空闲检测优先临时切非阻塞（复审 R3），
+    // 这里的超时是 set_nonblocking 失败时的兜底。
     client.set_read_timeout(Some(Duration::from_millis(500)))?;
     let front_port = egress::local_port(&front)?;
 
@@ -339,12 +340,14 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
 
 /// 控制连接是否已被对端关闭。
 ///
-/// 前置条件：`client` 已设置读超时（CR-1）。超时错误 = 控制连接仍存活
-/// （UDP 会话期间客户端不再发数据是常态）；EOF（Ok(0)）= 对端已关闭，
-/// SOCKS5 规定此时结束 UDP 会话。
+/// 用**非阻塞 peek** 判断（复审 R3）：控制连接设置读超时后，阻塞 peek 会
+/// 在最坏情况下占住主循环 500ms，期间到达的 UDP 包只能排队——空闲后的
+/// 首个 DNS/QUIC 包被额外延迟。临时切非阻塞后 peek 立即返回：
+/// EOF/错误 = 关闭，WouldBlock/TimedOut = 仍存活。
 fn client_is_closed(client: &TcpStream) -> bool {
+    let nonblocking = client.set_nonblocking(true).is_ok();
     let mut probe = [0u8; 1];
-    match client.peek(&mut probe) {
+    let closed = match client.peek(&mut probe) {
         Ok(0) => true,
         Ok(_) => false,
         Err(e)
@@ -354,7 +357,11 @@ fn client_is_closed(client: &TcpStream) -> bool {
             false
         }
         Err(_) => true, // 连接出错视为关闭，结束会话
+    };
+    if nonblocking {
+        let _ = client.set_nonblocking(false);
     }
+    closed
 }
 
 /// 解析 SOCKS5 UDP 报文：`RSV(2) FRAG(1) ATYP(1) DST.ADDR DST.PORT DATA`。
@@ -425,5 +432,37 @@ mod tests {
     fn reject_truncated() {
         assert!(parse_udp_packet(&[0, 0, 0, ATYP_IPV4, 1, 1]).is_err());
         assert!(parse_udp_packet(&[0, 0]).is_err());
+    }
+
+    #[test]
+    fn client_is_closed_detects_eof_without_blocking() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        // 连接存活且无数据：非阻塞 peek 应立即返回“未关闭”
+        let started = std::time::Instant::now();
+        assert!(!client_is_closed(&client));
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "存活检测不应阻塞在 peek 上"
+        );
+
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut closed = false;
+        while std::time::Instant::now() < deadline {
+            if client_is_closed(&client) {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(closed, "对端关闭后应检测到 EOF");
     }
 }

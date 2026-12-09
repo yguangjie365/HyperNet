@@ -28,6 +28,7 @@ pub mod scheduler;
 pub mod http;
 pub mod socks5;
 
+use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -37,9 +38,12 @@ pub use egress::EgressPool;
 pub use egress::{AutoWeighter, HealthProber};
 pub use scheduler::{EgressHealth, Scheduler};
 
-/// 最大并发代理连接数（审查 MN-10）：本地进程可建立大量静默连接
-/// 长期占用线程与句柄，超过即拒绝。
-pub const MAX_CONCURRENT_CONNS: usize = 64;
+/// 最大并发代理连接数（复审 R1）。
+///
+/// 系统级 TUN 代理承载全部应用流量，浏览器多标签 + keep-alive 即可轻松
+/// 超过 64；原值 64 会拒绝正常流量。这里放宽到 1024，并在超限时按协议
+/// 返回明确错误而不是静默断开。
+pub const MAX_CONCURRENT_CONNS: usize = 1024;
 /// 握手阶段读超时：首字节迟迟不来的连接不应永久占用线程。
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -53,22 +57,58 @@ impl Drop for ConnGuard {
     }
 }
 
+/// 超限拒绝：尽量按协议回一个明确错误，再关闭连接。
+///
+/// 用非阻塞 peek 识别协议，避免为了回错误反而阻塞线程；没有首字节
+/// 时直接关闭（快速失败，防慢速连接进一步占用资源）。
+fn reject_overloaded(client: &mut TcpStream) {
+    let nonblocking = client.set_nonblocking(true).is_ok();
+    if nonblocking {
+        let mut first = [0u8; 1];
+        match client.peek(&mut first) {
+            Ok(1) if first[0] == 0x05 => {
+                // SOCKS5：无可接受认证方法
+                let _ = client.write_all(&[0x05, 0xFF]);
+            }
+            Ok(1) => {
+                let _ = client.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                );
+            }
+            _ => {}
+        }
+        let _ = client.set_nonblocking(false);
+    }
+    let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
 /// 按首字节识别协议并处理连接：`0x05` → SOCKS5，其余 → HTTP CONNECT。
 ///
 /// 这样浏览器系统代理（HTTP）与 tun2socks（SOCKS5）可以共用同一个监听端口。
 ///
-/// 接入防护（审查 MN-10）：并发上限 + 握手读超时。进入协议处理后
-/// 各自负责在进入转发阶段前清除超时（长连接转发不能带读超时）。
-pub fn detect_and_handle(client: TcpStream, pool: Arc<EgressPool>) {
-    if ACTIVE_CONNS.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
-        let _ = client.shutdown(std::net::Shutdown::Both);
-        return;
+/// 接入防护（MN-10/R1）：并发上限用 CAS 占坑（避免 load+fetch_add 竞态），
+/// 握手读超时；进入转发阶段前各自负责清除超时（长连接不能带读超时）。
+pub fn detect_and_handle(mut client: TcpStream, pool: Arc<EgressPool>) {
+    // 先设握手超时：后面的超限拒绝路径即使真阻塞也有上限
+    let _ = client.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let mut current = ACTIVE_CONNS.load(Ordering::Relaxed);
+    loop {
+        if current >= MAX_CONCURRENT_CONNS {
+            reject_overloaded(&mut client);
+            return;
+        }
+        match ACTIVE_CONNS.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
     }
-    ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
     let _guard = ConnGuard;
 
-    let client = client;
-    let _ = client.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let mut first = [0u8; 1];
     match client.peek(&mut first) {
         Ok(1) if first[0] == 0x05 => socks5::handle(client, pool),
