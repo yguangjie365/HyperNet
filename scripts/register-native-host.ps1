@@ -1,0 +1,70 @@
+﻿<#
+.SYNOPSIS
+  注册 HyPerNet Native Messaging host 到 Chrome / Edge（HKCU，无需管理员）。
+
+.EXAMPLE
+  .\scripts\register-native-host.ps1 -BridgeExe "D:\MyProject\Rust\HyPerNet\target\debug\hypernet-bridge.exe" -ExtensionId "abcdefghijklmnop"
+
+.NOTES
+  - Manifest 写到 %LOCALAPPDATA%\HyPerNet\native-host\，注册表键写到 HKCU。
+  - ExtensionId 从扩展选项页底部读取；未填写时写入占位符，桥接会被浏览器拒绝。
+  - 本脚本只做开发/手动加载验证；生产部署（Program Files 受保护路径）留到 P3。
+#>
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$BridgeExe,
+
+    [string]$ExtensionId = "REPLACE_WITH_EXTENSION_ID"
+)
+
+$ErrorActionPreference = "Stop"
+
+if (-not (Test-Path -LiteralPath $BridgeExe -PathType Leaf)) {
+    throw "找不到 Bridge 可执行文件: $BridgeExe"
+}
+$bridgePath = (Resolve-Path -LiteralPath $BridgeExe).Path
+
+if ([System.IO.Path]::GetFileName($bridgePath) -ne "hypernet-bridge.exe") {
+    Write-Warning "文件名不是 hypernet-bridge.exe，请确认传入的是正确的桥接程序。"
+}
+
+# 提权会话 USERPROFILE 可能为空（交接踩坑记录 #2），这里显式兜底。
+$localAppData = $env:LOCALAPPDATA
+if ([string]::IsNullOrWhiteSpace($localAppData)) {
+    $localAppData = Join-Path $env:USERPROFILE "AppData\Local"
+}
+if ([string]::IsNullOrWhiteSpace($localAppData)) {
+    throw "无法确定 LOCALAPPDATA，请在普通用户会话中运行本脚本。"
+}
+
+$manifestDir = Join-Path $localAppData "HyPerNet\native-host"
+New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
+$manifestPath = Join-Path $manifestDir "com.hypernet.bridge.json"
+
+$manifest = [ordered]@{
+    name           = "com.hypernet.bridge"
+    description    = "HyPerNet Native Messaging Bridge"
+    path           = $bridgePath
+    type           = "stdio"
+    allowed_origins = @("chrome-extension://$ExtensionId/")
+}
+$json = $manifest | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($manifestPath, $json, [System.Text.UTF8Encoding]::new($false))
+
+$roots = @(
+    "HKCU:\Software\Google\Chrome\NativeMessagingHosts",
+    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts"
+)
+
+foreach ($root in $roots) {
+    New-Item -Path $root -Force | Out-Null
+    New-ItemProperty -Path $root -Name "com.hypernet.bridge" -Value $manifestPath -PropertyType String -Force | Out-Null
+    Write-Output "REGISTERED: $root\com.hypernet.bridge"
+}
+
+Write-Output "MANIFEST: $manifestPath"
+Write-Output "BRIDGE:   $bridgePath"
+Write-Output "ORIGIN:   chrome-extension://$ExtensionId/"
+Write-Output ""
+Write-Output "验证: 在扩展选项页确认扩展 ID 与 ORIGIN 一致；触发下载后查看"
+Write-Output "      %LOCALAPPDATA%\HyPerNet\bridge.log 是否出现 recv type=takeOver。"

@@ -10,6 +10,7 @@ members = [
     "crates/hypernet-probe-egress",
     "crates/hypernet-probe-tun",
     "crates/hypernet-proxy-probe",
+    "crates/hypernet-bridge",
 ]
 
 [workspace.package]

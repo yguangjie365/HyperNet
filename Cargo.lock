@@ -1397,6 +1397,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypernet-bridge"
+version = "0.1.0"
+dependencies = [
+ "hypernet-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hypernet-config"
 version = "0.1.0"
 dependencies = [

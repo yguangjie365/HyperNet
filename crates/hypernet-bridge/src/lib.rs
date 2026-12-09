@@ -1,0 +1,364 @@
+//! Native Messaging host 协议层（P2 骨架）。
+//!
+//! 传输：stdin/stdout 上的 4 字节小端长度前缀 + UTF-8 JSON（Chrome MV3 规范）。
+//! 职责：把扩展消息映射到 `hypernet-protocol` 的 `download.*` RPC，
+//! 再把结果转换回扩展侧下行消息。不持有网络状态，不做下载。
+//!
+//! Core 连接通过 [`CoreClient`] trait 注入：本骨架仅提供 [`StubCoreClient`]，
+//! 真实命名管道实现（两阶段认证 + 进程身份校验）在后续步骤接入。
+
+use std::fmt;
+use std::io::{self, Read, Write};
+
+use hypernet_protocol::{native_messages, native_to_rpc};
+use serde_json::Value;
+
+/// Chrome Native Messaging 单帧上限：1 MiB。
+pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    Io(String),
+    /// 长度为 0 或超过 1 MiB。
+    InvalidLength(u32),
+    TooLarge(usize),
+    Utf8(String),
+    InvalidJson(String),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(s) => write!(f, "io error: {s}"),
+            Self::InvalidLength(n) => write!(f, "invalid frame length: {n}"),
+            Self::TooLarge(n) => write!(f, "frame too large: {n}"),
+            Self::Utf8(s) => write!(f, "invalid utf-8: {s}"),
+            Self::InvalidJson(s) => write!(f, "invalid json: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// 读取一帧。`Ok(None)` 表示 stdin 正常关闭，主循环应退出。
+pub fn read_message<R: Read>(reader: &mut R) -> Result<Option<Value>, ProtocolError> {
+    let mut prefix = [0u8; 4];
+    match reader.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(ProtocolError::Io(e.to_string())),
+    }
+
+    let len = u32::from_le_bytes(prefix) as usize;
+    if len == 0 || len > MAX_NATIVE_MESSAGE_BYTES {
+        return Err(ProtocolError::InvalidLength(len as u32));
+    }
+
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| ProtocolError::Io(e.to_string()))?;
+
+    let text = std::str::from_utf8(&buf).map_err(|e| ProtocolError::Utf8(e.to_string()))?;
+    let value = serde_json::from_str(text).map_err(|e| ProtocolError::InvalidJson(e.to_string()))?;
+    Ok(Some(value))
+}
+
+/// 写入一帧：4 字节小端长度 + JSON 载荷，随后 flush。
+pub fn write_message<W: Write>(writer: &mut W, value: &Value) -> Result<(), ProtocolError> {
+    let bytes = serde_json::to_vec(value).map_err(|e| ProtocolError::InvalidJson(e.to_string()))?;
+    if bytes.len() > MAX_NATIVE_MESSAGE_BYTES {
+        return Err(ProtocolError::TooLarge(bytes.len()));
+    }
+    writer
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .map_err(|e| ProtocolError::Io(e.to_string()))?;
+    writer
+        .write_all(&bytes)
+        .map_err(|e| ProtocolError::Io(e.to_string()))?;
+    writer.flush().map_err(|e| ProtocolError::Io(e.to_string()))
+}
+
+/// Core 调用错误；与传输层错误分离，便于转换为扩展侧的 `rejected`/`failed`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Core RPC 客户端抽象。协议层只依赖此 trait，单测可注入 mock。
+pub trait CoreClient {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, CoreError>;
+}
+
+/// 骨架阶段占位实现：不连 Core，返回明确的结构化拒绝，避免"假成功"。
+pub struct StubCoreClient;
+
+impl CoreClient for StubCoreClient {
+    fn call(&mut self, method: &str, _params: Value) -> Result<Value, CoreError> {
+        Err(CoreError {
+            code: "not_connected".into(),
+            message: format!("Core client is not wired for {method} yet (P2 skeleton)"),
+        })
+    }
+}
+
+fn rejection(msg_type: &str, code: &str, message: &str) -> Value {
+    serde_json::json!({
+        "type": msg_type,
+        "reason": message,
+        "code": code,
+    })
+}
+
+fn failure_type(msg_type: &str) -> &'static str {
+    match msg_type {
+        native_messages::TAKE_OVER => native_messages::REJECTED,
+        native_messages::PROBE_SIZE => native_messages::SIZE,
+        _ => native_messages::FAILED,
+    }
+}
+
+/// 把 Core RPC 结果转换为扩展侧下行消息（设计 §3.2 表格）。
+///
+/// 字段名转换遵循 additive 原则：Core 侧 `snake_case` → 扩展侧 `camelCase`。
+/// 缺失字段显式写 null，让扩展能区分"没有该字段"与"字段值为 0"。
+fn downstream(msg_type: &str, result: &Value) -> Value {
+    let field = |name: &str| result.get(name).cloned().unwrap_or(Value::Null);
+    match msg_type {
+        native_messages::PROBE_SIZE => serde_json::json!({
+            "type": native_messages::SIZE,
+            "bytes": field("bytes"),
+            "supportsRange": field("supports_range"),
+            "finalUrl": field("final_url"),
+        }),
+        native_messages::TAKE_OVER => serde_json::json!({
+            "type": native_messages::ACCEPTED,
+            "taskId": field("task_id"),
+        }),
+        native_messages::QUERY_STATUS => serde_json::json!({
+            "type": native_messages::PROGRESS,
+            "taskId": field("task_id"),
+            "downloaded": field("downloaded"),
+            "total": field("total"),
+            "speed": field("speed_bps"),
+        }),
+        native_messages::CANCEL => serde_json::json!({
+            "type": native_messages::COMPLETED,
+            "taskId": field("task_id"),
+            "path": field("path"),
+        }),
+        _ => rejection(native_messages::REJECTED, "unsupported_type", msg_type),
+    }
+}
+
+/// 路由一条扩展消息。协议层错误也转换为结构化下行消息，
+/// 保证浏览器端总能收到回复，不会因桥接侧异常而挂起。
+pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
+    let Some(msg_type) = incoming
+        .get(native_messages::TYPE_FIELD)
+        .and_then(Value::as_str)
+    else {
+        return rejection(native_messages::REJECTED, "missing_type", "message type is required");
+    };
+
+    let Some(method) = native_to_rpc(msg_type) else {
+        return rejection(native_messages::REJECTED, "unknown_type", msg_type);
+    };
+
+    match client.call(method, incoming.clone()) {
+        Ok(result) => downstream(msg_type, &result),
+        Err(e) => rejection(failure_type(msg_type), &e.code, &e.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[derive(Clone)]
+    struct MockCoreClient {
+        last_method: Option<String>,
+        reply: Result<Value, CoreError>,
+    }
+
+    impl MockCoreClient {
+        fn ok(value: Value) -> Self {
+            Self {
+                last_method: None,
+                reply: Ok(value),
+            }
+        }
+
+        fn fail(code: &str) -> Self {
+            Self {
+                last_method: None,
+                reply: Err(CoreError {
+                    code: code.into(),
+                    message: "mock failure".into(),
+                }),
+            }
+        }
+    }
+
+    impl CoreClient for MockCoreClient {
+        fn call(&mut self, method: &str, _params: Value) -> Result<Value, CoreError> {
+            self.last_method = Some(method.into());
+            self.reply.clone()
+        }
+    }
+
+    #[test]
+    fn frame_uses_little_endian_length_prefix() {
+        let mut out = Vec::new();
+        write_message(&mut out, &serde_json::json!({"a": 1})).expect("write");
+        let expected_len = out.len() - 4;
+        assert_eq!(
+            u32::from_le_bytes([out[0], out[1], out[2], out[3]]) as usize,
+            expected_len
+        );
+        // 小端：长度 >= 256 时低字节在前。
+        let mut big = Vec::new();
+        let payload = "x".repeat(300);
+        write_message(&mut big, &serde_json::Value::String(payload)).expect("write");
+        let len = u32::from_le_bytes([big[0], big[1], big[2], big[3]]);
+        assert!(len > 300);
+        assert_eq!(big[0] as u32, len & 0xff);
+    }
+
+    #[test]
+    fn frame_round_trip() {
+        let original = serde_json::json!({"type": "probeSize", "url": "https://example.com/文件"});
+        let mut buf = Vec::new();
+        write_message(&mut buf, &original).expect("write");
+        let mut cursor = Cursor::new(buf);
+        let decoded = read_message(&mut cursor).expect("read").expect("not eof");
+        assert_eq!(decoded, original);
+        assert_eq!(read_message(&mut cursor).expect("read"), None);
+    }
+
+    #[test]
+    fn frame_rejects_invalid_lengths_and_json() {
+        // 长度 0。
+        assert!(matches!(
+            read_message(&mut Cursor::new([0u8, 0, 0, 0])),
+            Err(ProtocolError::InvalidLength(0))
+        ));
+        // 超过 1 MiB。
+        let too_big = (MAX_NATIVE_MESSAGE_BYTES as u32 + 1).to_le_bytes();
+        assert!(matches!(
+            read_message(&mut Cursor::new(too_big)),
+            Err(ProtocolError::InvalidLength(_))
+        ));
+        // 合法长度但非法 JSON。
+        let body = b"not json";
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(body);
+        assert!(matches!(
+            read_message(&mut Cursor::new(frame)),
+            Err(ProtocolError::InvalidJson(_))
+        ));
+    }
+
+    #[test]
+    fn route_maps_probe_size_to_download_probe() {
+        let mut client = MockCoreClient::ok(serde_json::json!({
+            "final_url": "https://example.com/final",
+            "bytes": 42,
+            "supports_range": true,
+        }));
+        let incoming = serde_json::json!({"type": "probeSize", "url": "https://example.com"});
+        let reply = route(&mut client, &incoming);
+
+        assert_eq!(client.last_method.as_deref(), Some("download.probe"));
+        assert_eq!(reply["type"], "size");
+        assert_eq!(reply["bytes"], 42);
+        assert_eq!(reply["supportsRange"], true);
+        assert_eq!(reply["finalUrl"], "https://example.com/final");
+    }
+
+    #[test]
+    fn route_maps_take_over_and_status() {
+        let mut client = MockCoreClient::ok(serde_json::json!({"task_id": "t-1"}));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "takeOver", "url": "https://example.com"}),
+        );
+        assert_eq!(client.last_method.as_deref(), Some("download.start"));
+        assert_eq!(reply["type"], "accepted");
+        assert_eq!(reply["taskId"], "t-1");
+
+        let mut client = MockCoreClient::ok(serde_json::json!({
+            "task_id": "t-1",
+            "downloaded": 10,
+            "total": 100,
+            "speed_bps": 2048,
+        }));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "queryStatus", "taskId": "t-1"}),
+        );
+        assert_eq!(client.last_method.as_deref(), Some("download.status"));
+        assert_eq!(reply["type"], "progress");
+        assert_eq!(reply["speed"], 2048);
+    }
+
+    #[test]
+    fn route_maps_cancel_to_completed() {
+        let mut client = MockCoreClient::ok(serde_json::json!({
+            "task_id": "t-1",
+            "path": "C:\\Downloads\\file.zip",
+        }));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "cancel", "taskId": "t-1"}),
+        );
+        assert_eq!(client.last_method.as_deref(), Some("download.cancel"));
+        assert_eq!(reply["type"], "completed");
+        assert_eq!(reply["path"], "C:\\Downloads\\file.zip");
+    }
+
+    #[test]
+    fn route_turns_core_errors_into_typed_replies() {
+        let mut client = MockCoreClient::fail("start_failed");
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "takeOver", "url": "https://example.com"}),
+        );
+        assert_eq!(reply["type"], "rejected");
+        assert_eq!(reply["code"], "start_failed");
+
+        let mut client = MockCoreClient::fail("task_not_found");
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "cancel", "taskId": "nope"}),
+        );
+        assert_eq!(reply["type"], "failed");
+        assert_eq!(reply["code"], "task_not_found");
+    }
+
+    #[test]
+    fn route_rejects_missing_and_unknown_types() {
+        let mut client = MockCoreClient::ok(serde_json::json!({}));
+        let reply = route(&mut client, &serde_json::json!({"url": "x"}));
+        assert_eq!(reply["code"], "missing_type");
+        assert!(client.last_method.is_none());
+
+        let reply = route(&mut client, &serde_json::json!({"type": "bogus"}));
+        assert_eq!(reply["code"], "unknown_type");
+        assert!(client.last_method.is_none());
+    }
+
+    #[test]
+    fn stub_client_never_pretends_success() {
+        let mut client = StubCoreClient;
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "probeSize", "url": "https://example.com"}),
+        );
+        assert_eq!(reply["type"], "size");
+        assert_eq!(reply["bytes"], Value::Null);
+        assert_eq!(reply["code"], "not_connected");
+    }
+}

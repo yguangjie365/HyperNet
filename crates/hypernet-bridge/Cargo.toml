@@ -1,0 +1,16 @@
+[package]
+name = "hypernet-bridge"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "HyPerNet Native Messaging host：扩展 ↔ Core 协议转换薄层"
+
+[[bin]]
+name = "hypernet-bridge"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+hypernet-protocol = { path = "../hypernet-protocol" }
