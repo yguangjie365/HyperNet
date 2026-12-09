@@ -47,6 +47,9 @@ pub fn accept_loop(state: Arc<CoreState>, path: &str) {
 fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     let pid = pipe.client_pid().unwrap_or(0);
     let image = process::image_path(pid).unwrap_or_else(|| "<unknown>".to_string());
+    // 变更操作授权（复审 R7）：控制台模式本身就以当前用户运行，不做限制；
+    // 服务模式只允许同目录/受信目录/管理员客户端执行 tunnel.* 与 shutdown。
+    let trusted = state.mode == "console" || process::is_trusted_client(&image, pid);
     state.sessions.fetch_add(1, Ordering::AcqRel);
     let session_started = std::time::Instant::now();
     let mut handled: u64 = 0;
@@ -63,6 +66,18 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
             Ok(None) => break,
             Err(e) => {
                 logging::warn(format!("读取失败 pid={pid}: {e}"));
+                // 帧超限属于协议错误：回一个结构化响应再断开，避免客户端
+                // 只看到连接消失（复审 R5）。
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    let resp = proto::Response::err(
+                        "",
+                        proto::errors::INVALID_REQUEST,
+                        format!("帧读取失败: {e}"),
+                    );
+                    if let Ok(s) = serde_json::to_string(&resp) {
+                        let _ = pipe.write_line(&s);
+                    }
+                }
                 break;
             }
         };
@@ -73,7 +88,7 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
         handled += 1;
 
         let response = match serde_json::from_str::<proto::Request>(&line) {
-            Ok(req) => dispatch(&req, &state, &mut authed, &mut session_id, pid),
+            Ok(req) => dispatch(&req, &state, &mut authed, &mut session_id, pid, trusted),
             Err(e) => proto::Response::err(
                 "",
                 proto::errors::INVALID_REQUEST,
@@ -122,8 +137,28 @@ fn dispatch(
     authed: &mut bool,
     session_id: &mut String,
     pid: u32,
+    trusted: bool,
 ) -> proto::Response {
     use proto::methods::*;
+
+    // 变更操作授权（复审 R7）：只读方法对所有本机用户开放，
+    // 启停数据面/修改系统路由必须来自受信目录或管理员进程。
+    if !trusted
+        && matches!(
+            req.method.as_str(),
+            TUNNEL_START | TUNNEL_STOP | ENGINE_SHUTDOWN
+        )
+    {
+        logging::warn(format!(
+            "拒绝未受信客户端的变更请求 pid={pid} method={}",
+            req.method
+        ));
+        return proto::Response::err(
+            req.id.clone(),
+            proto::errors::UNAUTHORIZED,
+            "客户端进程不在允许目录且未提权，拒绝变更操作",
+        );
+    }
 
     match req.method.as_str() {
         ENGINE_HELLO => {
@@ -271,12 +306,24 @@ fn dispatch(
                     )
                 }
             };
+            // tun_ip 会直接变成 TUN 的 /24 地址与路由下一跳（复审 R11）：
+            // 拒绝保留地址，并拒绝与本机其它网卡网段重叠的地址。
+            if let Err(e) = validate_tun_ip(tun_ip, &params.tun_name) {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_REQUEST,
+                    e,
+                );
+            }
             let cfg = crate::tunnel::TunnelConfig {
                 tun_name: params.tun_name.clone(),
                 tun_ip,
                 if_indices: params.if_indices.clone(),
                 proxy_port: params.proxy_port,
                 tun2socks_path: params.tun2socks_path.clone(),
+                // 控制台模式随当前用户权限运行，允许用户指定开发路径；
+                // 服务模式只接受受控目录（复审 R7，防 SYSTEM 任意执行）。
+                allow_user_tun2socks: state.mode == "console",
             };
             logging::info(format!(
                 "engine.tunnel.start tun={} ip={} 出口={:?} tun2socks={:?}",
@@ -362,4 +409,88 @@ pub fn poke(path: &str) {
             }
         }
     });
+}
+
+/// 两个 IPv4 地址是否落在同一前缀网段（用于 tun_ip 冲突检查）。
+fn same_subnet(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr, prefix: u8) -> bool {
+    let prefix = prefix.min(32);
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (u32::from(a) & mask) == (u32::from(b) & mask)
+}
+
+/// 校验 tun_ip：拒绝保留地址，并拒绝与本机其它网卡网段重叠（复审 R11）。
+///
+/// 跳过与 `tun_name` 同名的适配器——它可能就是上次崩溃残留的 TUN，
+/// 其地址正是本函数要接受的配置。
+fn validate_tun_ip(ip: std::net::Ipv4Addr, tun_name: &str) -> Result<(), String> {
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_link_local()
+        || ip.is_documentation()
+    {
+        return Err(format!("tun_ip 不能是保留/组播/广播/链路本地地址: {ip}"));
+    }
+    if let Ok(list) = hypernet_nics::enumerate_adapters() {
+        for a in list {
+            if a.name.eq_ignore_ascii_case(tun_name) {
+                continue;
+            }
+            let (Some(addr), Some(prefix)) = (a.ipv4, a.prefix_length) else {
+                continue;
+            };
+            if same_subnet(ip, addr, prefix) {
+                return Err(format!(
+                    "tun_ip {ip} 与网卡 {} 的 {addr}/{prefix} 网段冲突",
+                    a.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subnet_matching_is_prefix_aware() {
+        assert!(same_subnet(
+            std::net::Ipv4Addr::new(10, 99, 0, 1),
+            std::net::Ipv4Addr::new(10, 99, 0, 254),
+            24
+        ));
+        assert!(!same_subnet(
+            std::net::Ipv4Addr::new(10, 99, 0, 1),
+            std::net::Ipv4Addr::new(10, 98, 0, 1),
+            24
+        ));
+        assert!(same_subnet(
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+            std::net::Ipv4Addr::new(192, 168, 1, 1),
+            0
+        ));
+    }
+
+    #[test]
+    fn reserved_tun_ip_is_rejected() {
+        for ip in [
+            std::net::Ipv4Addr::UNSPECIFIED,
+            std::net::Ipv4Addr::LOCALHOST,
+            std::net::Ipv4Addr::new(224, 0, 0, 1),
+            std::net::Ipv4Addr::BROADCAST,
+            std::net::Ipv4Addr::new(169, 254, 1, 1),
+        ] {
+            assert!(
+                validate_tun_ip(ip, "HyPerNet").is_err(),
+                "保留地址应被拒绝: {ip}"
+            );
+        }
+    }
 }

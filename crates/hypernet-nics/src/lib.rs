@@ -179,8 +179,24 @@ pub fn describe_dad_state(code: i32) -> &'static str {
 ///
 /// 遇到 `Duplicate`（地址冲突）立即失败，不白等。
 pub fn wait_ipv4_preferred(if_index: u32, timeout: std::time::Duration) -> Result<()> {
+    wait_ipv4_preferred_cancellable(if_index, timeout, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// 可取消版本的 DAD 等待：`cancel` 置位后立即返回错误（复审 R4）。
+///
+/// 服务停止发生在数据面启动窗口时，调用方需要能在 150ms 级别退出，
+/// 而不是等满 DAD 超时。
+pub fn wait_ipv4_preferred_cancellable(
+    if_index: u32,
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
     let started = std::time::Instant::now();
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("操作已取消（等待 IPv4 DAD）");
+        }
         if let Ok(list) = enumerate_adapters() {
             if let Some(a) = list.iter().find(|a| a.if_index == if_index) {
                 match a.dad_state {

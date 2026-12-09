@@ -130,7 +130,7 @@ impl PipeInstance {
 
         Ok(Self {
             handle,
-            read_buf: vec![0u8; 64 * 1024],
+            read_buf: vec![0u8; hypernet_protocol::MAX_MESSAGE_BYTES + 2],
             read_pos: 0,
             read_len: 0,
         })
@@ -163,10 +163,9 @@ impl PipeInstance {
 
     /// 读一行（\n 结尾，自动去掉 \r）。EOF 返回 None。
     ///
-    /// 行长上限为协议约定的 [`hypernet_protocol::MAX_MESSAGE_BYTES`]（审查 MN-3）：
-    /// 管道缓冲只有 64KiB，此前"单帧超长"在缓冲填满时才触发，与协议声明的
-    /// 1MiB 上限不一致——按 1MiB 构造请求的客户端会被意外断开。超限时返回
-    /// 明确错误，由会话层转成协议错误响应。
+    /// 帧内容上限为协议约定的 [`hypernet_protocol::MAX_MESSAGE_BYTES`]（复审 R5）：
+    /// 读缓冲额外留 2 字节给 `\r\n`，因此内容恰好等于上限时仍可通过；
+    /// 超过上限返回 InvalidData，由会话层回一个结构化错误再断开。
     pub fn read_line(&mut self) -> io::Result<Option<String>> {
         let max_line = hypernet_protocol::MAX_MESSAGE_BYTES;
         loop {
@@ -176,6 +175,18 @@ impl PipeInstance {
                 .position(|&b| b == b'\n')
             {
                 let line_end = self.read_pos + idx;
+                // 换行分支同样要校验内容长度（复审 R5）：缓冲留了 CRLF 余量，
+                // 若不在这里检查，恰好超上限 1~2 字节的帧会被放行。
+                let mut content_end = line_end;
+                if content_end > self.read_pos && self.read_buf[content_end - 1] == b'\r' {
+                    content_end -= 1;
+                }
+                if content_end - self.read_pos > max_line {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("单帧超过协议上限 {max_line} 字节"),
+                    ));
+                }
                 let mut line = String::from_utf8_lossy(&self.read_buf[self.read_pos..line_end]).into_owned();
                 self.read_pos = line_end + 1;
                 if line.ends_with('\r') {
@@ -184,8 +195,10 @@ impl PipeInstance {
                 return Ok(Some(line));
             }
 
+            // 内容已超过上限（还没遇到换行）：拒绝。留 1 字节给可能的 `\r`，
+            // 缓冲本身另有 1 字节余量。
             if self.read_pos > self.read_len
-                || self.read_len - self.read_pos >= max_line
+                || self.read_len - self.read_pos > max_line + 1
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

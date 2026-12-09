@@ -40,13 +40,21 @@ if (-not (Test-Path $Tun2socks)) {
 }
 Write-Host "tun2socks path: $Tun2socks"
 
+# 服务以 LocalSystem 运行，只接受 Core 同目录或 HYPERNET_TUN2SOCKS_DIR 内的
+# tun2socks.exe（复审 R7）。这里把它复制到 release 目录再传给 --tunnel-start。
+$CoreExe = Join-Path $Root "target\release\hypernet-core.exe"
+$CoreDir = Split-Path -Parent $CoreExe
+$TrustedTun2socks = Join-Path $CoreDir "tun2socks.exe"
+Copy-Item -LiteralPath $Tun2socks -Destination $TrustedTun2socks -Force
+Write-Host "staged tun2socks: $TrustedTun2socks"
+
 function Step($m) { Write-Host "`n=== $m ===" -ForegroundColor Cyan }
 
 Step "1. start data plane"
-& "$Root\target\release\hypernet-core.exe" --tunnel-start $Tun2socks
+& $CoreExe --tunnel-start $TrustedTun2socks
 if ($LASTEXITCODE -ne 0) { Write-Host "tunnel-start 失败" -ForegroundColor Red; exit 1 }
 
-$pidLine = (& "$Root\target\release\hypernet-core.exe" --tunnel-status) -join ''
+$pidLine = (& $CoreExe --tunnel-status) -join ''
 $pid2 = if ($pidLine -match '"tun2socks_pid":\s*(\d+)') { $Matches[1] } else { $null }
 if (-not $pid2) { Write-Host "拿不到 tun2socks pid" -ForegroundColor Red; exit 2 }
 Write-Host "tun2socks pid = $pid2"
@@ -57,7 +65,7 @@ Start-Sleep -Seconds 3   # watcher 轮询周期 1s + 回滚耗时
 
 Step "3. verify rollback"
 $leftRoute = route print -4 | Select-String '^\s+(0\.0\.0\.0\s+128\.0\.0\.0|128\.0\.0\.0\s+128\.0\.0\.0)'
-$st = (& "$Root\target\release\hypernet-core.exe" --tunnel-status) -join ''
+$st = (& $CoreExe --tunnel-status) -join ''
 Write-Host "left /1 routes: $(if ($leftRoute) { 'YES (FAIL)' } else { 'none (ok)' })"
 Write-Host "status: $st"
 
@@ -73,6 +81,6 @@ if (-not $leftRoute -and $st -match '"running":\s*false') {
 }
 
 Step "5. re-start (rollback must be idempotent)"
-& "$Root\target\release\hypernet-core.exe" --tunnel-start $Tun2socks
-& "$Root\target\release\hypernet-core.exe" --tunnel-stop
+& $CoreExe --tunnel-start $TrustedTun2socks
+& $CoreExe --tunnel-stop
 Write-Host "`ndone"

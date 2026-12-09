@@ -34,9 +34,15 @@ pub struct TunnelConfig {
     pub tun_ip: Ipv4Addr,
     pub if_indices: Vec<u32>,
     pub proxy_port: u16,
-    /// 显式指定 tun2socks 路径；缺省依次查 `HYPERNET_TUN2SOCKS` 环境变量
-    /// 与 `%USERPROFILE%\go\bin\tun2socks.exe`。
+    /// 显式指定 tun2socks 路径；缺省依次查 `HYPERNET_TUN2SOCKS` 环境变量、
+    /// Core 同目录、`%USERPROFILE%\go\bin\tun2socks.exe`。
     pub tun2socks_path: Option<String>,
+    /// 是否允许用户任意路径（仅控制台模式）。
+    ///
+    /// 服务模式以 LocalSystem 运行，显式路径必须位于 Core 安装目录或
+    /// `HYPERNET_TUN2SOCKS_DIR` 受控目录，否则本地用户可借 RPC 执行任意
+    /// 可执行文件（复审 R7）。
+    pub allow_user_tun2socks: bool,
 }
 
 /// 数据面运行状态快照（RPC `engine.tunnel.status` 的响应体）。
@@ -68,7 +74,7 @@ struct ProxyHandle {
     listener: std::sync::Arc<TcpListener>,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Phase {
     Stopped,
     /// start() 执行中（适配器等待 + DAD 最长可达 ~75s）。
@@ -145,13 +151,15 @@ impl TunnelManager {
                 ),
                 Phase::Starting => bail!("数据面正在启动中，请等待当前启动完成"),
                 Phase::Stopped => {
+                    // 取消标志的复位必须和 Starting 状态在同一把锁内完成，
+                    // 否则 stop() 可能在这两步之间置位又被覆盖（复审 R4）。
+                    self.inner.stop_requested.store(false, Ordering::SeqCst);
+                    self.inner.net_rolled_back.store(false, Ordering::SeqCst);
                     g.phase = Phase::Starting;
                     g.error = None;
                 }
             }
         }
-        self.inner.stop_requested.store(false, Ordering::SeqCst);
-        self.inner.net_rolled_back.store(false, Ordering::SeqCst);
 
         let result = self.start_inner(cfg);
         if result.is_err() {
@@ -173,9 +181,15 @@ impl TunnelManager {
     fn start_inner(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
         // ---- 1. 内置代理（幂等：端口与出口集合相同则复用）----
         self.ensure_proxy(&cfg.if_indices, cfg.proxy_port)?;
+        if self.cancelled() {
+            bail!("数据面启动已取消");
+        }
 
         // ---- 2. tun2socks 子进程 ----
-        let exe = resolve_tun2socks(cfg.tun2socks_path.as_deref())?;
+        let exe = resolve_tun2socks(
+            cfg.tun2socks_path.as_deref(),
+            cfg.allow_user_tun2socks,
+        )?;
         logging::info(format!("启动 tun2socks: {exe}"));
         let child = Command::new(&exe)
             .args([
@@ -209,7 +223,11 @@ impl TunnelManager {
 
         // ---- 3. 等适配器出现 ----
         let started = Instant::now();
-        let if_index = match wait_adapter(&cfg.tun_name, Duration::from_secs(60)) {
+        let if_index = match wait_adapter(
+            &cfg.tun_name,
+            Duration::from_secs(60),
+            &self.inner.stop_requested,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 self.cleanup_failed_start();
@@ -230,6 +248,9 @@ impl TunnelManager {
                 return Err(e);
             }
         };
+        // LUID 立即登记：路由回滚依赖它。若等到全部成功后才写入，
+        // 第二条路由失败时 rollback 会因“LUID 未知”删不掉第一条（复审 R4）。
+        self.inner.state.lock().unwrap().luid = Some(luid);
 
         let ctx = match route::add_ipv4(if_index, cfg.tun_ip, 24) {
             Ok(v) => v,
@@ -240,19 +261,37 @@ impl TunnelManager {
         };
         // IP 添加成功立即登记：后续任何失败都能撤销它
         self.inner.state.lock().unwrap().nte_ctx = Some(ctx);
+        if self.cancelled() {
+            self.cleanup_failed_start();
+            bail!("数据面启动已取消");
+        }
 
-        if let Err(e) = hypernet_nics::wait_ipv4_preferred(if_index, Duration::from_secs(15)) {
+        if let Err(e) = hypernet_nics::wait_ipv4_preferred_cancellable(
+            if_index,
+            Duration::from_secs(15),
+            &self.inner.stop_requested,
+        ) {
             self.cleanup_failed_start();
             return Err(e);
         }
         logging::info(format!("IPv4 {} 已就绪（DAD 完成）", cfg.tun_ip));
 
         // 路由逐条登记：第二条失败时第一条已在登记表，回滚能删干净
-        if let Err(e) = add_split_routes(luid, cfg.tun_ip, &|dest, prefix, hop| {
-            self.inner.state.lock().unwrap().routes.push((dest, prefix, hop));
-        }) {
+        if let Err(e) = add_split_routes(
+            luid,
+            cfg.tun_ip,
+            &|dest, prefix, hop| {
+                self.inner.state.lock().unwrap().routes.push((dest, prefix, hop));
+            },
+            &self.inner.stop_requested,
+        ) {
             self.cleanup_failed_start();
             return Err(e);
+        }
+
+        if self.cancelled() {
+            self.cleanup_failed_start();
+            bail!("数据面启动已取消");
         }
 
         // ---- 5. 更新状态 + 启动监控 ----
@@ -277,6 +316,11 @@ impl TunnelManager {
         Ok(self.status())
     }
 
+    /// 启动是否已被请求取消（stop/服务退出在 Starting 阶段置位）。
+    fn cancelled(&self) -> bool {
+        self.inner.stop_requested.load(Ordering::SeqCst)
+    }
+
     /// 启动失败统一清理：回滚已登记的网络资源 + 终止 tun2socks（审查 MJ-3/MJ-4）。
     fn cleanup_failed_start(&self) {
         rollback_net(&self.inner);
@@ -288,15 +332,32 @@ impl TunnelManager {
     }
 
     /// 停止数据面：**先回滚网络，再杀 tun2socks**（顺序不能反）。
+    ///
+    /// Starting 阶段不再是直接拒绝（复审 R4）：置取消标志并等待启动流程
+    /// 自行回滚（启动各步骤每 150~300ms 检查一次），最短时间内返回；
+    /// 若启动恰好完成，则继续走正常停止流程。
     pub fn stop(&self) -> Result<TunnelStatus> {
-        {
-            let g = self.inner.state.lock().unwrap();
-            match g.phase {
-                Phase::Running => {}
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let phase = {
+                let g = self.inner.state.lock().unwrap();
+                g.phase
+            };
+            match phase {
+                Phase::Running => break,
                 Phase::Starting => {
-                    bail!("数据面正在启动中，请等待启动完成（或失败自动回滚）后再停止")
+                    self.inner.stop_requested.store(true, Ordering::SeqCst);
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "启动取消请求已发出，但启动流程未在 5s 内退出，请稍后重试"
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                Phase::Stopped => bail!("数据面未在运行"),
+                Phase::Stopped => {
+                    // 启动已自行回滚（或本来就未运行）：幂等返回当前状态
+                    return Ok(self.status());
+                }
             }
         }
         self.inner.stop_requested.store(true, Ordering::SeqCst);
@@ -464,19 +525,44 @@ impl TunnelManager {
     }
 }
 
-/// tun2socks 路径解析：显式指定 > 环境变量 > 默认用户路径。
-fn resolve_tun2socks(explicit: Option<&str>) -> Result<String> {
+/// tun2socks 路径解析：显式指定 > 环境变量 > Core 同目录 > 默认用户路径。
+///
+/// 服务模式下显式路径必须指向 `tun2socks.exe` 且位于受控目录（复审 R7）：
+/// 否则本地用户可借 RPC 让 LocalSystem 执行任意可执行文件。
+fn resolve_tun2socks(explicit: Option<&str>, allow_user_path: bool) -> Result<String> {
     if let Some(p) = explicit {
-        if std::path::Path::new(p).exists() {
-            return Ok(p.to_string());
+        let path = std::path::Path::new(p);
+        if !path.exists() {
+            bail!("指定的 tun2socks 路径不存在: {p}");
         }
-        bail!("指定的 tun2socks 路径不存在: {p}");
+        if !is_tun2socks_name(path) {
+            bail!("tun2socks 路径必须指向 tun2socks.exe: {p}");
+        }
+        if !allow_user_path && !is_trusted_tun2socks_dir(path) {
+            bail!(
+                "服务模式下 tun2socks 必须位于 Core 安装目录或 \
+                 HYPERNET_TUN2SOCKS_DIR 指定的受控目录: {p}"
+            );
+        }
+        return Ok(p.to_string());
     }
     if let Ok(p) = std::env::var("HYPERNET_TUN2SOCKS") {
-        if std::path::Path::new(&p).exists() {
+        let path = std::path::Path::new(&p);
+        if path.exists() && is_tun2socks_name(path) {
             return Ok(p);
         }
-        logging::warn(format!("HYPERNET_TUN2SOCKS 指向的文件不存在: {p}，改用默认路径"));
+        logging::warn(format!(
+            "HYPERNET_TUN2SOCKS 指向的文件不存在或不是 tun2socks.exe: {p}，改用默认路径"
+        ));
+    }
+    // 安装包/构建产物同目录优先：服务模式下这是默认的受控位置
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("tun2socks.exe");
+            if candidate.exists() {
+                return Ok(candidate.to_string_lossy().into_owned());
+            }
+        }
     }
     let default = std::env::var("USERPROFILE")
         .map(|u| format!("{u}\\go\\bin\\tun2socks.exe"))
@@ -485,9 +571,49 @@ fn resolve_tun2socks(explicit: Option<&str>) -> Result<String> {
         return Ok(default);
     }
     bail!(
-        "找不到 tun2socks.exe。请设置 HYPERNET_TUN2SOCKS 环境变量，\
-         或将其安装到 {default}"
+        "找不到 tun2socks.exe。请把它放到 Core 同目录，或设置 \
+         HYPERNET_TUN2SOCKS / HYPERNET_TUN2SOCKS_DIR"
     );
+}
+
+fn is_tun2socks_name(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("tun2socks.exe"))
+        .unwrap_or(false)
+}
+
+fn path_eq(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// 路径是否位于 Core 同目录或 `HYPERNET_TUN2SOCKS_DIR` 列表中的受控目录。
+fn is_trusted_tun2socks_dir(path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Ok(dir) = dir.canonicalize() {
+                if path_eq(&parent, &dir) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Ok(dirs) = std::env::var("HYPERNET_TUN2SOCKS_DIR") {
+        for dir in dirs.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+            if let Ok(dir) = std::path::Path::new(dir).canonicalize() {
+                if path_eq(&parent, &dir) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 轮询等待按名字找到适配器。超时列出 Wintun 候选辅助定位。
@@ -495,9 +621,14 @@ fn resolve_tun2socks(explicit: Option<&str>) -> Result<String> {
 /// **精确匹配**（审查 MJ-6）：适配器名来自 RPC 参数，空字符串或宽松
 /// `contains` 会命中枚举到的第一个任意网卡——随后 IP/`/1` 路由被配置到
 /// 错误网卡，可能立即断网。tun2socks 创建的适配器名就是 `--device` 原名。
-fn wait_adapter(name: &str, timeout: Duration) -> Result<u32> {
+///
+/// `cancel` 置位时立即返回，避免服务停止要等满 60s（复审 R4）。
+fn wait_adapter(name: &str, timeout: Duration, cancel: &AtomicBool) -> Result<u32> {
     let started = Instant::now();
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("数据面启动已取消");
+        }
         if let Ok(list) = hypernet_nics::enumerate_adapters() {
             if let Some(a) = list
                 .iter()
@@ -530,16 +661,25 @@ fn wait_adapter(name: &str, timeout: Duration) -> Result<u32> {
 /// 每条成功后立即回调 `register` 登记到回滚表（审查 MJ-4）：第二条失败时
 /// 第一条已在登记表，`rollback_net` 能删干净——原来已加路由只存在于
 /// 局部变量中，失败即丢失，残留路由会让整机流量被黑洞且无法自愈。
+///
+/// `cancel` 置位时立即中止，已登记的路由由调用方统一回滚（复审 R4）。
 fn add_split_routes(
     luid: u64,
     tun_ip: Ipv4Addr,
     register: &dyn Fn(Ipv4Addr, u8, Ipv4Addr),
+    cancel: &AtomicBool,
 ) -> Result<()> {
     for (dest, prefix) in route::split_default_routes() {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("数据面启动已取消");
+        }
         let mut chosen = None;
         let mut last_err = String::new();
         for hop in [Ipv4Addr::UNSPECIFIED, tun_ip] {
             for _ in 0..4u32 {
+                if cancel.load(Ordering::SeqCst) {
+                    bail!("数据面启动已取消");
+                }
                 match route2::add_route(luid, dest, prefix, hop, 1, route2::PROTO_NETMGMT) {
                     Ok(()) => {
                         chosen = Some(hop);
@@ -638,4 +778,25 @@ fn thread_read_stderr(stderr: std::process::ChildStderr) {
         }
         logging::info("[tun2socks] stderr 已结束");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun2socks_path_must_be_named_tun2socks_exe() {
+        assert!(is_tun2socks_name(std::path::Path::new(
+            r"C:\Tools\tun2socks.exe"
+        )));
+        assert!(is_tun2socks_name(std::path::Path::new(
+            r"C:\Tools\TUN2SOCKS.EXE"
+        )));
+        assert!(!is_tun2socks_name(std::path::Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
+        assert!(!is_tun2socks_name(std::path::Path::new(
+            r"C:\Tools\tun2socks"
+        )));
+    }
 }
