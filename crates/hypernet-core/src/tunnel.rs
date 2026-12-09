@@ -248,13 +248,19 @@ impl TunnelManager {
         drop(guard);
 
         // 3. 状态复位（代理保持运行，下次 start 复用）
-        let mut g = self.inner.state.lock().unwrap();
-        g.phase = Phase::Stopped;
-        g.if_index = None;
-        g.luid = None;
-        g.tun2socks_pid = None;
-        g.nte_ctx = None;
-        g.routes.clear();
+        //
+        // ⚠️ 状态更新必须放在独立作用域：std::sync::Mutex 不可重入，
+        // 持有锁调 self.status()（内部再拿同一把锁）= 同线程自死锁。
+        // 第一次实测就栽在这里——"数据面已停止"之后 CLI 永远收不到响应。
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            g.phase = Phase::Stopped;
+            g.if_index = None;
+            g.luid = None;
+            g.tun2socks_pid = None;
+            g.nte_ctx = None;
+            g.routes.clear();
+        }
         logging::info("数据面已停止");
         Ok(self.status())
     }
