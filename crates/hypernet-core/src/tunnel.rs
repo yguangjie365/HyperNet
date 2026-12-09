@@ -308,6 +308,13 @@ impl TunnelManager {
         rollback_net(&self.inner);
     }
 
+    /// 停止出口健康探测线程（进程关闭时调用；代理本身保持运行以便复用）。
+    pub fn stop_prober(&self) {
+        if let Some(p) = self.inner.state.lock().unwrap().proxy.as_ref() {
+            p.prober_stop.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// 启动内置代理（幂等：同端口已监听则复用）。
     fn ensure_proxy(&self, if_indices: &[u32], port: u16) -> Result<()> {
         {

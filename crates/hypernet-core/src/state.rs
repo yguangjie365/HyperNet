@@ -33,6 +33,8 @@ impl CoreState {
 
     pub fn begin_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        // 顺带停掉 P1 出口健康探测线程（后台循环，不随会话结束）
+        self.tunnel.stop_prober();
     }
 
     pub fn uptime_seconds(&self) -> u64 {
