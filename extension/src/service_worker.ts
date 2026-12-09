@@ -1,0 +1,151 @@
+/**
+ * MV3 Service Worker：下载捕获与分流决策。
+ *
+ * 主路径：onCreated → HEAD 预检（Content-Length）→ 按配置阈值决定取消/放行。
+ * 降级路径：HEAD 不可用（无 host 权限 / CORS / 无长度）→ onChanged 等待
+ *           totalBytes > 0 后再决策。
+ *
+ * 边界：扩展只做"是否接管"的判断，不做下载；接管后由 Native Messaging
+ *       转交 Bridge → Core 的 Range 分块引擎。
+ */
+
+import { Msg, NATIVE_HOST, loadSettings, shouldTakeOver } from "./shared.js";
+
+interface PendingItem {
+  url: string;
+  filename: string;
+  referrer: string;
+}
+
+interface HeadProbe {
+  bytes: number | null;
+  supportsRange: boolean;
+  finalUrl: string;
+}
+
+const pending = new Map<number, PendingItem>();
+const decided = new Set<number>();
+
+/**
+ * 扩展侧 HEAD 预检。MV3 授予 host 权限后，Service Worker 的 fetch 不受
+ * CORS 限制；未授权时 fetch 会抛错，返回 null 触发降级路径。
+ * cookies 本骨架不读取（需单独授权），以 credentials: "omit" 明确表达。
+ */
+async function probeHead(url: string): Promise<HeadProbe | null> {
+  try {
+    const response = await fetch(url, {
+      method: "HEAD",
+      redirect: "follow",
+      credentials: "omit",
+      cache: "no-store",
+    });
+    if (!response.ok) return null;
+
+    const rawLength = response.headers.get("content-length");
+    const parsed = rawLength === null ? Number.NaN : Number(rawLength);
+    const acceptRanges = (response.headers.get("accept-ranges") ?? "").toLowerCase();
+
+    return {
+      bytes: Number.isFinite(parsed) && parsed > 0 ? parsed : null,
+      supportsRange: acceptRanges.includes("bytes"),
+      // 重定向链末端的 URL 才是分块判定的依据；此处如实透出，供后续协议使用。
+      finalUrl: response.url || url,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 每次连接 Native Host 都是短生命周期：发一条消息即断开。 */
+function sendToBridge(message: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    let settled = false;
+
+    port.onMessage.addListener(() => {
+      if (settled) return;
+      settled = true;
+      port.disconnect();
+      resolve();
+    });
+
+    port.onDisconnect.addListener(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(chrome.runtime.lastError?.message ?? "native host disconnected"));
+    });
+
+    port.postMessage(message);
+  });
+}
+
+/**
+ * 决策：去重后按配置阈值判断。低于阈值直接放行浏览器原生下载，
+ * 不做任何"并行下载是否生效"的断言；达到阈值才取消并转交 Bridge。
+ */
+async function decide(downloadId: number, totalBytes: number): Promise<void> {
+  if (decided.has(downloadId)) return;
+  decided.add(downloadId);
+
+  const item = pending.get(downloadId);
+  pending.delete(downloadId);
+  if (!item) return;
+
+  const settings = await loadSettings();
+  if (!settings.enabled || !shouldTakeOver(totalBytes, settings.thresholdBytes)) return;
+
+  try {
+    await chrome.downloads.cancel(downloadId);
+  } catch {
+    // 下载项可能已结束；此时不再接管，避免重复下载。
+    return;
+  }
+
+  try {
+    await sendToBridge({
+      type: Msg.TakeOver,
+      url: item.url,
+      filename: item.filename,
+      referrer: item.referrer,
+      totalBytes,
+      // headers/cookies 需额外授权，骨架阶段不采集；由后续步骤按信任边界补齐。
+    });
+  } catch (error) {
+    console.warn("[HyPerNet] native host unavailable:", error);
+  }
+}
+
+chrome.downloads.onCreated.addListener((item) => {
+  pending.set(item.id, {
+    url: item.url,
+    filename: item.filename,
+    referrer: item.referrer ?? "",
+  });
+
+  void (async () => {
+    const probe = await probeHead(item.url);
+    if (probe !== null && probe.bytes !== null) {
+      await decide(item.id, probe.bytes);
+    }
+    // HEAD 不可用：保留 pending，交给 onChanged 降级路径。
+  })();
+});
+
+chrome.downloads.onChanged.addListener((delta) => {
+  const current = delta.totalBytes?.current;
+  if (current === undefined || current <= 0) return;
+  if (!pending.has(delta.id)) return;
+  void decide(delta.id, current);
+});
+
+chrome.downloads.onCompleted.addListener((item) => {
+  pending.delete(item.id);
+});
+
+chrome.downloads.onErased.addListener((downloadId) => {
+  pending.delete(downloadId);
+});
+
+chrome.action.onClicked.addListener(() => {
+  void chrome.runtime.openOptionsPage();
+});

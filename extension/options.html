@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>HyPerNet 下载接管设置</title>
+  </head>
+  <body>
+    <h1>HyPerNet 下载接管</h1>
+
+    <label><input type="checkbox" id="enabled" /> 启用大文件接管</label>
+    <p>
+      <label for="threshold">接管阈值（MiB）</label>
+      <input type="number" id="threshold" min="1" step="1" />
+    </p>
+    <button id="save">保存</button>
+    <p id="status"></p>
+
+    <hr />
+    <h2>域名授权</h2>
+    <p>
+      HEAD 预检需要下载站点的 host 权限。MV3 要求在用户手势上下文中申请，
+      请在首次使用时于本页点击授权。未授权时自动降级为下载事件观察。
+    </p>
+    <button id="grant">授权常用下载域名</button>
+    <p id="perm"></p>
+
+    <hr />
+    <h2>浏览器并行下载</h2>
+    <p>
+      本扩展不声明并行下载是否生效——该行为由浏览器版本、实验配置与站点响应共同决定。
+      如需手动检查，请将下列地址粘贴到地址栏：
+    </p>
+    <code>chrome://flags/#parallel-downloading</code>
+    <button id="copy-flags">复制地址</button>
+
+    <hr />
+    <h2>调试信息</h2>
+    <p>扩展 ID：<code id="ext-id"></code></p>
+    <p>回填该 ID 到 Native Messaging host manifest 的 allowed_origins 后，桥接才能连通。</p>
+
+    <script type="module" src="./js/options.js"></script>
+  </body>
+</html>
