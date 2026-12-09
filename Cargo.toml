@@ -18,15 +18,14 @@ license = "Proprietary"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 clap = { version = "4", features = ["derive"] }
-windows = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinSock",
-    "Win32_System_Threading",
-] }
 socket2 = { version = "0.5", features = ["all"] }
 
-hypernet-protocol = { path = "crates/hypernet-protocol" }
 hypernet-nics = { path = "crates/hypernet-nics" }
+
+# 说明（P0-0 阶段）：thiserror / windows / hypernet-protocol 三个 workspace 依赖
+# 当前无成员 crate 引用，已从清单移除以消除 unused-dependency lint。
+# 后续阶段启用时按以下声明加回：
+#   thiserror = "2"
+#   windows = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading"] }
+#   hypernet-protocol = { path = "crates/hypernet-protocol" }
