@@ -65,6 +65,7 @@ pub fn smoke_test(pipe_path: &str) -> Result<()> {
             })?,
         },
     )?;
+    eprintln!("[cli] 握手已发送，等待响应…");
     let hello = recv(&mut reader)?;
     if let Some(e) = &hello.error {
         return Err(anyhow!("握手失败: {} {}", e.code, e.message));
@@ -154,6 +155,7 @@ pub fn request_shutdown(pipe_path: &str) -> Result<()> {
             })?,
         },
     )?;
+    eprintln!("[cli] 握手已发送，等待响应…");
     let hello = recv(&mut reader)?;
     if let Some(e) = &hello.error {
         return Err(anyhow!("握手失败: {} {}", e.code, e.message));
@@ -177,11 +179,13 @@ pub fn request_shutdown(pipe_path: &str) -> Result<()> {
 
 /// 通用 RPC 调用：握手一次，然后执行指定方法。
 fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    eprintln!("[cli] 连接管道…");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(pipe_path)
         .with_context(|| format!("无法连接管道 {pipe_path}（Core 是否在运行？）"))?;
+    eprintln!("[cli] 已连接");
     let mut writer = file.try_clone()?;
     let mut reader = BufReader::new(file);
 
@@ -197,10 +201,12 @@ fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<
             })?,
         },
     )?;
+    eprintln!("[cli] 握手已发送，等待响应…");
     let hello = recv(&mut reader)?;
     if let Some(e) = &hello.error {
         return Err(anyhow!("握手失败: {} {}", e.code, e.message));
     }
+    eprintln!("[cli] 握手完成，发送 {method}…");
 
     send(
         &mut writer,
@@ -210,7 +216,9 @@ fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<
             params,
         },
     )?;
+    eprintln!("[cli] {method} 已发送，等待响应…");
     let resp = recv(&mut reader)?;
+    eprintln!("[cli] 收到响应");
     if let Some(e) = &resp.error {
         return Err(anyhow!("{} 失败: {} {}", method, e.code, e.message));
     }

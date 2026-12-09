@@ -261,13 +261,22 @@ fn dispatch(
             }
         }
 
-        TUNNEL_STOP => match state.tunnel.stop() {
-            Ok(st) => proto::Response::ok(
-                req.id.clone(),
-                serde_json::to_value(tunnel_status_result(&st)).unwrap_or_default(),
-            ),
-            Err(e) => proto::Response::err(req.id.clone(), proto::errors::INTERNAL, format!("{e:#}")),
-        },
+        TUNNEL_STOP => {
+            logging::info("tunnel.stop: 开始执行（回滚网络 -> 终止 tun2socks）");
+            let r = state.tunnel.stop();
+            logging::info("tunnel.stop: 执行完成，回写响应");
+            match r {
+                Ok(st) => proto::Response::ok(
+                    req.id.clone(),
+                    serde_json::to_value(tunnel_status_result(&st)).unwrap_or_default(),
+                ),
+                Err(e) => proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INTERNAL,
+                    format!("{e:#}"),
+                ),
+            }
+        }
 
         TUNNEL_STATUS => {
             let st = state.tunnel.status();
