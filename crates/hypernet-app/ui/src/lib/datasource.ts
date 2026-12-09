@@ -472,7 +472,15 @@ class MockSource implements DataSource {
           merged.length !== this.state.links.length ||
           merged.some((l, i) => {
             const o = this.state.links[i]
-            return !o || o.ifIndex !== l.ifIndex || o.ipv4 !== l.ipv4 || o.up !== l.up
+            return (
+              !o ||
+              o.ifIndex !== l.ifIndex ||
+              o.ipv4 !== l.ipv4 ||
+              o.up !== l.up ||
+              o.name !== l.name ||
+              o.description !== l.description ||
+              o.kind !== l.kind
+            )
           })
         if (changed) {
           this.state.links = merged

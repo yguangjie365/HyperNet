@@ -65,7 +65,7 @@ pub fn run() {
                 .resizable(true)
                 .center()
                 .additional_browser_args(
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-sandbox",
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
                 )
                 .build()?;
 

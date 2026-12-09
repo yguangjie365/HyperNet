@@ -9,6 +9,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -96,25 +97,48 @@ fn rpc_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value
     resp.result.ok_or_else(|| "响应缺少 result".to_string())
 }
 
+/// 正在进行中的 RPC 线程数上限（复审 R9）。
+///
+/// Core 卡死时，超时只能让 UI 先返回，无法杀死仍阻塞在管道读上的线程。
+/// 用一个上限把“被遗弃的线程/句柄”限制在常数个：线程结束时计数归还，
+/// 后续调用自然恢复。
+const MAX_IN_FLIGHT_RPC: usize = 4;
+static IN_FLIGHT_RPC: AtomicUsize = AtomicUsize::new(0);
+
+struct RpcFlightGuard;
+impl Drop for RpcFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_RPC.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn run_with_timeout<T: Send + 'static>(
     timeout: Duration,
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    let mut current = IN_FLIGHT_RPC.load(Ordering::Relaxed);
+    loop {
+        if current >= MAX_IN_FLIGHT_RPC {
+            return Err("Core 无响应（已有后台调用在等待，稍后重试）".to_string());
+        }
+        match IN_FLIGHT_RPC.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        let _guard = RpcFlightGuard;
         let _ = tx.send(f());
     });
     rx.recv_timeout(timeout)
         .map_err(|_| "Core 无响应（超时）".to_string())?
-}
-
-/// UI 侧默认 tun2socks 路径。UI 是用户态进程，`%USERPROFILE%` 是对的；
-/// 服务端（LocalSystem）拿到的只是这条路径的字符串。
-fn default_tun2socks() -> Option<String> {
-    std::env::var("USERPROFILE")
-        .ok()
-        .map(|u| format!("{u}\\go\\bin\\tun2socks.exe"))
-        .filter(|p| std::path::Path::new(p).exists())
 }
 
 /// Core 状态探测（status + tunnel 状态合并）。
@@ -154,16 +178,19 @@ pub async fn core_probe() -> CoreProbe {
 }
 
 /// 启动数据面。
+///
+/// 不再把用户目录下的 tun2socks 路径传给服务（复审 R7）：服务以 LocalSystem
+/// 运行，只接受 Core 安装目录或 `HYPERNET_TUN2SOCKS_DIR` 内的受控路径。
+/// 显式参数仅用于控制台/开发场景；生产安装把 tun2socks.exe 放到 Core 同目录即可。
 #[tauri::command]
 pub async fn tunnel_start(tun2socks_path: Option<String>) -> TunnelRpc {
-    let path = tun2socks_path.or_else(default_tun2socks);
     let params = serde_json::json!({
         "tun_name": "HyPerNet",
         "tun_ip": "10.99.0.1",
         // 出口池：与 CLI 默认一致；产品阶段改为持久化配置
         "if_indices": tunnel_if_indices(),
         "proxy_port": 8080,
-        "tun2socks_path": path,
+        "tun2socks_path": tun2socks_path,
     });
     let r = run_with_timeout(TUNNEL_START_TIMEOUT, || {
         rpc_call(proto::methods::TUNNEL_START, params)
