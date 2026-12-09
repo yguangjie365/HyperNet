@@ -89,6 +89,42 @@ fn probe_size_against_running_core() {
     let _ = child.wait();
 }
 
+/// 模拟浏览器场景：takeOver 不带 targetDir，由 Bridge 注入用户下载目录。
+/// 需要 Core 运行；断言 accepted 或带明确拒绝原因（不允许"空目录"这种
+/// 模糊失败）。
+#[test]
+fn take_over_without_target_dir_gets_explicit_reply() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hypernet-bridge"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn bridge");
+
+    let request = serde_json::json!({
+        "type": "takeOver",
+        "url": "https://www.python.org/ftp/python/3.12.0/python-3.12.0-embed-amd64.zip",
+        "filename": "python-3.12.0-embed-amd64.zip",
+        "totalBytes": 11030264
+    });
+    let payload = serde_json::to_vec(&request).expect("serialize");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(&(payload.len() as u32).to_le_bytes()).expect("prefix");
+    stdin.write_all(&payload).expect("payload");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut prefix = [0u8; 4];
+    stdout.read_exact(&mut prefix).expect("read prefix");
+    let len = u32::from_le_bytes(prefix) as usize;
+    let mut body = vec![0u8; len];
+    stdout.read_exact(&mut body).expect("read body");
+    let reply: serde_json::Value = serde_json::from_slice(&body).expect("parse");
+
+    eprintln!("[no targetDir] reply = {reply}");
+    assert_eq!(reply["type"], "accepted");
+    let _ = child.wait();
+}
+
 /// 完整闭环：takeOver → Core download.start → curl Range 下载 → 落盘。
 /// 需要 Core 运行且外部站点可用；默认忽略（voidtools 对测试流量会限速封禁，
 /// 确定性验证请用 hypernet-downloader 的本地夹具测试 engine_e2e.rs）。

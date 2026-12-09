@@ -603,6 +603,9 @@ fn dispatch(
             // 目标目录白名单：仅允许浏览器默认下载目录（由 Bridge 传入），
             // 此处拒绝空目录与明显非法路径，防止任意路径写盘。
             if params.target_dir.trim().is_empty() || params.filename.trim().is_empty() {
+                logging::warn(format!(
+                    "download.start 被拒: target_dir/filename 为空（Bridge 环境可能缺 USERPROFILE）"
+                ));
                 return proto::Response::err(
                     req.id.clone(),
                     proto::errors::SECURITY_POLICY_REJECTED,
@@ -657,11 +660,14 @@ fn dispatch(
                         serde_json::to_value(result).unwrap_or_default(),
                     )
                 }
-                Err(e) => proto::Response::err(
-                    req.id.clone(),
-                    proto::errors::START_FAILED,
-                    format!("任务创建失败: {e}"),
-                ),
+                Err(e) => {
+                    logging::warn(format!("download.start 任务创建失败: {e:#}"));
+                    proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::START_FAILED,
+                        format!("任务创建失败: {e}"),
+                    )
+                }
             }
         }
 

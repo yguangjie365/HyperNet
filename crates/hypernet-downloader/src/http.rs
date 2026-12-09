@@ -14,8 +14,8 @@ use crate::chunks::Chunk;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
     Spawn(String),
-    /// curl 进程退出码非零（含 HTTP 4xx/5xx，配合 --fail）。
-    CurlFailed(i32),
+    /// curl 失败：携带退出码与 stderr 诊断文本（http_code=000 表示连接失败）。
+    CurlFailed { code: i32, stderr: String },
     Io(String),
     Parse(String),
 }
@@ -24,7 +24,13 @@ impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spawn(s) => write!(f, "curl 启动失败: {s}"),
-            Self::CurlFailed(code) => write!(f, "curl 退出码 {code}"),
+            Self::CurlFailed { code, stderr } => {
+                if stderr.is_empty() {
+                    write!(f, "curl 失败（code={code}）")
+                } else {
+                    write!(f, "curl 失败（code={code}）: {stderr}")
+                }
+            }
             Self::Io(s) => write!(f, "IO 错误: {s}"),
             Self::Parse(s) => write!(f, "解析失败: {s}"),
         }
@@ -51,6 +57,23 @@ const SEP: &str = "\x1f";
 /// curl 的 `-I -L` 输出重定向链每一跳的响应头；取最后一块即最终响应。
 /// `-w` 追加最终 URL 与 HTTP 码，便于解析。
 pub fn probe_head(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
+    // 国际站点直连存在瞬时抖动（实测 python.org 偶发连接超时），重试一次。
+    let mut last_err = None;
+    for attempt in 0..2 {
+        match probe_head_once(url, exe) {
+            Ok(info) => return Ok(info),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+        }
+    }
+    Err(last_err.expect("at least one attempt"))
+}
+
+fn probe_head_once(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
     let output = Command::new(exe)
         .args([
             "-I",
@@ -74,6 +97,8 @@ pub fn probe_head(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
         .output()
         .map_err(|e| HttpError::Spawn(e.to_string()))?;
 
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
     let text = String::from_utf8_lossy(&output.stdout);
     let mut parts = text.rsplitn(3, SEP);
     let http_code = parts.next().unwrap_or("").trim().to_string();
@@ -81,10 +106,14 @@ pub fn probe_head(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
     let headers = parts.next().unwrap_or("").to_string();
 
     let code_num: u16 = http_code.parse().map_err(|e| {
-        HttpError::Parse(format!("http_code 解析失败 '{http_code}': {e}"))
+        HttpError::Parse(format!("http_code 解析失败 '{http_code}': {e}; stderr={stderr}"))
     })?;
     if !(200..400).contains(&code_num) {
-        return Err(HttpError::CurlFailed(code_num as i32));
+        // code=000 表示连接层失败（DNS/超时/拒绝），带上 stderr 便于诊断。
+        return Err(HttpError::CurlFailed {
+            code: code_num as i32,
+            stderr,
+        });
     }
 
     // 按空行分块，取最后一块（最终响应的头）。
@@ -134,7 +163,9 @@ pub fn download_chunk(
     exe: &str,
 ) -> Result<(), HttpError> {
     let range = format!("{}-{}", chunk.start, chunk.end);
-    let status = Command::new(exe)
+    // stdout 重定向到文件句柄；stderr 用 piped 收集诊断信息。
+    // wait_with_output 只捕获 piped 的 stderr，不干扰已重定向的 stdout。
+    let output = Command::new(exe)
         .args([
             "-s",
             "-S",
@@ -156,20 +187,23 @@ pub fn download_chunk(
         .stdout(Stdio::from(
             out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
         ))
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|e| HttpError::Spawn(e.to_string()))?;
 
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
-        Err(HttpError::CurlFailed(status.code().unwrap_or(-1)))
+        Err(HttpError::CurlFailed {
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
     }
 }
 
 /// 单流下载（不支持 Range / 无 Content-Length 时的降级路径）。
 pub fn download_whole(url: &str, out: &std::fs::File, exe: &str) -> Result<(), HttpError> {
-    let status = Command::new(exe)
+    let output = Command::new(exe)
         .args([
             "-s",
             "-S",
@@ -187,14 +221,17 @@ pub fn download_whole(url: &str, out: &std::fs::File, exe: &str) -> Result<(), H
         .stdout(Stdio::from(
             out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
         ))
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|e| HttpError::Spawn(e.to_string()))?;
 
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
-        Err(HttpError::CurlFailed(status.code().unwrap_or(-1)))
+        Err(HttpError::CurlFailed {
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
     }
 }
 

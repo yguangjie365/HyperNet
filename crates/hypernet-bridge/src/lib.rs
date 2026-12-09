@@ -154,11 +154,25 @@ fn downstream(msg_type: &str, result: &Value) -> Value {
     }
 }
 
-/// 当前用户的下载目录（Bridge 运行在用户会话，可直接取 USERPROFILE）。
+/// 当前用户的下载目录。浏览器拉起的 Bridge 继承其环境，USERPROFILE
+/// 理论上存在，但按踩坑 #2 纪律保留兜底候选。
 fn downloads_dir() -> Option<String> {
-    let home = std::env::var_os("USERPROFILE")?;
-    let dir = std::path::Path::new(&home).join("Downloads");
-    dir.to_str().map(|s| s.to_string())
+    let candidates = [
+        std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Downloads")),
+        std::env::var_os("LOCALAPPDATA").and_then(|a| {
+            std::path::PathBuf::from(a)
+                .parent()
+                .map(|p| p.join("Downloads"))
+        }),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(s) = candidate.to_str() {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 扩展侧 camelCase → Core RPC 的 snake_case 字段归一。
@@ -199,8 +213,19 @@ pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
     let params = if msg_type == native_messages::TAKE_OVER {
         let mut p = incoming.clone();
         if p.get("targetDir").and_then(Value::as_str).is_none() {
-            if let Some(dir) = downloads_dir() {
-                p["targetDir"] = Value::String(dir);
+            match downloads_dir() {
+                Some(dir) => {
+                    p["targetDir"] = Value::String(dir);
+                }
+                None => {
+                    // USERPROFILE 等环境缺失（踩坑 #2 变体）：不能静默注入空目录，
+                    // 否则 Core 拒绝时原因不明。直接给出明确拒绝。
+                    return rejection(
+                        native_messages::REJECTED,
+                        "no_downloads_dir",
+                        "无法确定用户下载目录（USERPROFILE/LOCALAPPDATA 缺失）",
+                    );
+                }
             }
         }
         // Core 参数用 snake_case；扩展侧 camelCase 在此归一。
