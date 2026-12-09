@@ -1,7 +1,15 @@
-# 构建工具链配置
+# Build toolchain config
 #
-# 目标：x86_64-pc-windows-msvc（Windows 10/11 原生）。
-# 前置条件：需安装 Visual Studio 2022 Build Tools + C++ 工作负载 + Windows SDK。
-# 安装后使用 Rust 自带 lld-link 作为链接器（避开 Git Bash 的 GNU link.exe）。
+# Target: x86_64-pc-windows-msvc (Windows 10/11 native).
+#
+# IMPORTANT: run `. .\scripts\dev-env.ps1` in PowerShell BEFORE cargo commands.
+# It injects MSVC/SDK PATH/INCLUDE/LIB and handles the dbghelp.lib stub.
+# Do NOT build from Git Bash: its `link` resolves to GNU coreutils, not MSVC link.exe.
+#
+# Linker is intentionally NOT pinned here: the verified working setup uses
+# the default MSVC link.exe from the VS Build Tools (provided by dev-env.ps1).
+# A previous `linker = "rust-lld"` setting was removed because it is not
+# resolvable here and caused confusion during P0-0 verification.
+
 [target.x86_64-pc-windows-msvc]
-linker = "rust-lld"
+# rustflags = []   # add here only if a future stage needs extra linker args

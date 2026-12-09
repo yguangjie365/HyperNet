@@ -75,3 +75,14 @@
 - 新增 `Doc/P0-0_出口绑定验证报告模板.md`：验证步骤、结果记录表、判定标准、失败排查路径、与 Go Core 降级路径的关联。
 - 环境阻塞：本机未安装 VS C++ Build Tools，MSVC 目标缺少系统导入库与 CRT；winget 静默安装因非管理员会话的 UAC 拦截失败（退出码 1602）。代码已完成但未能在本机编译验证，需在具备 VS 构建工具的环境执行。
 
+## v1.7 P0-0 技术验证完成（2026-12-09）
+
+- 环境就绪：用户提权安装 VS 2022 Build Tools + Windows SDK 10.0.26100.0；新增 `scripts/dev-env.ps1` 自动发现 MSVC/SDK 并注入 PATH/INCLUDE/LIB，修正 `.cargo/config.toml`（移除无效 rust-lld），5 个 crate `cargo check --workspace` 零警告通过。
+- 定位并修复 5 项真实缺陷：`IP_UNICAST_IF` 常量 9→31（SDK ws2ipdef.h + HypoMux + net-merge 三方确认，原值导致 WSAEINVAL/10022）；网卡 Up 判定 oper_status 6→1；WSA 错误码被吞；dual 单目标+串行改 `--target-b`/`--l3` + 真并发；构建环境不稳定。
+- V3 出口绑定实测通过：LAN/WLAN 单卡三级验证全过，真并发双链路 16/16、L3 强证据 16/16，耗时 5.7ms；确认必须用 Network 字节序（Host 序稳定 10049）。详见 `Doc/P0-0_出口绑定验证报告.md`。
+- E1 系统代理 + 按连接分流实测通过：新增 `hypernet-proxy-probe`（HTTP CONNECT 代理 + 出口轮询），6 次经代理 HTTPS 请求的公网回显源 IP 在两个出口公网 IP 间严格交替，代理日志一一对应。
+- V1 Wintun 静态前提通过：新增 `hypernet-probe-tun`，DLL 加载 + 14 个导出解析 + 驱动版本查询 OK；驱动未加载、普通权限 CreateAdapter 失败（权限边界确认）。
+- 新增 `Doc/P0-0_技术验证总报告.md`：五项达成度、硬数据、缺陷清单、环境受限项复现方案、P0-1 准入判定（准予进入，携带 V1/V2/V4/V5 到 P0-2/P0-3）。
+- 架构结论：核心风险（出口绑定、按连接分流）已排除，无需 Go Core 降级；E1 优先于 E2；协议栈仍为独立 Go 进程 + IPC；E3 维持 P2。
+- git 提交：843c15e（编译错误修复）、9311dea（出口绑定 bug 修复）、b961ca7（新探针）、7faa771（验证报告）、bdac5d2（依赖清理）。
+
