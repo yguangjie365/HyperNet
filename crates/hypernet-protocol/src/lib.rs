@@ -93,6 +93,62 @@ pub mod methods {
     pub const PROXY_STOP: &str = "engine.proxy.stop";
     /// 查询内置代理状态（代理独立模式与隧道模式共用）。
     pub const PROXY_STATUS: &str = "engine.proxy.status";
+
+    // ---- P2 下载接管（设计 §3.0 方法集，additive 演进：只增不改） ----
+
+    /// 探测最终 URL 的大小、Range 支持与校验器。扩展侧 HEAD 不可用时由 Bridge 代发。
+    pub const DOWNLOAD_PROBE: &str = "download.probe";
+    /// 接管下载：取消浏览器原生下载后由 Range 引擎接管。
+    pub const DOWNLOAD_START: &str = "download.start";
+    /// 取消接管任务。
+    pub const DOWNLOAD_CANCEL: &str = "download.cancel";
+    /// 查询接管任务进度。
+    pub const DOWNLOAD_STATUS: &str = "download.status";
+}
+
+/// 扩展 ↔ Bridge（Native Messaging）消息类型常量（设计 §3.2）。
+///
+/// 这些是 `download.*` Core RPC 在 Native Messaging 传输层的映射标签，
+/// 不是独立协议。映射关系由 [`native_to_rpc`] 定义并单测。
+pub mod native_messages {
+    /// 扩展 → Bridge：探测资源元信息。
+    pub const PROBE_SIZE: &str = "probeSize";
+    /// 扩展 → Bridge：请求接管下载。
+    pub const TAKE_OVER: &str = "takeOver";
+    /// 扩展 → Bridge：查询任务进度。
+    pub const QUERY_STATUS: &str = "queryStatus";
+    /// 扩展 → Bridge：取消任务。
+    pub const CANCEL: &str = "cancel";
+
+    /// Bridge → 扩展：`probeSize` 的成功响应。
+    pub const SIZE: &str = "size";
+    /// Bridge → 扩展：`takeOver` 的成功响应。
+    pub const ACCEPTED: &str = "accepted";
+    /// Bridge → 扩展：`takeOver` 的拒绝响应。
+    pub const REJECTED: &str = "rejected";
+    /// Bridge → 扩展：`queryStatus` 的进度推送。
+    pub const PROGRESS: &str = "progress";
+    /// Bridge → 扩展：任务完成。
+    pub const COMPLETED: &str = "completed";
+    /// Bridge → 扩展：任务失败。
+    pub const FAILED: &str = "failed";
+
+    /// 消息类型字段名（所有 Native Messaging 帧统一使用）。
+    pub const TYPE_FIELD: &str = "type";
+}
+
+/// 扩展消息类型 → Core RPC 方法名的唯一映射表（设计 §3.0）。
+///
+/// 返回 `None` 表示该消息不是发往 Core 的请求（例如 Bridge → 扩展的
+/// `size`/`progress` 等下行通知，或未知类型）。
+pub fn native_to_rpc(msg_type: &str) -> Option<&'static str> {
+    match msg_type {
+        native_messages::PROBE_SIZE => Some(methods::DOWNLOAD_PROBE),
+        native_messages::TAKE_OVER => Some(methods::DOWNLOAD_START),
+        native_messages::QUERY_STATUS => Some(methods::DOWNLOAD_STATUS),
+        native_messages::CANCEL => Some(methods::DOWNLOAD_CANCEL),
+        _ => None,
+    }
 }
 
 /// 错误码常量。
@@ -109,6 +165,21 @@ pub mod errors {
     pub const PROTOCOL_MISMATCH: &str = "protocol_mismatch";
     /// 服务端内部错误。
     pub const INTERNAL: &str = "internal";
+
+    // ---- P2 下载接管错误码 ----
+
+    /// 方法参数缺失或类型错误（与 INVALID_REQUEST 的 JSON 语法错误区分）。
+    pub const INVALID_PARAMS: &str = "invalid_params";
+    /// 当前模式不支持该操作（例如能力协商中 download_takeover=false）。
+    pub const UNSUPPORTED_MODE: &str = "unsupported_mode";
+    /// 目标资源不支持 Range，已降级为单流。
+    pub const RANGE_UNSUPPORTED: &str = "range_unsupported";
+    /// 下载任务创建失败。
+    pub const START_FAILED: &str = "start_failed";
+    /// 任务 ID 不存在或已结束。
+    pub const TASK_NOT_FOUND: &str = "task_not_found";
+    /// 安全策略拒绝（路径越界、校验器不一致、未授权等）。
+    pub const SECURITY_POLICY_REJECTED: &str = "security_policy_rejected";
 }
 
 /// 客户端请求帧。
@@ -267,4 +338,176 @@ pub struct StatusResult {
     pub requests_handled: u64,
     /// 枚举到的网卡数量（P0-1 仅做只读透出）。
     pub adapters: usize,
+}
+
+// ---------------------------------------------------------------------------
+// P2 下载接管类型（设计 §3.2 / §3.4；本轮只定义协议骨架，不接真实下载）
+// ---------------------------------------------------------------------------
+
+/// 单个 HTTP 头（大小写保留，便于原样转发给源站）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// `download.probe` 参数（扩展 `probeSize` 消息映射）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProbeParams {
+    /// 跟随重定向后的最终 URL 由实现侧探测得出；此处为原始 URL。
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<Header>,
+}
+
+/// `download.probe` 结果（Bridge `size` 消息映射）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProbeResult {
+    /// 最终 URL（重定向链末端），分块判定必须基于此 URL。
+    pub final_url: String,
+    /// Content-Length；缺失或 chunked 时为 None，实现须降级单流。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// 是否支持 Range 请求（Accept-Ranges / 探测性 206）。
+    pub supports_range: bool,
+    /// 强校验器：用于续传一致性绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+}
+
+/// `download.start` 参数（扩展 `takeOver` 消息映射）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadStartParams {
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<Header>,
+    /// 仅为认证态所需域名返回的 Cookie；无授权不传。
+    #[serde(default)]
+    pub cookies: Vec<Header>,
+    /// 浏览器原下载项的文件名，仅作展示与落盘命名参考。
+    pub filename: String,
+    /// 目标目录由用户会话侧（Bridge）决定，Core 不自行假定。
+    pub target_dir: String,
+    /// 接管判定时的资源大小（来自 HEAD 或 onChanged）。
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+}
+
+/// `download.start` 结果（Bridge `accepted` 消息映射）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadStartResult {
+    pub task_id: String,
+}
+
+/// `download.cancel` / `download.status` 参数（扩展 `cancel` / `queryStatus` 映射）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadTaskParams {
+    pub task_id: String,
+}
+
+/// 接管任务状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadState {
+    /// 已受理，尚未开始分块。
+    Pending,
+    /// Range 分块下载中。
+    Running,
+    /// 全部块完成并已原子重命名。
+    Completed,
+    /// 用户取消。
+    Canceled,
+    /// 失败（原因见 error）。
+    Failed,
+}
+
+/// `download.status` 结果（Bridge `progress` / `completed` / `failed` 映射）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadStatusResult {
+    pub task_id: String,
+    pub state: DownloadState,
+    pub downloaded: u64,
+    #[serde(default)]
+    pub total: Option<u64>,
+    /// 字节/秒。
+    #[serde(default)]
+    pub speed_bps: u64,
+    /// 完成后的落盘路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 单测：协议映射表与类型序列化契约
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_to_rpc_maps_all_request_types() {
+        assert_eq!(
+            native_to_rpc(native_messages::PROBE_SIZE),
+            Some(methods::DOWNLOAD_PROBE)
+        );
+        assert_eq!(
+            native_to_rpc(native_messages::TAKE_OVER),
+            Some(methods::DOWNLOAD_START)
+        );
+        assert_eq!(
+            native_to_rpc(native_messages::QUERY_STATUS),
+            Some(methods::DOWNLOAD_STATUS)
+        );
+        assert_eq!(
+            native_to_rpc(native_messages::CANCEL),
+            Some(methods::DOWNLOAD_CANCEL)
+        );
+    }
+
+    #[test]
+    fn native_to_rpc_rejects_downstream_and_unknown() {
+        // 下行消息不是发往 Core 的请求，映射必须为 None。
+        for t in [
+            native_messages::SIZE,
+            native_messages::ACCEPTED,
+            native_messages::REJECTED,
+            native_messages::PROGRESS,
+            native_messages::COMPLETED,
+            native_messages::FAILED,
+            "unknown",
+            "",
+        ] {
+            assert_eq!(native_to_rpc(t), None, "unexpected mapping for {t}");
+        }
+    }
+
+    #[test]
+    fn download_probe_result_omits_missing_validators() {
+        let result = DownloadProbeResult {
+            final_url: "https://example.com/file".into(),
+            bytes: None,
+            supports_range: false,
+            etag: None,
+            last_modified: None,
+        };
+        let json = serde_json::to_string(&result).expect("serialize");
+        assert!(!json.contains("bytes"), "missing length must be omitted: {json}");
+        assert!(!json.contains("etag"), "missing validator must be omitted: {json}");
+        assert!(json.contains("\"supports_range\":false"));
+    }
+
+    #[test]
+    fn download_state_uses_lowercase_wire_format() {
+        assert_eq!(
+            serde_json::to_string(&DownloadState::Running).expect("serialize"),
+            "\"running\""
+        );
+        let state: DownloadState = serde_json::from_str("\"completed\"").expect("deserialize");
+        assert_eq!(state, DownloadState::Completed);
+    }
 }
