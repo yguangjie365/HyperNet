@@ -11,6 +11,7 @@
 use serde::Serialize;
 
 mod core_bridge;
+mod sysproxy;
 
 /// 应用与协议版本信息，供前端状态栏展示。
 #[derive(Serialize)]
@@ -39,17 +40,25 @@ fn app_info() -> AppInfo {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             list_adapters,
             app_info,
             core_bridge::core_probe,
             core_bridge::tunnel_start,
             core_bridge::tunnel_stop,
-            core_bridge::tunnel_status
+            core_bridge::tunnel_status,
+            core_bridge::proxy_start,
+            core_bridge::proxy_stop,
+            core_bridge::system_proxy_enable,
+            core_bridge::system_proxy_disable,
+            core_bridge::system_proxy_status
         ])
         .setup(|app| {
             use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+            // 上次异常退出可能残留系统代理（HKCU），先还原再继续
+            sysproxy::restore_on_startup();
 
             // 窗口在代码里创建而非 tauri.conf.json：只有这里才能把
             // additional_browser_args 真正传给 WebView2。
@@ -75,6 +84,13 @@ pub fn run() {
         .on_page_load(|_window, payload| {
             println!("[page_load] {:?} {}", payload.event(), payload.url());
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("HyPerNet 启动失败");
+
+    app.run(|_app, event| {
+        // 正常退出时还原系统代理，避免留下指向已关闭代理的配置
+        if let tauri::RunEvent::Exit = event {
+            let _ = sysproxy::disable();
+        }
+    });
 }

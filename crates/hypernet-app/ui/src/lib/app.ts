@@ -72,18 +72,38 @@ class AppState {
    */
   startCorePolling(probe: () => Promise<CoreStatusProbe>, intervalMs = 5000): void {
     const tick = async (): Promise<void> => {
+      let result: CoreStatusProbe
       try {
-        const result = await probe()
-        this.source.applyCoreStatus(result)
+        result = await probe()
       } catch (e) {
-        this.source.applyCoreStatus({
+        result = {
           running: false,
           error: e instanceof Error ? e.message : String(e),
-        })
+        }
       }
+      this.source.applyCoreStatus(result)
+      await this.guardSystemProxy(result)
     }
     void tick()
     this.coreTimer = window.setInterval(() => void tick(), intervalMs)
+  }
+
+  /**
+   * 系统代理守卫：Core 退出或内置代理停止时，自动还原 HKCU 系统代理，
+   * 避免应用继续把 HTTPS 发往一个已关闭的 127.0.0.1 端口。
+   */
+  private async guardSystemProxy(result: CoreStatusProbe): Promise<void> {
+    if (localStorage.getItem('hypernet.sysproxy') !== '1') return
+    const proxyAlive = !!(result.running && result.tunnel && result.tunnel.proxy_port)
+    if (proxyAlive) return
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('system_proxy_disable')
+      await invoke('proxy_stop')
+    } catch {
+      /* 尽力还原；Core 不可达时 stop 会失败，忽略 */
+    }
+    localStorage.setItem('hypernet.sysproxy', '0')
   }
 
   stopCorePolling(): void {

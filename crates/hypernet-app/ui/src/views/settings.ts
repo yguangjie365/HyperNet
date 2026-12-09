@@ -114,6 +114,49 @@ export function createSettings(): View {
   const tunnelBtn = h('button', { class: 'btn small', onclick: () => void toggleTunnel() }, '启动')
   let tunnelBusy = false
 
+  // ---- E1 系统代理（仅 HTTPS，HKCU）----
+  const SYS_PROXY_KEY = 'hypernet.sysproxy'
+  const SYS_PROXY_PORT = 8080
+  let sysProxyOn = localStorage.getItem(SYS_PROXY_KEY) === '1'
+  let sysProxyBusy = false
+  const sysProxyStatus = h(
+    'div',
+    { class: 'ds', style: { marginTop: '4px', lineHeight: '1.5' } },
+    sysProxyOn ? '已启用 · 127.0.0.1:8080（仅 HTTPS）' : '未启用 · 仅 HTTPS 走代理',
+  )
+  const sysProxySw = switchEl(sysProxyOn, () => void toggleSysProxy())
+
+  async function toggleSysProxy(): Promise<void> {
+    if (sysProxyBusy) return
+    const target = !sysProxyOn
+    sysProxyBusy = true
+    sysProxySw.classList.toggle('on', target)
+    sysProxyStatus.textContent = target ? '正在启用…' : '正在关闭…'
+    try {
+      const mod = await import('@tauri-apps/api/core')
+      if (target) {
+        const started = await mod.invoke<{ ok: boolean; error?: string }>('proxy_start', {
+          port: SYS_PROXY_PORT,
+        })
+        if (!started.ok) throw new Error(started.error || '代理启动失败')
+        await mod.invoke('system_proxy_enable', { port: SYS_PROXY_PORT })
+      } else {
+        await mod.invoke('system_proxy_disable')
+        await mod.invoke('proxy_stop')
+      }
+      sysProxyOn = target
+      localStorage.setItem(SYS_PROXY_KEY, target ? '1' : '0')
+      sysProxyStatus.textContent = target
+        ? '已启用 · 127.0.0.1:8080（仅 HTTPS）'
+        : '未启用 · 仅 HTTPS 走代理'
+    } catch (e) {
+      sysProxySw.classList.toggle('on', sysProxyOn)
+      sysProxyStatus.textContent = `切换失败：${e instanceof Error ? e.message : String(e)}`
+    } finally {
+      sysProxyBusy = false
+    }
+  }
+
   async function toggleTunnel(): Promise<void> {
     if (tunnelBusy) return
     tunnelBusy = true
@@ -205,9 +248,10 @@ export function createSettings(): View {
             'div',
             { style: { flex: '1' } },
             h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统代理', h('span', { class: 'tag a' }, 'E1 推荐')),
-            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, '127.0.0.1:7890 · 无需管理员 · 覆盖 WinINET 应用'),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, '127.0.0.1:8080 · 无需管理员 · 仅 HTTPS（WinINET）'),
+            sysProxyStatus,
           ),
-          h('div', { class: 'rt' }, switchEl(true, () => void 0)),
+          h('div', { class: 'rt' }, sysProxySw),
         ),
         h(
           'div',
@@ -302,6 +346,15 @@ export function createSettings(): View {
   paintThreshold()
 
   function update(s: Snapshot): void {
+    // 系统代理可能被后台守卫关闭（Core 退出/代理停止），保持开关同步
+    const sysOn = localStorage.getItem(SYS_PROXY_KEY) === '1'
+    if (sysOn !== sysProxyOn) {
+      sysProxyOn = sysOn
+      sysProxySw.classList.toggle('on', sysOn)
+      sysProxyStatus.textContent = sysOn
+        ? '已启用 · 127.0.0.1:8080（仅 HTTPS）'
+        : '未启用 · 仅 HTTPS 走代理'
+    }
     linkMeta.textContent = `${s.links.length} 张网卡`
     replace(
       linkRows,

@@ -270,3 +270,65 @@ pub async fn tunnel_status() -> TunnelRpc {
         },
     }
 }
+
+/// 仅启动内置代理（E1 系统代理模式，不建 TUN）。
+#[tauri::command]
+pub async fn proxy_start(port: u16) -> TunnelRpc {
+    let params = serde_json::json!({
+        "if_indices": tunnel_if_indices(),
+        "proxy_port": port,
+    });
+    let r = run_with_timeout(TUNNEL_START_TIMEOUT, || {
+        rpc_call(proto::methods::PROXY_START, params)
+    });
+    match r {
+        Ok(v) => TunnelRpc {
+            ok: true,
+            result: Some(v),
+            error: None,
+        },
+        Err(e) => TunnelRpc {
+            ok: false,
+            result: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// 停止内置代理（E1 模式）。
+#[tauri::command]
+pub async fn proxy_stop() -> TunnelRpc {
+    let r = run_with_timeout(FAST_TIMEOUT, || {
+        rpc_call(proto::methods::PROXY_STOP, serde_json::Value::Null)
+    });
+    match r {
+        Ok(v) => TunnelRpc {
+            ok: true,
+            result: Some(v),
+            error: None,
+        },
+        Err(e) => TunnelRpc {
+            ok: false,
+            result: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// 启用 Windows 系统代理（仅 HTTPS，HKCU，不改路由）。
+#[tauri::command]
+pub fn system_proxy_enable(port: u16) -> Result<(), String> {
+    crate::sysproxy::enable(port)
+}
+
+/// 还原 Windows 系统代理。
+#[tauri::command]
+pub fn system_proxy_disable() -> Result<(), String> {
+    crate::sysproxy::disable()
+}
+
+/// 查询系统代理状态。
+#[tauri::command]
+pub fn system_proxy_status() -> Result<crate::sysproxy::Status, String> {
+    crate::sysproxy::status()
+}
