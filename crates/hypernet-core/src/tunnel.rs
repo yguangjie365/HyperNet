@@ -56,6 +56,9 @@ struct ProxyHandle {
     port: u16,
     /// 保留引用：status 快照要透出各出口的 busy/健康状态。
     pool: std::sync::Arc<EgressPool>,
+    /// 主动探测线程的停止信号（P1）。代理目前与数据面同生命周期，
+    /// 服务退出时置位即可，不做精细回收。
+    prober_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(PartialEq)]
@@ -332,10 +335,14 @@ impl TunnelManager {
             }
         });
         logging::info(format!("内置代理已监听 127.0.0.1:{port}"));
+        // P1：冷却出口的主动探测线程（提前发现链路恢复，减少真实流量试探成本）
+        let prober_stop = hypernet_proxy::HealthProber::spawn(pool.clone());
+        logging::info("出口健康探测线程已启动");
         let mut g = self.inner.state.lock().unwrap();
         g.proxy = Some(ProxyHandle {
             port,
             pool: pool.clone(),
+            prober_stop,
         });
         Ok(())
     }

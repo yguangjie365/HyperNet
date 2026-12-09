@@ -191,6 +191,22 @@ impl Scheduler {
         s.cooldown_until = None;
     }
 
+    /// 当前仍在冷却中的出口（索引, 剩余冷却毫秒）。
+    /// 主动探测线程据此挑选探测对象；到期恢复不在此列（惰性检查不触发）。
+    pub fn cooling_indices(&self) -> Vec<(usize, u64)> {
+        let now = Instant::now();
+        self.slots
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s.cooldown_until {
+                Some(t) if t > now => Some((i, (t - now).as_millis() as u64)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// 健康快照（状态透出给 UI）。
     pub fn health_snapshot(&self) -> Vec<EgressHealth> {
         let now = Instant::now();
