@@ -56,8 +56,23 @@ $roots = @(
     "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts"
 )
 
+# 逐级创建缺失的父键：New-Item -Force 在父键不存在时会尝试删除已存在项，
+# 报"该子项不存在，因此无法删除子项目录树"（本机 Chrome 父链不存在时实测）。
+function Ensure-RegistryKey {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        return
+    }
+    $parent = Split-Path -Path $Path -Parent
+    if (-not (Test-Path -LiteralPath $parent)) {
+        Ensure-RegistryKey -Path $parent
+    }
+    New-Item -Path $Path | Out-Null
+}
+
 foreach ($root in $roots) {
-    New-Item -Path $root -Force | Out-Null
+    Ensure-RegistryKey -Path $root
     New-ItemProperty -Path $root -Name "com.hypernet.bridge" -Value $manifestPath -PropertyType String -Force | Out-Null
     Write-Output "REGISTERED: $root\com.hypernet.bridge"
 }
