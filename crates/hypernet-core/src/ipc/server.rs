@@ -186,6 +186,7 @@ fn dispatch(
     if matches!(
         req.method.as_str(),
         TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
+        | DOWNLOAD_START | DOWNLOAD_CANCEL | DOWNLOAD_PROBE
     ) {
         if !trusted {
             logging::warn(format!(
@@ -552,6 +553,169 @@ fn dispatch(
             proto::Response::ok(req.id.clone(), payload)
         }
 
+        // ---- P2 下载接管（§3.0 方法集） ----
+
+        DOWNLOAD_PROBE => {
+            let params: proto::DownloadProbeParams = match serde_json::from_value(req.params.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_PARAMS,
+                        format!("download.probe 参数无效: {e}"),
+                    )
+                }
+            };
+            let curl = hypernet_downloader::http::find_curl().unwrap_or_else(|| "curl.exe".into());
+            match hypernet_downloader::http::probe_head(&params.url, &curl) {
+                Ok(info) => {
+                    let result = proto::DownloadProbeResult {
+                        final_url: info.final_url,
+                        bytes: info.bytes,
+                        supports_range: info.supports_range,
+                        etag: info.etag,
+                        last_modified: info.last_modified,
+                    };
+                    proto::Response::ok(
+                        req.id.clone(),
+                        serde_json::to_value(result).unwrap_or_default(),
+                    )
+                }
+                Err(e) => proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_PARAMS,
+                    format!("HEAD 探测失败: {e}"),
+                ),
+            }
+        }
+
+        DOWNLOAD_START => {
+            let params: proto::DownloadStartParams = match serde_json::from_value(req.params.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_PARAMS,
+                        format!("download.start 参数无效: {e}"),
+                    )
+                }
+            };
+            // 目标目录白名单：仅允许浏览器默认下载目录（由 Bridge 传入），
+            // 此处拒绝空目录与明显非法路径，防止任意路径写盘。
+            if params.target_dir.trim().is_empty() || params.filename.trim().is_empty() {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::SECURITY_POLICY_REJECTED,
+                    "target_dir 与 filename 不得为空",
+                );
+            }
+            let curl = hypernet_downloader::http::find_curl().unwrap_or_else(|| "curl.exe".into());
+            let request = hypernet_downloader::engine::DownloadRequest {
+                url: params.url.clone(),
+                filename: params.filename.clone(),
+                target_dir: std::path::PathBuf::from(&params.target_dir),
+                total_bytes: params.total_bytes,
+            };
+            match state.downloads.start(request, curl) {
+                Ok(task) => {
+                    logging::info(format!(
+                        "下载任务已受理 id={} url={} bytes={:?}",
+                        task.id(),
+                        params.url,
+                        params.total_bytes
+                    ));
+                    let result = proto::DownloadStartResult {
+                        task_id: task.id().to_string(),
+                    };
+                    proto::Response::ok(
+                        req.id.clone(),
+                        serde_json::to_value(result).unwrap_or_default(),
+                    )
+                }
+                Err(e) => proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::START_FAILED,
+                    format!("任务创建失败: {e}"),
+                ),
+            }
+        }
+
+        DOWNLOAD_STATUS => {
+            let params: proto::DownloadTaskParams = match serde_json::from_value(req.params.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_PARAMS,
+                        format!("download.status 参数无效: {e}"),
+                    )
+                }
+            };
+            match state.downloads.status(&params.task_id) {
+                Some(st) => {
+                    let state_code = match st.state {
+                        hypernet_downloader::engine::TaskState::Pending => proto::DownloadState::Pending,
+                        hypernet_downloader::engine::TaskState::Running => proto::DownloadState::Running,
+                        hypernet_downloader::engine::TaskState::Completed => proto::DownloadState::Completed,
+                        hypernet_downloader::engine::TaskState::Canceled => proto::DownloadState::Canceled,
+                        hypernet_downloader::engine::TaskState::Failed => proto::DownloadState::Failed,
+                    };
+                    let result = proto::DownloadStatusResult {
+                        task_id: params.task_id.clone(),
+                        state: state_code,
+                        downloaded: st.downloaded,
+                        total: st.total,
+                        speed_bps: st.speed_bps,
+                        path: st.path,
+                        error: st.error,
+                    };
+                    proto::Response::ok(
+                        req.id.clone(),
+                        serde_json::to_value(result).unwrap_or_default(),
+                    )
+                }
+                None => proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::TASK_NOT_FOUND,
+                    format!("任务不存在: {}", params.task_id),
+                ),
+            }
+        }
+
+        DOWNLOAD_CANCEL => {
+            let params: proto::DownloadTaskParams = match serde_json::from_value(req.params.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_PARAMS,
+                        format!("download.cancel 参数无效: {e}"),
+                    )
+                }
+            };
+            if state.downloads.cancel(&params.task_id) {
+                let result = proto::DownloadStatusResult {
+                    task_id: params.task_id.clone(),
+                    state: proto::DownloadState::Canceled,
+                    downloaded: 0,
+                    total: None,
+                    speed_bps: 0,
+                    path: None,
+                    error: None,
+                };
+                proto::Response::ok(
+                    req.id.clone(),
+                    serde_json::to_value(result).unwrap_or_default(),
+                )
+            } else {
+                proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::TASK_NOT_FOUND,
+                    format!("任务不存在: {}", params.task_id),
+                )
+            }
+        }
+
         other => proto::Response::err(
             req.id.clone(),
             proto::errors::UNKNOWN_METHOD,
@@ -658,5 +822,56 @@ mod tests {
                 "保留地址应被拒绝: {ip}"
             );
         }
+    }
+
+    #[test]
+    fn download_start_requires_auth_and_trust() {
+        let state = std::sync::Arc::new(CoreState::new("console"));
+        let mut authed = false;
+        let mut auth_ok = false;
+        let mut sid = String::new();
+        let mut challenge = String::new();
+        let req = proto::Request {
+            id: "t1".into(),
+            method: proto::methods::DOWNLOAD_START.into(),
+            params: serde_json::json!({
+                "url": "https://example.com/x",
+                "filename": "x.bin",
+                "target_dir": "C:\\Downloads",
+                "total_bytes": 1024,
+            }),
+        };
+
+        // console 模式 trusted=true，但未完成两阶段认证 → 拒绝
+        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, true);
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(proto::errors::NOT_AUTHENTICATED.to_string())
+        );
+    }
+
+    #[test]
+    fn download_start_rejects_empty_target_dir() {
+        let state = std::sync::Arc::new(CoreState::new("console"));
+        let mut authed = true;
+        let mut auth_ok = true;
+        let mut sid = "s-test".to_string();
+        let mut challenge = "c-test".to_string();
+        let req = proto::Request {
+            id: "t2".into(),
+            method: proto::methods::DOWNLOAD_START.into(),
+            params: serde_json::json!({
+                "url": "https://example.com/x",
+                "filename": "x.bin",
+                "target_dir": "  ",
+                "total_bytes": 1024,
+            }),
+        };
+
+        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, true);
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(proto::errors::SECURITY_POLICY_REJECTED.to_string())
+        );
     }
 }

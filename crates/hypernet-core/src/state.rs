@@ -7,6 +7,8 @@ pub struct CoreState {
     pub started_at: Instant,
     /// 数据面（tun2socks + TUN 网络配置）生命周期管理器。
     pub tunnel: crate::tunnel::TunnelManager,
+    /// P2 下载接管任务管理器（Range 分块直连版本）。
+    pub downloads: hypernet_downloader::engine::DownloadManager,
     /// "service"（由 SCM 启动）或 "console"（前台调试）
     pub mode: &'static str,
     pub sessions: AtomicUsize,
@@ -23,6 +25,7 @@ impl CoreState {
         Self {
             started_at: Instant::now(),
             tunnel: crate::tunnel::TunnelManager::new(),
+            downloads: hypernet_downloader::engine::DownloadManager::new(),
             mode,
             sessions: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
