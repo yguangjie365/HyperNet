@@ -286,6 +286,31 @@ pub fn interface_is_up(if_index: u32) -> bool {
     ret == NO_ERROR && row.oper_status == 1
 }
 
+/// 读接口状态，返回 `(GetIfEntry 返回码, admin_status, oper_status)`。
+///
+/// 诊断用：Wintun 是虚拟 miniport，`oper_status` 的语义与物理网卡不同，
+/// 不能简单地用 `== 1` 当门槛。
+pub fn if_state(if_index: u32) -> (u32, u32, u32) {
+    let mut row: MibIfRow = unsafe { std::mem::zeroed() };
+    row.index = if_index;
+    let ret = unsafe { GetIfEntry(&mut row) };
+    (ret, row.admin_status, row.oper_status)
+}
+
+/// `IF_OPER_STATUS` / `IF_ADMIN_STATUS` 的中文说明（用于诊断输出）。
+pub fn describe_if_status(code: u32) -> &'static str {
+    match code {
+        1 => "Up",
+        2 => "Down",
+        3 => "Testing",
+        4 => "Unknown",
+        5 => "Dormant",
+        6 => "NotPresent",
+        7 => "LowerLayerDown",
+        _ => "?",
+    }
+}
+
 /// 轮询等待接口 up（Wintun 配了 IP 之后需要一小段时间才转为 Up）。
 pub fn wait_interface_up(if_index: u32, timeout: std::time::Duration) -> Result<()> {
     let started = std::time::Instant::now();

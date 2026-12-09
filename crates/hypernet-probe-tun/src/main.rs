@@ -288,9 +288,21 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
     let luid = adapter.luid();
     let adapter_name = adapter.name().to_string();
     println!("✅ 适配器已创建: {adapter_name}  LUID=0x{luid:016x}");
+    // 开启 session。Wintun 的 miniport 在 ring buffer 打开后才真正激活，
+    // 只创建适配器时接口会长时间停在非 Up 状态（第一版没开 session，
+    // 接口 52 等 8 秒仍是 Down，导致加路由前置条件阻塞）。
+    // 这里只开不读——P0-2 不消费数据，ring 满了驱动丢包即可。
+    let session = adapter.start_session(4)?;
+    println!("✅ session 已开启（ring 4MB）");
+
     txn.on_rollback("close wintun adapter", move || {
         println!("  [undo] 关闭适配器 {adapter_name}");
         drop(adapter);
+    });
+    // 逆序回滚保证 session 先于 adapter 释放（Wintun 要求 EndSession 在 CloseAdapter 前）
+    txn.on_rollback("end wintun session", move || {
+        println!("  [undo] 结束 session");
+        drop(session);
     });
 
     let if_index = route::luid_to_if_index(luid).context("LUID 转接口索引失败")?;
@@ -305,15 +317,54 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
         let _ = route::remove_ipv4(ctx);
     });
 
-    // 接口未 Up 时加路由会返回「找不到元素」，必须先等
-    route::wait_interface_up(if_index, std::time::Duration::from_secs(8))
-        .context("等待 TUN 接口 Up 超时")?;
-    println!("✅ 接口已 Up");
+    // 配 IP 后给驱动一点时间把地址落到接口上，然后打诊断。
+    //
+    // 这里刻意不把 oper_status == Up 当硬门槛：Wintun 是虚拟 miniport，
+    // 其 IF_OPER_STATUS 的语义与物理网卡不同，而 CreateIpForwardEntry 只要求
+    // 接口存在、不要求 Up。把 Up 当前置条件会误判为失败——第一版就栽在这里
+    // （只创建适配器未开 session，接口 52 等满 8 秒仍未 Up）。
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let (ret, admin, oper) = route::if_state(if_index);
+    println!(
+        "   接口状态 : GetIfEntry ret={ret} admin={}({}) oper={}({})",
+        admin,
+        route::describe_if_status(admin),
+        oper,
+        route::describe_if_status(oper)
+    );
+    match hypernet_nics::enumerate_adapters()?
+        .into_iter()
+        .find(|a| a.if_index == if_index)
+    {
+        Some(a) => println!(
+            "   接口可见 : {} / ipv4={:?} / up={}",
+            a.name,
+            a.ipv4,
+            a.is_up()
+        ),
+        None => println!("   ⚠️  GetAdaptersAddresses 中找不到 IfIndex={if_index}"),
+    }
 
+    // 直接尝试加路由，失败重试。用真实错误码定位，而不是提前猜一个前置条件。
     for (dest, prefix) in route::split_default_routes() {
-        route::add_route(dest, prefix, std::net::Ipv4Addr::UNSPECIFIED, if_index, 1)
-            .with_context(|| format!("添加路由 {dest}/{prefix} 失败"))?;
-        println!("✅ 路由已添加: {dest}/{prefix} → IfIndex {if_index}");
+        let mut last_err = String::new();
+        let mut added = false;
+        for attempt in 1..=8u32 {
+            match route::add_route(dest, prefix, std::net::Ipv4Addr::UNSPECIFIED, if_index, 1) {
+                Ok(()) => {
+                    println!("✅ 路由已添加: {dest}/{prefix} → IfIndex {if_index}（第 {attempt} 次尝试）");
+                    added = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{e:#}");
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+            }
+        }
+        if !added {
+            bail!("添加路由 {dest}/{prefix} 失败（重试 8 次）: {last_err}");
+        }
         txn.on_rollback("delete split route", move || {
             println!("  [undo] 删除路由 {dest}/{prefix}");
             let _ = route::delete_route(dest, prefix, std::net::Ipv4Addr::UNSPECIFIED, if_index);
