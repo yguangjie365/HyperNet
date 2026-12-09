@@ -18,6 +18,8 @@ pub struct CoreState {
 impl CoreState {
     pub fn new(mode: &'static str) -> Self {
         ensure_kill_on_close_job();
+        // 代理库的日志接入 Core 日志（服务模式 stderr 不可见）
+        hypernet_proxy::set_logger(std::sync::Arc::new(|m: &str| crate::logging::info(m)));
         Self {
             started_at: Instant::now(),
             tunnel: crate::tunnel::TunnelManager::new(),

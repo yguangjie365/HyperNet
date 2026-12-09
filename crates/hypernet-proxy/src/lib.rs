@@ -31,12 +31,30 @@ pub mod socks5;
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use egress::EgressPool;
 pub use egress::{AutoWeighter, HealthProber};
 pub use scheduler::{EgressHealth, Scheduler};
+
+pub type LogFn = dyn Fn(&str) + Send + Sync;
+static PROXY_LOGGER: OnceLock<Arc<LogFn>> = OnceLock::new();
+
+/// 安装日志接收器（Core 服务模式用它把代理日志接进 core.log）。
+///
+/// 未安装时回退到 stderr（独立 proxy-probe / 控制台可见）。
+pub fn set_logger(f: Arc<LogFn>) {
+    let _ = PROXY_LOGGER.set(f);
+}
+
+pub(crate) fn log(msg: impl std::fmt::Display) {
+    let s = msg.to_string();
+    match PROXY_LOGGER.get() {
+        Some(f) => f(&s),
+        None => eprintln!("{s}"),
+    }
+}
 
 /// 最大并发代理连接数（复审 R1）。
 ///
@@ -89,6 +107,11 @@ fn reject_overloaded(client: &mut TcpStream) {
 /// 接入防护（MN-10/R1）：并发上限用 CAS 占坑（避免 load+fetch_add 竞态），
 /// 握手读超时；进入转发阶段前各自负责清除超时（长连接不能带读超时）。
 pub fn detect_and_handle(mut client: TcpStream, pool: Arc<EgressPool>) {
+    // Windows 的 accept 会让新连接继承监听 socket 的非阻塞模式。监听器
+    // 为了 stop 时快速退出被设为非阻塞（见 Core ensure_proxy），因此这里
+    // 必须先恢复阻塞，否则 read_exact 在请求尚未到达时立即返回
+    // WSAEWOULDBLOCK(10035)，表现为 SOCKS5 CONNECT 被重置。
+    let _ = client.set_nonblocking(false);
     // 先设握手超时：后面的超限拒绝路径即使真阻塞也有上限
     let _ = client.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let mut current = ACTIVE_CONNS.load(Ordering::Relaxed);

@@ -43,7 +43,7 @@ pub fn handle(mut client: TcpStream, pool: Arc<EgressPool>) {
         .unwrap_or_else(|_| "?".into());
 
     if let Err(e) = run(&mut client, &pool, &peer) {
-        eprintln!("[{peer}] SOCKS5 结束: {e:#}");
+        crate::log(format!("[{peer}] SOCKS5 结束: {e:#}"));
     }
 }
 
@@ -173,7 +173,7 @@ fn do_connect(
                 break;
             }
             Err(e) => {
-                eprintln!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name);
+                crate::log(format!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name));
                 last_err = Some(e);
             }
         }
@@ -196,10 +196,10 @@ fn do_connect(
     let _ = client.set_read_timeout(None);
     // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
     let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
-    eprintln!(
+    crate::log(format!(
         "[{peer}] SOCKS5 CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         adapter.name, adapter.if_index, adapter.ipv4
-    );
+    ));
     Ok(())
 }
 
@@ -224,16 +224,16 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
     let front_port = egress::local_port(&front)?;
 
     reply_with_bnd(client, REP_SUCCESS, Ipv4Addr::LOCALHOST, front_port)?;
-    eprintln!(
+    crate::log(format!(
         "[{peer}] SOCKS5 UDP ASSOCIATE -> 入口 127.0.0.1:{front_port}（{} 个出口）",
         pool.adapters().len()
-    );
+    ));
 
     // 每个出口一个 UDP socket：源 IP 不同，响应天然分流回来。
     let mut uplinks: Vec<Socket> = Vec::with_capacity(pool.adapters().len());
     for a in pool.adapters() {
         let s = pool.udp_socket(a)?;
-        eprintln!("    出口 {} (IfIdx={}) UDP src={:?}", a.name, a.if_index, a.ipv4);
+        crate::log(format!("    出口 {} (IfIdx={}) UDP src={:?}", a.name, a.if_index, a.ipv4));
         uplinks.push(s);
     }
 
@@ -303,11 +303,11 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
                         match uplinks[idx].send_to(payload, &SockAddr::from(dst)) {
                             Ok(_) => sent[idx] += 1,
                             Err(e) => {
-                                eprintln!("[{peer}] UDP 发送 {dst} 经 {} 失败: {e}", adapter.name)
+                                crate::log(format!("[{peer}] UDP 发送 {dst} 经 {} 失败: {e}", adapter.name))
                             }
                         }
                     }
-                    Err(e) => eprintln!("[{peer}] UDP 报文无效: {e}"),
+                    Err(e) => crate::log(format!("[{peer}] UDP 报文无效: {e}")),
                 }
             }
             Err(_) => {
@@ -330,11 +330,11 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
         .zip(sent.iter())
         .map(|(a, n)| format!("{}={n}", a.name))
         .collect();
-    eprintln!(
+    crate::log(format!(
         "[{peer}] UDP ASSOCIATE 结束，共转发 {} 包（{}）",
         sent.iter().sum::<usize>(),
         dist.join(" ")
-    );
+    ));
     Ok(())
 }
 

@@ -30,7 +30,7 @@ pub fn handle(mut client: TcpStream, pool: Arc<EgressPool>) {
         .unwrap_or_else(|_| "?".into());
 
     if let Err(e) = run(&mut client, &pool, &peer) {
-        eprintln!("[{peer}] HTTP 结束: {e:#}");
+        crate::log(format!("[{peer}] HTTP 结束: {e:#}"));
     }
 }
 
@@ -80,7 +80,7 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
                 break;
             }
             Err(e) => {
-                eprintln!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name);
+                crate::log(format!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name));
                 last_err = Some(e);
             }
         }
@@ -104,13 +104,13 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
     let buffered = reader.buffer().to_vec();
     if !buffered.is_empty() {
         upstream.write_all(&buffered)?;
-        eprintln!("[{peer}] 回放 HTTP 缓冲中的 {} 字节隧道数据", buffered.len());
+        crate::log(format!("[{peer}] 回放 HTTP 缓冲中的 {} 字节隧道数据", buffered.len()));
     }
     // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
     let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
-    eprintln!(
+    crate::log(format!(
         "[{peer}] HTTP CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         adapter.name, adapter.if_index, adapter.ipv4
-    );
+    ));
     Ok(())
 }
