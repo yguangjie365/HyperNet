@@ -180,5 +180,5 @@
 - **UI 端到端闭环实测通过**：状态栏显示「Core 服务 运行中 · 入口 系统代理（服务模式） · v0.1.0」；Core 侧 `%ProgramData%` 日志可见来自 `hypernet-app.exe` 的周期握手（8ms / 2 请求）。
 - **修复日志编码**：`Get-Content` 在 Windows PowerShell 5.1 下默认按 ANSI(GBK) 解码，UTF-8 日志中文全乱码。日志文件改为在新文件/轮转后先写 UTF-8 BOM；`service.ps1` 读取时补 `-Encoding UTF8`。
 - **P0-1 全部验收项通过，准予进入 P0-2。**
-- git 提交：（见下）。
+- git 提交：a970972。
 
