@@ -57,6 +57,12 @@ pub fn probe_head(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
             "-L",
             "-s",
             "-S",
+            // 强制直连：忽略 HTTP_PROXY/HTTPS_PROXY 环境变量（交接踩坑 P0-3），
+            // 下载接管是独立通道，不能走系统代理。Schannel 吊销检查在本机
+            // 离线 CRL 场景会失败（CRYPT_E_REVOCATION_OFFLINE），需跳过。
+            "--noproxy",
+            "*",
+            "--ssl-no-revoke",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -134,6 +140,9 @@ pub fn download_chunk(
             "-S",
             "--fail",
             "-L",
+            "--noproxy",
+            "*",
+            "--ssl-no-revoke",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -164,6 +173,9 @@ pub fn download_whole(url: &str, out: &std::fs::File, exe: &str) -> Result<(), H
             "-S",
             "--fail",
             "-L",
+            "--noproxy",
+            "*",
+            "--ssl-no-revoke",
             "--connect-timeout",
             "10",
             "--max-time",
