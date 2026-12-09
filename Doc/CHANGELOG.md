@@ -193,3 +193,23 @@
 - **实测**：管理员环境 `txn` 通过——适配器创建（LUID `0x0035008000000000`）→ 回滚 → 400ms 内无残留；驱动首次创建时自动安装。非管理员 `route` 基线 IfIndex=11 读正确，创建拦在 Win32 5，路由表零改动。
 - **待执行**：`hypernet-probe-tun.exe route HyPerNet`（管理员）验证 IP/路由/环回防御四项判定。
 - 详见 `Doc/P0-2_网络闭环验证报告.md`。git 提交：f8547b7 / 5630091 / 2db297d。
+
+## v3.1 P0-2 网络闭环实测通过（2026-12-09）
+
+管理员环境执行 `hypernet-probe-tun.exe route HyPerNet`，五项判定全部通过：
+
+```
+✅ IPv4 已可用（DAD 耗时 3400ms）
+✅ 路由已添加: 0.0.0.0/1 via 0.0.0.0 [on-link]
+✅ 路由已添加: 128.0.0.0/1 via 0.0.0.0 [on-link]
+✅ 路由生效：访问 8.8.8.8 → IfIndex=52（基线 11）
+✅ 环回防御成立：绑定 IfIndex=11 直连 223.5.5.5:443（connect=OK，源 192.168.1.2）
+回滚后 → IfIndex=11（回到基线），适配器 400ms 内注销无残留
+```
+
+- **路由实现改走 `MIB_IPFORWARD_ROW2` + LUID**（新增 `route2.rs`）。经典 `CreateIpForwardEntry` 在这个 Wintun 适配器上稳定返回 `160(ERROR_BAD_ARGUMENTS)`——四种 `next_hop`/`route_type` 组合全试过。根因是经典 API 拒绝 `0.0.0.0`，而系统自身的 on-link 路由 next_hop 恰恰就是 `0.0.0.0`。
+- **新增 `wait_ipv4_preferred()`**：`AddIPAddress` 配的地址先进入 DAD `Tentative`（实测 3400ms），期间路由能加进表但 `GetBestInterfaceEx` 返回 `1232(HOST_UNREACHABLE)`。Wintun 无对端应答 ARP，只能等超时；遇 `Duplicate` 立即失败不白等。
+- **纠正一个重要认知**：Wintun 的 `IF_OPER_STATUS` 恒为 `Dormant(5)`，即使地址已 `Preferred`、路由已生效。判断能否转发只能看 `dad_state`，不能看 `oper_status`——这条踩了两轮。
+- **新增 `probe-tun routes` 命令**：`GetIpForwardTable2` 打印路由表，无需管理员，可与 `route print -4` 对照。它是 ROW2 布局的自证手段（104 字节 + 默认路由字段断言），也是方法论转折点：先读通再写。
+- 环回防御经真实数据验证：`IP_UNICAST_IF` 的优先级高于路由表，`/1` 路由指向 TUN 时绑定物理网卡的 socket 仍直连外网。E2 入口的生死线成立。
+- 详见 `Doc/P0-2_网络闭环验证报告.md` §7「三个实测才暴露的坑」。git 提交：（见下）。
