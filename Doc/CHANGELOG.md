@@ -170,3 +170,15 @@
 - **`scripts/service.ps1` 重写**：全部改为调用 `hypernet-core.exe`，不再调用 `sc.exe`。
 - git 提交：873bb94。
 
+## v2.4 P0-1 服务注册实测通过（2026-12-09）
+
+- **管理员环境实测通过**（用户执行）：
+  - `service.ps1 install` → 服务 HyperNetCore 已安装（LocalSystem / 自动启动 / 5s-10s-30s 失败恢复）
+  - `service.ps1 start` → `STATE = RUNNING`，`PID = 20788`
+  - `service.ps1 status` → 状态与配置读回正确
+- **服务模式 IPC 实测通过**：普通权限客户端 `--ping` 五项全 OK，`mode=service`、`uptime=91s`、`adapters=8`。证明 DACL 的 `Authenticated Users` 读写授权生效，且未越权开放 Everyone/匿名。
+- **UI 端到端闭环实测通过**：状态栏显示「Core 服务 运行中 · 入口 系统代理（服务模式） · v0.1.0」；Core 侧 `%ProgramData%` 日志可见来自 `hypernet-app.exe` 的周期握手（8ms / 2 请求）。
+- **修复日志编码**：`Get-Content` 在 Windows PowerShell 5.1 下默认按 ANSI(GBK) 解码，UTF-8 日志中文全乱码。日志文件改为在新文件/轮转后先写 UTF-8 BOM；`service.ps1` 读取时补 `-Encoding UTF8`。
+- **P0-1 全部验收项通过，准予进入 P0-2。**
+- git 提交：（见下）。
+

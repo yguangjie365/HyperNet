@@ -91,6 +91,16 @@ pub fn init(for_service: bool) -> std::io::Result<()> {
     }
 
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
+
+    // 新建（或轮转后为空）的文件先写 UTF-8 BOM。
+    // PowerShell 5.1 的 Get-Content 默认按 ANSI(GBK) 解码，没有 BOM 时中文全是乱码；
+    // 记事本、VS Code、`type` 也依赖 BOM 才能正确识别。
+    let is_empty = file.metadata().map(|m| m.len() == 0).unwrap_or(false);
+    if is_empty {
+        let mut handle = &file;
+        let _ = handle.write_all(&[0xEF, 0xBB, 0xBF]);
+    }
+
     let mut slot = LOGGER.lock().expect("logger poisoned");
     *slot = Some(Logger { path, file });
     Ok(())

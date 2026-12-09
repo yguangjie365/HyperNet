@@ -89,7 +89,7 @@ switch ($Action) {
         Write-Host '--- recent log ---'
         $log = Join-Path $env:ProgramData 'HyPerNet\logs\core.log'
         if (Test-Path $log) {
-            Get-Content $log -Tail 10
+            Get-Content $log -Tail 10 -Encoding UTF8
         } else {
             Write-Host "(no log yet at $log)"
         }
