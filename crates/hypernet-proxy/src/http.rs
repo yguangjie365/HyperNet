@@ -96,9 +96,8 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
 
     let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
     let _ = client.flush();
-    let bytes = egress::relay(client, &mut upstream)?;
-    // 容量估计数据源：relay 字节进滑动窗口（P1 AutoWeighter 消费）
-    pool.record_bytes(idx, bytes);
+    // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
+    let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
     eprintln!(
         "[{peer}] HTTP CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         adapter.name, adapter.if_index, adapter.ipv4

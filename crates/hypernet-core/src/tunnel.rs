@@ -54,13 +54,18 @@ pub struct TunnelStatus {
 
 struct ProxyHandle {
     port: u16,
-    /// 保留引用：status 快照要透出各出口的 busy/健康状态。
+    /// 创建时代理用的出口集合。重启数据面时若出口选择变了，代理必须
+    /// 重建——只比较端口会让新出口集合静默失效（审查 H2）。
+    if_indices: Vec<u32>,
     pool: std::sync::Arc<EgressPool>,
     /// 主动探测线程的停止信号（P1）。代理目前与数据面同生命周期，
     /// 服务退出时置位即可，不做精细回收。
     prober_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 自动权重线程的停止信号（P1）。
     weighter_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// accept 循环停止信号 + 监听器句柄：重建代理时停旧线程、关旧端口。
+    accept_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    listener: std::sync::Arc<TcpListener>,
 }
 
 #[derive(PartialEq)]
@@ -319,44 +324,90 @@ impl TunnelManager {
         }
     }
 
-    /// 启动内置代理（幂等：同端口已监听则复用）。
+    /// 启动内置代理。
+    ///
+    /// 复用条件：端口与**出口集合**都未变。出口集合变了必须重建——
+    /// 否则用户改链路配置后重启数据面，流量仍走旧出口（审查 H2）。
     fn ensure_proxy(&self, if_indices: &[u32], port: u16) -> Result<()> {
+        // 1. 判定复用 / 冲突 / 重建
         {
             let g = self.inner.state.lock().unwrap();
             if let Some(p) = &g.proxy {
-                if p.port == port {
+                if p.port == port && p.if_indices == if_indices {
                     return Ok(());
                 }
-                bail!("代理已在 {} 端口运行，与请求的 {port} 冲突", p.port);
+                if p.port != port {
+                    bail!("代理已在 {} 端口运行，与请求的 {port} 冲突", p.port);
+                }
+                // 端口同、出口不同 → 走下面的重建
             }
         }
+
+        // 2. 停掉旧代理（若有）：停线程、关监听、清状态
+        if let Some(old) = self.inner.state.lock().unwrap().proxy.take() {
+            old.accept_stop.store(true, Ordering::SeqCst);
+            old.prober_stop.store(true, Ordering::SeqCst);
+            old.weighter_stop.store(true, Ordering::SeqCst);
+            drop(old.listener); // 释放 Arc；accept 线程在退出循环时释放自己那份
+            logging::info("出口集合变更，重建内置代理与调度状态");
+            // 给 accept/prober/weighter 线程一点时间退出，避免端口半关状态
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // 3. 创建新代理
         let pool = Arc::new(EgressPool::new(if_indices)?);
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
-            .with_context(|| format!("代理监听 127.0.0.1:{port} 失败"))?;
-        let pool_for_threads = pool.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(c) => {
-                        let pool = pool_for_threads.clone();
-                        std::thread::spawn(move || hypernet_proxy::detect_and_handle(c, pool));
+        let listener = Arc::new(
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                .with_context(|| format!("代理监听 127.0.0.1:{port} 失败"))?,
+        );
+        // 非阻塞轮询 accept：stop 置位后线程能在 20ms 内退出（阻塞式
+        // accept 会让旧监听器在线程里卡到下一个连接进来才关）。
+        listener
+            .set_nonblocking(true)
+            .context("代理监听器无法设为非阻塞")?;
+        let accept_stop = Arc::new(AtomicBool::new(false));
+        {
+            let listener = listener.clone();
+            let stop = accept_stop.clone();
+            let pool_for_accept = pool.clone();
+            std::thread::spawn(move || {
+                let pool = pool_for_accept;
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((c, _)) => {
+                            let pool = pool.clone();
+                            std::thread::spawn(move || {
+                                hypernet_proxy::detect_and_handle(c, pool)
+                            });
+                        }                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => {
+                            logging::warn(format!("代理 accept 失败: {e}"));
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
                     }
-                    Err(e) => logging::warn(format!("代理 accept 失败: {e}")),
                 }
-            }
-        });
-        logging::info(format!("内置代理已监听 127.0.0.1:{port}"));
+            });
+        }
+
         // P1：冷却出口的主动探测线程（提前发现链路恢复，减少真实流量试探成本）
         let prober_stop = hypernet_proxy::HealthProber::spawn(pool.clone());
         // P1：容量估计自动权重线程（高负载吞吐观测 -> EMA -> SWRR 权重）
         let weighter_stop = hypernet_proxy::AutoWeighter::spawn(pool.clone());
-        logging::info("出口健康探测与自动权重线程已启动");
+        logging::info(format!(
+            "内置代理已监听 127.0.0.1:{port}（出口 {:?}，探测/自动权重线程已启动）",
+            if_indices
+        ));
         let mut g = self.inner.state.lock().unwrap();
         g.proxy = Some(ProxyHandle {
             port,
+            if_indices: if_indices.to_vec(),
             pool: pool.clone(),
             prober_stop,
             weighter_stop,
+            accept_stop,
+            listener,
         });
         Ok(())
     }

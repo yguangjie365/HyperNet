@@ -192,9 +192,8 @@ fn do_connect(
         _ => reply(client, REP_SUCCESS)?,
     }
 
-    let bytes = egress::relay(client, &mut upstream)?;
-    // 容量估计数据源：relay 字节进滑动窗口（P1 AutoWeighter 消费）
-    pool.record_bytes(idx, bytes);
+    // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
+    let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
     eprintln!(
         "[{peer}] SOCKS5 CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         adapter.name, adapter.if_index, adapter.ipv4
@@ -236,17 +235,21 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
     // 每个出口一个收包线程：把响应封成 SOCKS5 UDP 报文回给客户端。
     let readers: Vec<_> = uplinks
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(idx, s)| {
             let s = s.try_clone().expect("clone udp socket");
             let client_udp = client_udp.clone();
             let front = front.try_clone().expect("clone front socket");
             let stop = stop.clone();
+            let pool = pool.clone();
             std::thread::spawn(move || {
                 // socket2 的 recv_from 要求 MaybeUninit 缓冲
                 let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); 65535];
                 while !stop.load(Ordering::Relaxed) {
                     match s.recv_from(&mut buf) {
                         Ok((n, from)) => {
+                            // 下行响应也进吞吐窗口（QUIC 下行常大于上行）
+                            pool.record_bytes(idx, n as u64);
                             let dst = match *client_udp.lock().unwrap() {
                                 Some(a) => a,
                                 None => continue,
@@ -286,6 +289,8 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
                 match parse_udp_packet(data) {
                     Ok((ip, port, payload)) => {
                         let (idx, adapter) = pool.pick();
+                        // 上行也进吞吐窗口（QUIC/DNS 流量此前完全漏计）
+                        pool.record_bytes(idx, payload.len() as u64);
                         let dst = SocketAddr::V4(SocketAddrV4::new(ip, port));
                         match uplinks[idx].send_to(payload, &SockAddr::from(dst)) {
                             Ok(_) => sent[idx] += 1,

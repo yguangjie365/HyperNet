@@ -274,7 +274,15 @@ mod capacity_tests {
 }
 
 /// 单向拷贝：从 src 读到 dst，返回转发字节数。
-fn pump(src: &mut TcpStream, dst: &mut TcpStream) -> std::io::Result<u64> {
+///
+/// 每读到一段就回调 `on_bytes`（流式记账）——吞吐窗口的语义依赖这个：
+/// 若等连接结束才一次性记账，长连接的全部字节会堆在结束那一秒的桶里，
+/// 窗口吞吐变成"结束瞬间假峰值 + 其余时间 0"，容量估计完全失真。
+fn pump(
+    src: &mut TcpStream,
+    dst: &mut TcpStream,
+    on_bytes: &(dyn Fn(u64) + Send + Sync),
+) -> std::io::Result<u64> {
     use std::io::{Read, Write};
     let mut buf = [0u8; 32 * 1024];
     let mut total = 0u64;
@@ -285,6 +293,7 @@ fn pump(src: &mut TcpStream, dst: &mut TcpStream) -> std::io::Result<u64> {
         }
         dst.write_all(&buf[..n])?;
         total += n as u64;
+        on_bytes(n as u64);
     }
     Ok(total)
 }
@@ -514,15 +523,21 @@ impl HealthProber {
 }
 
 /// 双向转发直到任一方向结束。两个方向各持一对独立 clone，避免借用冲突。
-pub fn relay(client: &mut TcpStream, upstream: &mut TcpStream) -> Result<u64> {
+///
+/// 每读到一段就回调 `on_bytes`（两个方向的字节都算），供吞吐窗口流式记账。
+pub fn relay(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    on_bytes: &(dyn Fn(u64) + Send + Sync),
+) -> Result<u64> {
     use std::net::Shutdown;
     let mut c_read = client.try_clone()?;
     let mut c_write = client.try_clone()?;
     let mut u_read = upstream.try_clone()?;
     let mut u_write = upstream.try_clone()?;
     let (up, down) = std::thread::scope(|s| {
-        let t1 = s.spawn(|| pump(&mut c_read, &mut u_write).unwrap_or(0));
-        let t2 = s.spawn(|| pump(&mut u_read, &mut c_write).unwrap_or(0));
+        let t1 = s.spawn(|| pump(&mut c_read, &mut u_write, on_bytes).unwrap_or(0));
+        let t2 = s.spawn(|| pump(&mut u_read, &mut c_write, on_bytes).unwrap_or(0));
         (t1.join().unwrap(), t2.join().unwrap())
     });
     let _ = client.shutdown(Shutdown::Both);

@@ -384,6 +384,28 @@ mod tests {
         assert_eq!(c, vec![30, 10], "运行时改权重应生效");
     }
 
+    #[test]
+    fn fractional_weights_distribute() {
+        // AutoWeighter 会写入 0.25 这类小数权重（相对权重，最快者=1.0）。
+        // SWRR 必须对小数比例同样精确：1.0:0.25 = 4:1 → 40 次应 32:8。
+        let s = Scheduler::with_weights(vec![1.0, 0.25]);
+        let c = distribution(&s, 2, 40);
+        assert_eq!(c, vec![32, 8], "小数权重 4:1 应精确分布");
+    }
+
+    #[test]
+    fn auto_weight_then_manual_lockout() {
+        // 手动设权后 60s 内：manual_override_active 应为真（AutoWeighter 让位）
+        let s = Scheduler::with_weights(vec![1.0, 1.0]);
+        assert!(!s.manual_override_active());
+        s.set_weight(0, 2.0);
+        assert!(s.manual_override_active(), "手动设权应进入保护期");
+        // set_weight_auto 不应触发保护期
+        let s2 = Scheduler::with_weights(vec![1.0, 1.0]);
+        s2.set_weight_auto(0, 0.5);
+        assert!(!s2.manual_override_active(), "自动设权不应进入保护期");
+    }
+
     // ---------- P1 健康冷却 ----------
 
     fn backoff_scheduler() -> Scheduler {
