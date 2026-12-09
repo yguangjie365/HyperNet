@@ -4,7 +4,6 @@
 //! 安装/卸载需要管理员权限（通过 `sc` 实现，语义与 `sc create` 一致）。
 
 use std::ffi::OsString;
-use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -99,66 +98,4 @@ fn run_service() -> Result<()> {
     set_status(ServiceState::Stopped, ServiceControlAccept::empty())?;
     logging::info("Core 服务已停止");
     Ok(())
-}
-
-fn run_sc(args: &[&str]) -> Result<()> {
-    let output = Command::new("sc").args(args).output().context("无法执行 sc.exe")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        anyhow::bail!("sc {:?} 失败: {}{}", args, stdout.trim(), stderr.trim());
-    }
-    Ok(())
-}
-
-/// 注册服务 + 设置描述 + 配置失败自动重启。
-pub fn install() -> Result<()> {
-    let exe = std::env::current_exe().context("取当前可执行文件路径失败")?;
-    let exe_str = exe.to_string_lossy().to_string();
-
-    // 已存在则先删除，保证幂等
-    let _ = run_sc(&["delete", SERVICE_NAME]);
-
-    run_sc(&[
-        "create",
-        SERVICE_NAME,
-        "binPath=",
-        &exe_str,
-        "start=",
-        "auto",
-        "DisplayName=",
-        SERVICE_DISPLAY_NAME,
-    ])
-    .context("创建服务失败（需要管理员权限）")?;
-
-    let _ = run_sc(&[
-        "description",
-        SERVICE_NAME,
-        "HyPerNet 多链路聚合与加速核心服务（P0-1 基础设施）",
-    ]);
-
-    // 失败恢复：5s / 10s / 30s 三次重启，之后每天重置计数
-    let _ = run_sc(&[
-        "failure",
-        SERVICE_NAME,
-        "reset=",
-        "86400",
-        "actions=",
-        "restart/5000/restart/10000/restart/30000",
-    ]);
-
-    println!("服务 {SERVICE_NAME} 已安装：{exe_str}");
-    println!("启动：sc start {SERVICE_NAME}");
-    Ok(())
-}
-
-pub fn uninstall() -> Result<()> {
-    let _ = run_sc(&["stop", SERVICE_NAME]);
-    run_sc(&["delete", SERVICE_NAME]).context("删除服务失败（需要管理员权限）")?;
-    println!("服务 {SERVICE_NAME} 已卸载");
-    Ok(())
-}
-
-pub fn control(args: &[&str]) -> Result<()> {
-    run_sc(args)
 }

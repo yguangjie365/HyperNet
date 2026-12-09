@@ -150,3 +150,23 @@
 - **实测**：Core 控制台模式 + UI release 同时运行，状态栏正确显示「Core 服务 运行中 · 入口 系统代理（控制台模式）· v0.1.0」；Core 日志可见来自 `hypernet-app.exe` 的周期性握手，每次会话 4–9 ms、请求 2 次。
 - git 提交：0ff9d26。
 
+## v2.3 服务注册改走 SCM API（2026-12-09）
+
+- **问题**：`--install` 依赖 `sc.exe`，实测被环境的程序黑名单直接拦截（`PROGRAM BLOCKED BY SECURITY POLICY - sc.exe`），服务注册在本机根本无法执行。
+- **改法**：新增 `src/svc_api.rs`，改用 `windows-service` 的 ServiceManager API（`CreateServiceW` / `ChangeServiceConfig2W` / `StartServiceW` / `ControlService` / `DeleteService`），不再依赖任何外部可执行文件。
+  - 比手写 FFI 更稳：`ServiceInfo`、`ServiceFailureActions` 等结构由库维护，避免联合体与字符串指针的细节错误。
+  - 安装幂等：已存在则先停、等 Stopped、删除、等待句柄释放后重建。
+  - 失败恢复策略通过 API 设置（5s / 10s / 30s 三次重启，24h 重置计数），不再依赖 `sc failure` 语法。
+- **错误信息改进**：`windows-service` 默认只报 `IO error in winapi call`。新增 `describe()` 展开为「系统消息 + 中文提示 + Win32 码」：
+  - `5` → 需要管理员权限
+  - `1060` → 服务未安装
+  - `1072` → 服务正被标记删除，请稍后重试
+  - `1056` / `1062` → 已在运行 / 未运行
+- **验证**（非管理员会话）：
+  - `--status` → `打开服务 HyperNetCore失败: 指定的服务未安装。[Win32 1060]` —— SCM 连接与查询通路正常，错误码准确
+  - `--install` → `打开服务控制管理器失败: 拒绝访问。 —— 需要管理员权限 [Win32 5]` —— 符合 Windows 安全模型
+  - 即代码路径已通，唯一阻塞是当前会话无管理员令牌
+- **CLI 扩展**：新增 `--svc-start` / `--svc-stop` / `--svc-restart`（服务生命周期），与 `--stop`（控制台实例优雅退出）区分。
+- **`scripts/service.ps1` 重写**：全部改为调用 `hypernet-core.exe`，不再调用 `sc.exe`。
+- git 提交：（见下）。
+

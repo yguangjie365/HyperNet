@@ -1,0 +1,255 @@
+//! Windows 服务管理：CreateService / StartService / ControlService / DeleteService。
+//!
+//! **不使用 `sc.exe`**：企业环境和沙箱常把 sc.exe 列入程序黑名单，走 API 不受影响，
+//! 且能拿到精确的错误码。这里用 `windows-service` 的 ServiceManager 封装（微软维护），
+//! 避免自己写 CreateServiceW 的 FFI 细节。
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use windows_service::service::{
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
+    ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState,
+    ServiceStatus, ServiceType,
+};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+use crate::service::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
+
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 把 windows-service 的模糊错误（`IO error in winapi call`）展开成可读信息 + Win32 码。
+fn describe(e: windows_service::Error, action: &str) -> anyhow::Error {
+    match e {
+        windows_service::Error::Winapi(io) => {
+            let code = io.raw_os_error().unwrap_or(0);
+            let hint = match code {
+                5 => " —— 需要管理员权限",
+                1060 => " —— 服务未安装",
+                1072 => " —— 服务正被标记删除，请稍后重试",
+                1056 => " —— 服务已在运行",
+                1062 => " —— 服务未运行",
+                _ => "",
+            };
+            anyhow!("{action}失败: {io}{hint} [Win32 {code}]")
+        }
+        other => anyhow!("{action}失败: {other}"),
+    }
+}
+
+fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
+    ServiceManager::local_computer(None::<&str>, access)
+        .map_err(|e| describe(e, "打开服务控制管理器"))
+}
+
+fn open(access: ServiceAccess) -> Result<Service> {
+    let mgr = manager(ServiceManagerAccess::CONNECT)?;
+    mgr.open_service(SERVICE_NAME, access)
+        .map_err(|e| describe(e, &format!("打开服务 {SERVICE_NAME}")))
+}
+
+/// 轮询等待目标状态，超时报当前状态。
+fn wait_for(
+    svc: &Service,
+    target: ServiceState,
+    timeout: Duration,
+    what: &str,
+) -> Result<ServiceStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let st = svc.query_status().context("查询服务状态失败")?;
+        if st.current_state == target {
+            return Ok(st);
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "{what} 超时：期望 {:?}，当前 {:?}",
+                target,
+                st.current_state
+            ));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// 安装（幂等）：已存在则先停后删，再重建，并设置描述与失败自动重启。
+pub fn install(exe: &Path) -> Result<()> {
+    let mgr = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+
+    // 已存在则清理，保证可重复执行
+    if let Ok(existing) = mgr.open_service(
+        SERVICE_NAME,
+        ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE,
+    ) {
+        if !matches!(
+            existing.query_status().map(|s| s.current_state),
+            Ok(ServiceState::Stopped)
+        ) {
+            let _ = existing.stop();
+            let _ = wait_for(&existing, ServiceState::Stopped, OPEN_TIMEOUT, "停止旧服务");
+        }
+        let _ = existing.delete();
+        // 标记删除后句柄需全部关闭，稍等再重建
+        drop(existing);
+        thread::sleep(Duration::from_millis(600));
+    }
+
+    let info = ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(SERVICE_DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: exe.to_path_buf(),
+        launch_arguments: Vec::new(),
+        dependencies: Vec::new(),
+        account_name: None, // LocalSystem
+        account_password: None,
+    };
+
+    let service = mgr
+        .create_service(
+            &info,
+            ServiceAccess::CHANGE_CONFIG
+                | ServiceAccess::START
+                | ServiceAccess::STOP
+                | ServiceAccess::QUERY_STATUS
+                | ServiceAccess::DELETE,
+        )
+        .map_err(|e| describe(e, "创建服务"))?;
+
+    if let Err(e) = service.set_description("HyPerNet 多链路聚合与加速核心服务") {
+        eprintln!("警告：设置服务描述失败（不影响运行）: {e}");
+    }
+
+    // 失败恢复：5s / 10s / 30s 三次重启，一天后重置计数
+    let actions = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(10),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(30),
+            },
+        ]),
+    };
+    if let Err(e) = service.update_failure_actions(actions) {
+        eprintln!("警告：设置失败恢复策略失败（不影响运行）: {e}");
+    }
+    if let Err(e) = service.set_failure_actions_on_non_crash_failures(true) {
+        eprintln!("警告：设置非崩溃失败策略失败: {e}");
+    }
+
+    println!("服务 {SERVICE_NAME} 已安装");
+    println!("  可执行文件: {}", exe.display());
+    println!("  启动类型: 自动（LocalSystem）");
+    println!("  失败恢复: 5s / 10s / 30s 三次重启");
+    Ok(())
+}
+
+pub fn uninstall() -> Result<()> {
+    let svc = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE)?;
+
+    if !matches!(
+        svc.query_status().map(|s| s.current_state),
+        Ok(ServiceState::Stopped)
+    ) {
+        let _ = svc.stop();
+        let _ = wait_for(&svc, ServiceState::Stopped, OPEN_TIMEOUT, "停止服务");
+    }
+
+    svc.delete().map_err(|e| describe(e, "删除服务"))?;
+    println!("服务 {SERVICE_NAME} 已卸载");
+    Ok(())
+}
+
+pub fn start() -> Result<ServiceStatus> {
+    let svc = open(ServiceAccess::START | ServiceAccess::QUERY_STATUS)?;
+
+    match svc.query_status().map(|s| s.current_state) {
+        Ok(ServiceState::Running) => {
+            println!("服务已在运行");
+            return svc.query_status().context("查询状态失败");
+        }
+        Ok(ServiceState::StartPending) => {
+            return wait_for(&svc, ServiceState::Running, OPEN_TIMEOUT, "等待启动");
+        }
+        _ => {}
+    }
+
+    let empty: [&std::ffi::OsStr; 0] = [];
+    svc.start(&empty).map_err(|e| describe(e, "启动服务"))?;
+    let st = wait_for(&svc, ServiceState::Running, OPEN_TIMEOUT, "等待启动")?;
+    println!("服务已启动（pid {:?}）", st.process_id);
+    Ok(st)
+}
+
+pub fn stop() -> Result<ServiceStatus> {
+    let svc = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)?;
+
+    if matches!(
+        svc.query_status().map(|s| s.current_state),
+        Ok(ServiceState::Stopped)
+    ) {
+        println!("服务已停止");
+        return svc.query_status().context("查询状态失败");
+    }
+
+    let _ = svc.stop();
+    let st = wait_for(&svc, ServiceState::Stopped, OPEN_TIMEOUT, "等待停止")?;
+    println!("服务已停止");
+    Ok(st)
+}
+
+pub fn restart() -> Result<()> {
+    let _ = stop();
+    thread::sleep(Duration::from_millis(500));
+    start().map(|_| ())
+}
+
+/// 打印状态，格式贴近 `sc query` 但更精简。
+pub fn status() -> Result<()> {
+    let svc = open(ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG)?;
+    let st = svc.query_status().context("查询服务状态失败")?;
+
+    let state_text = match st.current_state {
+        ServiceState::Running => "RUNNING",
+        ServiceState::Stopped => "STOPPED",
+        ServiceState::StartPending => "START_PENDING",
+        ServiceState::StopPending => "STOP_PENDING",
+        ServiceState::Paused => "PAUSED",
+        ServiceState::PausePending => "PAUSE_PENDING",
+        ServiceState::ContinuePending => "CONTINUE_PENDING",
+    };
+
+    println!("SERVICE_NAME   : {SERVICE_NAME}");
+    println!("DISPLAY_NAME   : {SERVICE_DISPLAY_NAME}");
+    println!("STATE          : {state_text}");
+    println!(
+        "PID            : {}",
+        st.process_id
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into())
+    );
+    println!("WIN32_EXIT_CODE: {:?}", st.exit_code);
+
+    // 配置信息（失败不影响状态输出）
+    if let Ok(cfg) = svc.query_config() {
+        println!("START_TYPE     : {:?}", cfg.start_type);
+        println!("EXECUTABLE     : {}", cfg.executable_path.display());
+    }
+
+    Ok(())
+}

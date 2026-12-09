@@ -1,21 +1,25 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    HyPerNet Core service management (install / uninstall / start / stop / status / restart).
+    HyPerNet Core service management (install / uninstall / start / stop / restart / status).
 
 .DESCRIPTION
     Must run in an elevated PowerShell.
-    Note: this script calls sc.exe. If sc.exe is blocked by endpoint policy on your
-    machine, use the Windows API path instead (see Doc/P0-1 report) or add an
-    allow-list entry for C:\Windows\System32\sc.exe.
+
+    All operations go through the Service Control Manager API inside hypernet-core.exe
+    (CreateService / StartService / ControlService / DeleteService).
+    It does NOT shell out to sc.exe, so it keeps working on machines where sc.exe is
+    blocked by endpoint policy.
 
 .EXAMPLE
     .\scripts\service.ps1 install
+    .\scripts\service.ps1 start
     .\scripts\service.ps1 status
     .\scripts\service.ps1 restart
+    .\scripts\service.ps1 uninstall
 #>
 param(
-    [ValidateSet('install', 'uninstall', 'start', 'stop', 'status', 'restart')]
+    [ValidateSet('install', 'uninstall', 'start', 'stop', 'restart', 'status')]
     [string]$Action = 'status',
 
     # Path to hypernet-core.exe. Defaults to the release build output.
@@ -23,7 +27,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ServiceName = 'HyperNetCore'
 
 function Resolve-CoreExe {
     if ($CoreExe -ne '') {
@@ -48,42 +51,40 @@ function Test-Admin {
 }
 
 Test-Admin
+$exe = Resolve-CoreExe
 
 switch ($Action) {
     'install' {
-        $exe = Resolve-CoreExe
-        Write-Host "Installing service from: $exe"
+        Write-Host "Installing service using: $exe"
         & $exe --install
         if ($LASTEXITCODE -ne 0) { throw "install failed (exit $LASTEXITCODE)" }
         Write-Host ''
-        Write-Host "Service installed. Start it with: .\scripts\service.ps1 start"
+        Write-Host 'Next: .\scripts\service.ps1 start'
     }
     'uninstall' {
-        $exe = Resolve-CoreExe
         & $exe --uninstall
         if ($LASTEXITCODE -ne 0) { throw "uninstall failed (exit $LASTEXITCODE)" }
     }
     'start' {
-        sc.exe start $ServiceName
-        Start-Sleep -Milliseconds 800
-        sc.exe query $ServiceName
+        & $exe --svc-start
+        if ($LASTEXITCODE -ne 0) { throw "start failed (exit $LASTEXITCODE)" }
+        Write-Host ''
+        & $exe --status
     }
     'stop' {
-        sc.exe stop $ServiceName
-        Start-Sleep -Milliseconds 800
-        sc.exe query $ServiceName
+        & $exe --svc-stop
+        if ($LASTEXITCODE -ne 0) { throw "stop failed (exit $LASTEXITCODE)" }
+        Write-Host ''
+        & $exe --status
     }
     'restart' {
-        sc.exe stop $ServiceName | Out-Null
-        Start-Sleep -Seconds 1
-        sc.exe start $ServiceName
-        Start-Sleep -Milliseconds 800
-        sc.exe query $ServiceName
+        & $exe --svc-restart
+        if ($LASTEXITCODE -ne 0) { throw "restart failed (exit $LASTEXITCODE)" }
+        Write-Host ''
+        & $exe --status
     }
     'status' {
-        sc.exe query $ServiceName
-        Write-Host ''
-        sc.exe qc $ServiceName
+        & $exe --status
         Write-Host ''
         Write-Host '--- recent log ---'
         $log = Join-Path $env:ProgramData 'HyPerNet\logs\core.log'

@@ -12,6 +12,7 @@ mod logging;
 mod process;
 mod service;
 mod state;
+mod svc_api;
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -33,6 +34,9 @@ fn main() {
         Some("--install") => run_install(),
         Some("--uninstall") => run_uninstall(),
         Some("--status") => run_status(),
+        Some("--svc-start") => run_svc_start(),
+        Some("--svc-stop") => run_svc_stop(),
+        Some("--svc-restart") => run_svc_restart(),
         Some("--help") | Some("-h") => {
             print_help();
             0
@@ -55,9 +59,12 @@ fn print_help() {
            hypernet-core --console    前台运行（开发/调试）\n\
            hypernet-core --ping       连接管道做协议冒烟测试\n\
            hypernet-core --stop       请求控制台模式的 Core 优雅退出\n\
-           hypernet-core --install    安装服务（需管理员）\n\
+           hypernet-core --install    安装服务（需管理员，走 Service API 不用 sc.exe）\n\
            hypernet-core --uninstall  卸载服务（需管理员）\n\
            hypernet-core --status     查询服务状态\n\
+           hypernet-core --svc-start  启动服务（需管理员）\n\
+           hypernet-core --svc-stop   停止服务（需管理员）\n\
+           hypernet-core --svc-restart 重启服务（需管理员）\n\
          \n\
          管道: {}",
         env!("CARGO_PKG_VERSION"),
@@ -157,7 +164,14 @@ fn run_ping() -> i32 {
 /* ---------------- 服务管理 ---------------- */
 
 fn run_install() -> i32 {
-    match service::install() {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("取当前可执行文件路径失败: {e}");
+            return 1;
+        }
+    };
+    match svc_api::install(&exe) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("安装失败: {e:#}");
@@ -167,7 +181,7 @@ fn run_install() -> i32 {
 }
 
 fn run_uninstall() -> i32 {
-    match service::uninstall() {
+    match svc_api::uninstall() {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("卸载失败: {e:#}");
@@ -177,10 +191,40 @@ fn run_uninstall() -> i32 {
 }
 
 fn run_status() -> i32 {
-    match service::control(&["query", service::SERVICE_NAME]) {
+    match svc_api::status() {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("查询失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_svc_start() -> i32 {
+    match svc_api::start() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("启动失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_svc_stop() -> i32 {
+    match svc_api::stop() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("停止失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_svc_restart() -> i32 {
+    match svc_api::restart() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("重启失败: {e:#}");
             1
         }
     }
