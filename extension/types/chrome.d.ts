@@ -26,7 +26,8 @@ declare namespace chrome {
 
     const onCreated: { addListener(callback: (item: DownloadItem) => void): void };
     const onChanged: { addListener(callback: (delta: DownloadDelta) => void): void };
-    const onCompleted: { addListener(callback: (item: DownloadItem) => void): void };
+    /** Chrome 官方事件名是 onComplete（无 -d），写错会导致 SW 启动时抛 TypeError。 */
+    const onComplete: { addListener(callback: (item: DownloadItem) => void): void };
     const onErased: { addListener(callback: (downloadId: number) => void): void };
   }
 

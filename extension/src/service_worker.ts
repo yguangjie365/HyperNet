@@ -11,6 +11,24 @@
 
 import { Msg, NATIVE_HOST, loadSettings, shouldTakeOver } from "./shared.js";
 
+/**
+ * 安全注册：单个 API 名称偏差或浏览器不支持时只跳过该监听器并留下告警，
+ * 不再让整个 Service Worker 注册失败（Status code 15 的根因即此类链式崩溃）。
+ */
+type ListenerRegistration<T> = { addListener(callback: T): void };
+
+function safeListen<T>(
+  registration: ListenerRegistration<T> | undefined,
+  callback: T,
+  label: string,
+): void {
+  if (!registration) {
+    console.warn(`[HyPerNet] ${label} unavailable; listener skipped`);
+    return;
+  }
+  registration.addListener(callback);
+}
+
 interface PendingItem {
   url: string;
   filename: string;
@@ -115,37 +133,57 @@ async function decide(downloadId: number, totalBytes: number): Promise<void> {
   }
 }
 
-chrome.downloads.onCreated.addListener((item) => {
-  pending.set(item.id, {
-    url: item.url,
-    filename: item.filename,
-    referrer: item.referrer ?? "",
-  });
+safeListen(
+  chrome.downloads.onCreated,
+  (item: chrome.downloads.DownloadItem) => {
+    pending.set(item.id, {
+      url: item.url,
+      filename: item.filename,
+      referrer: item.referrer ?? "",
+    });
 
-  void (async () => {
-    const probe = await probeHead(item.url);
-    if (probe !== null && probe.bytes !== null) {
-      await decide(item.id, probe.bytes);
-    }
-    // HEAD 不可用：保留 pending，交给 onChanged 降级路径。
-  })();
-});
+    void (async () => {
+      const probe = await probeHead(item.url);
+      if (probe !== null && probe.bytes !== null) {
+        await decide(item.id, probe.bytes);
+      }
+      // HEAD 不可用：保留 pending，交给 onChanged 降级路径。
+    })();
+  },
+  "downloads.onCreated",
+);
 
-chrome.downloads.onChanged.addListener((delta) => {
-  const current = delta.totalBytes?.current;
-  if (current === undefined || current <= 0) return;
-  if (!pending.has(delta.id)) return;
-  void decide(delta.id, current);
-});
+safeListen(
+  chrome.downloads.onChanged,
+  (delta: chrome.downloads.DownloadDelta) => {
+    const current = delta.totalBytes?.current;
+    if (current === undefined || current <= 0) return;
+    if (!pending.has(delta.id)) return;
+    void decide(delta.id, current);
+  },
+  "downloads.onChanged",
+);
 
-chrome.downloads.onCompleted.addListener((item) => {
-  pending.delete(item.id);
-});
+safeListen(
+  chrome.downloads.onComplete,
+  (item: chrome.downloads.DownloadItem) => {
+    pending.delete(item.id);
+  },
+  "downloads.onComplete",
+);
 
-chrome.downloads.onErased.addListener((downloadId) => {
-  pending.delete(downloadId);
-});
+safeListen(
+  chrome.downloads.onErased,
+  (downloadId: number) => {
+    pending.delete(downloadId);
+  },
+  "downloads.onErased",
+);
 
-chrome.action.onClicked.addListener(() => {
-  void chrome.runtime.openOptionsPage();
-});
+safeListen(
+  chrome.action.onClicked,
+  () => {
+    void chrome.runtime.openOptionsPage();
+  },
+  "action.onClicked",
+);

@@ -9,6 +9,13 @@
  *       转交 Bridge → Core 的 Range 分块引擎。
  */
 import { Msg, NATIVE_HOST, loadSettings, shouldTakeOver } from "./shared.js";
+function safeListen(registration, callback, label) {
+    if (!registration) {
+        console.warn(`[HyPerNet] ${label} unavailable; listener skipped`);
+        return;
+    }
+    registration.addListener(callback);
+}
 const pending = new Map();
 const decided = new Set();
 /**
@@ -97,7 +104,7 @@ async function decide(downloadId, totalBytes) {
         console.warn("[HyPerNet] native host unavailable:", error);
     }
 }
-chrome.downloads.onCreated.addListener((item) => {
+safeListen(chrome.downloads.onCreated, (item) => {
     pending.set(item.id, {
         url: item.url,
         filename: item.filename,
@@ -110,21 +117,21 @@ chrome.downloads.onCreated.addListener((item) => {
         }
         // HEAD 不可用：保留 pending，交给 onChanged 降级路径。
     })();
-});
-chrome.downloads.onChanged.addListener((delta) => {
+}, "downloads.onCreated");
+safeListen(chrome.downloads.onChanged, (delta) => {
     const current = delta.totalBytes?.current;
     if (current === undefined || current <= 0)
         return;
     if (!pending.has(delta.id))
         return;
     void decide(delta.id, current);
-});
-chrome.downloads.onCompleted.addListener((item) => {
+}, "downloads.onChanged");
+safeListen(chrome.downloads.onComplete, (item) => {
     pending.delete(item.id);
-});
-chrome.downloads.onErased.addListener((downloadId) => {
+}, "downloads.onComplete");
+safeListen(chrome.downloads.onErased, (downloadId) => {
     pending.delete(downloadId);
-});
-chrome.action.onClicked.addListener(() => {
+}, "downloads.onErased");
+safeListen(chrome.action.onClicked, () => {
     void chrome.runtime.openOptionsPage();
-});
+}, "action.onClicked");
