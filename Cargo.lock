@@ -134,12 +134,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypernet-probe-tun"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "hypernet-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "hypernet-proxy-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hypernet-nics",
+ "socket2",
 ]
 
 [[package]]
