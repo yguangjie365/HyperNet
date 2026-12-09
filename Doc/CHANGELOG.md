@@ -272,6 +272,17 @@ $ --tunnel-stop
 - **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
 - 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。
 
+## v4.8 第二轮复审修复：本地提权封堵 + 代理/生命周期收口（2026-12-09）
+
+按第二轮复审（修复提交 3b8e7d9..328b679）的 11 项确认问题执行修复：
+
+- **Critical（R7 升级）**：IPC 变更操作授权 + tun2socks 受控路径。只读方法（hello/ping/status/tunnel.status）对所有本机用户开放；`tunnel.start/stop`、`engine.shutdown` 仅允许 Core 同目录、`HYPERNET_TRUSTED_CLIENT_DIRS` 或管理员客户端。服务模式下 `tun2socks_path` 必须是 `tun2socks.exe` 且位于 Core 安装目录或 `HYPERNET_TUN2SOCKS_DIR`；控制台模式保留开发便利。堵住“本地任意用户让 LocalSystem 执行任意 EXE”的提权路径。
+- **Major（R1/R2）**：代理并发上限 64 → 1024，超限用 CAS 占坑并返回 SOCKS5 `05 FF` / HTTP 503；relay 在 EOF **与读写错误**两条路径都传播半关闭，RST 不再挂死线程与 busy 计数。
+- **Minor（R3/R4/R5/R6/R8/R9/R11）**：UDP 空闲存活检测改非阻塞 peek（消除空闲后首包最多 500ms 延迟）；启动期 stop 改为置取消标志并等待回滚（适配器等待/DAD/路由重试均支持取消，LUID 提前登记）；协议帧内容恰好 64KiB 可通过，超限回结构化错误；tun_ip 拒绝保留地址与网段冲突；UI 重枚举检测名称/描述/类型；RPC 超时线程上限 4；移除 WebView `--no-sandbox` 并启用 CSP。
+- **部署注意**：服务模式默认从 Core 同目录解析 `tun2socks.exe`；UI 需与 Core 同目录部署，或把 UI 目录写入服务的 `HYPERNET_TRUSTED_CLIENT_DIRS`。p04 脚本已自动把 tun2socks 复制到 release 目录再启动。
+- **遗留**：DACL 收紧（两阶段认证）、CSP 实机 UI 回归、线程池/异步 IO 重构仍待后续；本轮以“进程路径授权 + 受控执行路径”封住提权主路径。
+- 验证：`cargo test -p hypernet-proxy -p hypernet-core` 35 项全过（proxy 32 + core 3）；`cargo check --workspace` 零警告；UI `tsc --noEmit && vite build` 通过。待实机回归：服务模式 UI 启停、CSP 页面加载、UDP 空闲后 DNS、RST 回收。
+
 ## v4.7 全项目审查修复：2 Critical + 6 Major + 6 Minor（2026-12-09）
 
 按《代码审查报告_全项目_20261209.md》（18 项确认问题）执行修复，处置记录见报告第八节：
