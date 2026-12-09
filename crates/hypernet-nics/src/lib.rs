@@ -27,7 +27,9 @@ const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const AF_UNSPEC: u32 = 0;
 const AF_INET: u16 = 2;
 const IPPROTO_IP: i32 = 0;
-const IP_UNICAST_IF: i32 = 9; // <winsock2.h> / MSDN: IP_UNICAST_IF
+// ws2ipdef.h: #define IP_UNICAST_IF 31 —— 不是 9（9 是 IP_TOS 附近，set 会返回 WSAEINVAL/10022）。
+// 已由 SDK 头文件 + HypoMux / net-merge 两处参考实现三方交叉确认。
+const IP_UNICAST_IF: i32 = 31;
 const INVALID_SOCKET: isize = -1;
 const SIO_ERROR: i32 = -1;
 
@@ -136,7 +138,7 @@ pub struct Adapter {
     pub ipv4: Option<Ipv4Addr>,
     pub prefix_length: Option<u8>,
     pub if_type: u32,
-    /// 6 = IfOperStatusUp
+    /// IF_OPER_STATUS: 1 = IfOperStatusUp（见 ifdef.h / IP_ADAPTER_ADDRESSES.OperStatus）
     pub oper_status: i32,
     /// 基于名称/描述的启发式虚拟网卡判定，仅作提示，不作排除依据。
     pub looks_virtual: bool,
@@ -144,7 +146,8 @@ pub struct Adapter {
 
 impl Adapter {
     pub fn is_up(&self) -> bool {
-        self.oper_status == 6
+        // IF_OPER_STATUS: IfOperStatusUp = 1（不是 6；6 是 NotPresent）。
+        self.oper_status == 1
     }
 
     /// 是否可作为聚合候选：状态 Up、有 IPv4、非回环。

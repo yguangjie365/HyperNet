@@ -59,15 +59,21 @@ enum Commands {
         /// 网卡 B 的 IfIndex
         #[arg(long)]
         if_b: u32,
-        /// 目标地址 host:port（IPv4）
+        /// 链路 A 目标地址 host:port（IPv4）
         #[arg(long)]
         target: String,
+        /// 链路 B 目标地址（缺省回退到 --target）。两网卡不同网段时，各自用本网段回显地址才能连通
+        #[arg(long)]
+        target_b: Option<String>,
         /// 每条链路并发连接数
         #[arg(long, default_value_t = 8)]
         per_link: usize,
         /// 字节序：host 或 network
         #[arg(long, value_parser = parse_byte_order, default_value = "network")]
         byte_order: ByteOrder,
+        /// 读取回显源地址做 L3 强证据（目标须为 probe serve）
+        #[arg(long)]
+        l3: bool,
     },
 }
 
@@ -142,9 +148,9 @@ fn print_result_table(results: &[BindResult]) {
             if let Some(remote) = &v.l3_remote_source {
                 println!("    L3 远端观察到源地址: {remote}（期望 {}）", r.bound_source_ip);
             }
-            if let Some(err) = r.last_error {
-                println!("    WSA 错误码: {err}");
-            }
+        }
+        if let Some(err) = r.last_error {
+            println!("    WSA 错误码: {err}");
         }
     }
 }
@@ -252,8 +258,10 @@ fn main() -> Result<()> {
             if_a,
             if_b,
             target,
+            target_b,
             per_link,
             byte_order,
+            l3,
         } => {
             let a = find_adapter(if_a)?;
             let b = find_adapter(if_b)?;
@@ -263,41 +271,82 @@ fn main() -> Result<()> {
             if a.if_index == b.if_index {
                 bail!("两张网卡 IfIndex 相同，无法做双链路验证");
             }
-            let target = parse_target(&target)?;
-            println!("链路 A: {} (IfIndex={}, IP={:?})", a.name, a.if_index, a.ipv4);
-            println!("链路 B: {} (IfIndex={}, IP={:?})", b.name, b.if_index, b.ipv4);
-            println!("目标: {target}，每条链路 {per_link} 连接，字节序 {byte_order:?}\n");
+            let target_a = parse_target(&target)?;
+            let target_b = match &target_b {
+                Some(s) => parse_target(s)?,
+                None => target_a,
+            };
+            println!("链路 A: {} (IfIndex={}, IP={:?}) -> {target_a}", a.name, a.if_index, a.ipv4);
+            println!("链路 B: {} (IfIndex={}, IP={:?}) -> {target_b}", b.name, b.if_index, b.ipv4);
+            println!("每条链路 {per_link} 连接，字节序 {byte_order:?}，L3 回显={l3}\n");
 
-            let mut results = Vec::new();
+            // 真正并发：两条链路各占一个 OS 线程同时压测，而非串行。
             let start = Instant::now();
-            for adapter in [&a, &b] {
-                for i in 0..per_link {
-                    // 双链路模式不做 L3 回显读取，只验证绑定+连接+出口。
-                    let r: BindResult = bind_and_connect(
-                        adapter,
-                        target,
-                        byte_order,
-                        None::<fn(&socket2::Socket) -> Result<String>>,
-                    )?;
-                    println!(
-                        "  {} #{}: setsockopt={} connect={} src={}",
-                        adapter.name,
+            let (res_a, res_b) = std::thread::scope(|s| {
+                let h_a = s.spawn(|| {
+                    (0..per_link)
+                        .map(|_| {
+                            bind_and_connect(
+                                &a,
+                                target_a,
+                                byte_order,
+                                if l3 { Some(read_remote_source as fn(&socket2::Socket) -> Result<String>) } else { None },
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()
+                });
+                let h_b = s.spawn(|| {
+                    (0..per_link)
+                        .map(|_| {
+                            bind_and_connect(
+                                &b,
+                                target_b,
+                                byte_order,
+                                if l3 { Some(read_remote_source as fn(&socket2::Socket) -> Result<String>) } else { None },
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()
+                });
+                (
+                    h_a.join().unwrap().unwrap_or_else(|e| panic!("链路 A 压测失败: {e}")),
+                    h_b.join().unwrap().unwrap_or_else(|e| panic!("链路 B 压测失败: {e}")),
+                )
+            });
+            let elapsed = start.elapsed();
+
+            for (label, results) in [("A", &res_a), ("B", &res_b)] {
+                for (i, r) in results.iter().enumerate() {
+                    let mut line = format!(
+                        "  {label} #{}: setsockopt={} connect={} src={}",
                         i + 1,
                         if r.setsockopt_ok { "OK" } else { "FAIL" },
                         if r.connect_ok { "OK" } else { "FAIL" },
                         r.bound_source_ip
                     );
-                    results.push(r);
+                    if let Some(v) = &r.verification {
+                        if let Some(src) = &v.l3_remote_source {
+                            line.push_str(&format!(" L3={}", if v.l3_matches_expected { "OK" } else { "DIFF" }));
+                            line.push_str(&format!(" (远端见 {src})"));
+                        }
+                    }
+                    if let Some(err) = r.last_error {
+                        line.push_str(&format!(" WSA={err}"));
+                    }
+                    println!("{line}");
                 }
             }
-            let elapsed = start.elapsed();
-            let ok_a = results[..per_link].iter().filter(|r| r.connect_ok).count();
-            let ok_b = results[per_link..].iter().filter(|r| r.connect_ok).count();
+            let ok_a = res_a.iter().filter(|r| r.connect_ok).count();
+            let ok_b = res_b.iter().filter(|r| r.connect_ok).count();
+            let l3_a = res_a.iter().filter(|r| r.verification.as_ref().map(|v| v.l3_matches_expected).unwrap_or(false)).count();
+            let l3_b = res_b.iter().filter(|r| r.verification.as_ref().map(|v| v.l3_matches_expected).unwrap_or(false)).count();
             println!("\n汇总：链路 A {ok_a}/{per_link}，链路 B {ok_b}/{per_link}，耗时 {elapsed:?}");
-            if ok_a > 0 && ok_b > 0 {
-                println!("结论：两张物理网卡可同时建立绑定连接 —— 出口绑定的基本前提成立。");
+            if l3 {
+                println!("L3 强证据：链路 A {l3_a}/{per_link}，链路 B {l3_b}/{per_link}");
+            }
+            if ok_a > 0 && ok_b > 0 && (!l3 || (l3_a > 0 && l3_b > 0)) {
+                println!("结论：两张物理网卡可同时承载绑定连接 —— 出口绑定成立。");
             } else {
-                println!("结论：至少一张链路绑定失败 —— 需排查字节序、防火墙或路由。");
+                println!("结论：至少一张链路验证失败 —— 需排查字节序、防火墙或路由。");
             }
         }
     }
