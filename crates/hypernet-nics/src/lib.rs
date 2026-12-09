@@ -166,6 +166,43 @@ pub fn describe_dad_state(code: i32) -> &'static str {
     }
 }
 
+/// 等待接口的 IPv4 地址完成 DAD（重复地址检测）并转为 `Preferred`。
+///
+/// 为什么必须等：`AddIPAddress` 配上的地址会先进入 `Tentative`，期间不参与转发。
+/// Wintun 这类虚拟网卡没有对端应答 ARP，DAD 只能等超时（实测约 3~4 秒），
+/// 在转 `Preferred` 之前**路由虽然能加进表，但内核判定目标不可达**
+/// （`GetBestInterfaceEx` 返回 1232）。这是 P0-2 实测确定的时序。
+///
+/// 注意：**不能用 `IF_OPER_STATUS` 判断 Wintun 能否转发**——它的 `oper` 在
+/// 整个生命周期内都是 `Dormant(5)`，即使地址已 `Preferred`、路由已生效。
+/// 判断依据只能是 `dad_state == Preferred` 且有 IPv4 地址。
+///
+/// 遇到 `Duplicate`（地址冲突）立即失败，不白等。
+pub fn wait_ipv4_preferred(if_index: u32, timeout: std::time::Duration) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(list) = enumerate_adapters() {
+            if let Some(a) = list.iter().find(|a| a.if_index == if_index) {
+                match a.dad_state {
+                    Some(4) if a.ipv4.is_some() => return Ok(()),
+                    Some(2) => bail!(
+                        "接口 {if_index} 的 IPv4 地址检测到冲突（Duplicate）: {:?}",
+                        a.ipv4
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        if started.elapsed() >= timeout {
+            bail!(
+                "接口 {if_index} 的 IPv4 地址在 {}ms 内未完成 DAD（仍非 Preferred）",
+                timeout.as_millis()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
 impl Adapter {
     pub fn is_up(&self) -> bool {
         // IF_OPER_STATUS: IfOperStatusUp = 1（不是 6；6 是 NotPresent）。

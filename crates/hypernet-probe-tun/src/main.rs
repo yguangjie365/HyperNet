@@ -337,36 +337,29 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
         let _ = route::remove_ipv4(ctx);
     });
 
-    // 配 IP 后观察接口与地址状态的变化。
-    //
-    // 重点看 dad_state：Tentative 表示重复地址检测（DAD）未完成，此时地址不能用于
-    // 收发，接口也不会转为 Up。虚拟网卡没有对端应答 ARP，DAD 只能等超时
-    // （Windows 默认约 3 秒），所以这里按 0.3/1/2/4 秒采样看它是否转 Preferred。
-    let mut elapsed = 0u64;
-    for target in [300u64, 1000, 2000, 4000] {
-        std::thread::sleep(std::time::Duration::from_millis(target - elapsed));
-        elapsed = target;
-        let (ret, admin, oper) = route::if_state(if_index);
-        let found = hypernet_nics::enumerate_adapters()?
-            .into_iter()
-            .find(|a| a.if_index == if_index);
-        match found {
-            Some(a) => {
-                let dad = a.dad_state.unwrap_or(-1);
-                println!(
-                    "   +{target}ms: GetIfEntry={ret} admin={}({}) oper={}({}) dad={}({}) ipv4={:?}",
-                    admin,
-                    route::describe_if_status(admin),
-                    oper,
-                    route::describe_if_status(oper),
-                    dad,
-                    hypernet_nics::describe_dad_state(dad),
-                    a.ipv4
-                );
-            }
-            None => println!("   +{target}ms: 枚举不到 IfIndex={if_index}"),
-        }
-    }
+    // 等 DAD 完成。实测约 3~4 秒，期间地址是 Tentative、不参与转发，
+    // 路由能加进表但内核判定不可达。这里用显式等待而不是固定 sleep。
+    let t_dad = std::time::Instant::now();
+    let (_, admin0, oper0) = route::if_state(if_index);
+    println!(
+        "   初始状态: admin={}({}) oper={}({})，等待 IPv4 通过 DAD…",
+        admin0,
+        route::describe_if_status(admin0),
+        oper0,
+        route::describe_if_status(oper0)
+    );
+    hypernet_nics::wait_ipv4_preferred(if_index, std::time::Duration::from_secs(10))
+        .context("等待 IPv4 地址完成 DAD 失败")?;
+    let (_, admin, oper) = route::if_state(if_index);
+    println!(
+        "✅ IPv4 已可用（DAD 耗时 {}ms）admin={}({}) oper={}({})",
+        t_dad.elapsed().as_millis(),
+        admin,
+        route::describe_if_status(admin),
+        oper,
+        route::describe_if_status(oper)
+    );
+    println!("   注：Wintun 的 oper 恒为 Dormant，判断可用性要看 dad_state，不看 oper");
 
     // 直接尝试加路由，失败重试。
     //
