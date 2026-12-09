@@ -1400,6 +1400,7 @@ dependencies = [
 name = "hypernet-bridge"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "hypernet-protocol",
  "serde",
  "serde_json",
