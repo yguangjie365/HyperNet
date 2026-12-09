@@ -32,3 +32,12 @@
 - 证据更新：Chromium 2 MiB 常量已直接核实；smoltcp 缺陷、模拟级别约束、sc failure 配置均多源核实。
 - 当前唯一待确认仍为安装包格式。
 
+## v1.3 / v0.4 第三轮评审修订（2026-12-09）
+
+- `评审处理清单.md` 升级 v3.0，记录第三轮全部建议的采纳状态与证据等级。
+- 时序矛盾收敛：IMPERSONATION 改为两阶段连接（IDENTIFICATION 认证取令牌 → IMPERSONATION 写盘），并补"认证前零字节"强化——防止管道被抢占时恶意服务端读到令牌触发 `ImpersonateNamedPipeClient` 窃权。
+- smoltcp spike 关闭条件收紧为"未在 2 人周内产出可信 TCP 吞吐对比数据即关闭"；探索性分配在 P0 降级为观察项（劣化 ≤10%），份额硬指标推迟到 P2。
+- 新增有条件的 Go Core 降级路径：P0 Steam 闭环 4 人周未达标且阻塞点为 Rust Windows 底层封装时启动评估；移除"目录名不一致"这一薄弱否决理由。
+- 工程改进：`verify_egress` 强制后置、Wintun IfIndex 快照、windows-wfp crate（GPL-2.0，闭源需自行封装）、WFP 三重门禁、sc stop 不触发重启反向验证、移除 chrome.privacy 检测表述。
+- 新增待确认：产品分发模式（开源/闭源），决定 windows-wfp 能否直接依赖。
+

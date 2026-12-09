@@ -1,6 +1,6 @@
-# HyPerNet 开发方案（需求基线 v1.2）
+# HyPerNet 开发方案（需求基线 v1.3）
 
-- 版本：v1.2（第二轮评审修订，技术栈已确认 Rust + Tauri 2）
+- 版本：v1.3（第三轮评审修订，技术栈已确认 Rust + Tauri 2）
 - 日期：2026-12-09
 - 状态：设计修订完成，待三项待确认事项收敛后进入编码
 - 项目根目录：`D:\MyProject\Rust\HyPerNet`
@@ -62,7 +62,7 @@
 
 | 文件大小 | 本项目行为 | 并行下载是否生效 |
 |---|---|---|
-| < 100 MB | 放行给浏览器下载管理器，仅做连接级调度 | 由浏览器运行时判定，本项目不假设；通过 `chrome.privacy` 或扩展检测当前实例状态并如实展示 |
+| < 100 MB | 放行给浏览器下载管理器，仅做连接级调度 | 由浏览器运行时判定，本项目不假设。v1.3 修正：`chrome.privacy` 不暴露并行下载实验标志，改为扩展侧观察 `downloads` 事件特征推断；若无法可靠推断，**仅展示实测连接数，不做启用/未启用的二元断言** |
 | ≥ 100 MB | 取消原生下载，由本项目 Range 分块引擎接管 | 本项目自己决定分块，与浏览器无关 |
 
 **产品含义**：界面不得宣称某个固定字节数以下"必然无收益"，只展示实测连接数与聚合速率。`Parallel downloading` 引导仍保留，但其价值区间由实测决定，不在文档中预设。
@@ -93,7 +93,7 @@
 - 监听 `downloads.onCreated` / `onChanged` / `onCompleted`；仅在需要传认证态时读取该 URL 的 Cookie。
 - 通过 `chrome.runtime.connectNative('com.hypernet.bridge')` 与本地桥接程序通信。
 - `allowed_origins` 精确到扩展 ID，不使用通配。
-- 提供选项页：阈值配置（默认 100 MB）、接管开关、Parallel downloading 状态检测与一键跳转引导。
+- 提供选项页：阈值配置（默认 100 MB）、接管开关、Parallel downloading 引导（一键跳转 `chrome://flags`）。**不声明并行是否生效**——`chrome.privacy` 无此 API；通过 `downloads.onCreated` 并发项数量或 `onChanged` 的 `bytesReceived` 增速特征推断，无法可靠推断时仅展示实测连接数。
 
 **理由**：HEAD 探测需要访问任意下载来源域名，声明 `<all_urls>` 会显著增加商店审核阻力与攻击面；动态申请把权限获取推迟到真实需求出现时。
 
@@ -174,16 +174,9 @@ Steam / WeGame 进程规则 ─────────────────�
 | 界面 | Fluent UI 状态面板，场景开关，诊断 |
 | Core 服务 | 高权限操作（TUN/WFP/路由/DNS），与 UI 最小权限隔离 |
 
-### 5.2 技术栈（待确认）
+### 5.2 技术栈（已确认）
 
-项目路径含 `Rust` 目录名，推断可能为 Rust 技术栈。两种候选：
-
-| 方案 | 后端 | 前端 | 优势 | 代价 |
-|---|---|---|---|---|
-| A（推荐，若确认 Rust） | Rust + Tauri 2 | React + Fluent UI | 内存占用低、性能强、Windows WebView2 原生、与路径命名一致 | Tauri 系统级 API 需自行封装 |
-| B | Go + Wails v3 | React + Fluent UI | HypoMux 已验证的路径，系统 API 生态成熟 | 与目录名 Rust 不一致 |
-
-（请在进入编码前确认采用哪一套。）
+**用户已确认采用 Rust + Tauri 2 + React/Fluent UI**。选型依据：内存安全、与 Tauri 的原生集成、Windows WebView2 支持。v1.3 修正：原"与目录名 Rust 不一致才否决 Go 方案"的理由薄弱，已移除；Go Core 路径被 HypoMux 生产项目验证的事实，转化为一条**有条件的降级路径**登记在《详细设计》§7，而非维持为并列候选。
 
 ### 5.3 工程结构（逻辑层，物理结构随技术栈确定）
 
