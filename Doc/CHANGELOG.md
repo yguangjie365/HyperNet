@@ -251,3 +251,23 @@ distinct egress IPs: 2  ·  clean: no routes or adapter left behind
 - **修复排查灾难**：`println!` 重定向到文件后缓冲不落盘（连接成功但日志为空）。运行时日志改 `eprintln!`（stderr 无缓冲），UDP 会话结束输出 `LAN=x WLAN=y` 分布统计。
 - **P0 阶段全部完成**：用户可正常上网的最低闭环成立（DNS + TCP + UDP 分流）。下一优先项：Core 托管 tun2socks 生命周期 + 故障恢复，然后调度策略与性能。
 - git 提交：76a9484（SOCKS5）/ 见下（文档）。
+
+## v4.2 P0-4 Core 托管数据面实测闭环（2026-12-09）
+
+```
+$ --tunnel-start "C:/Users/BlueSky/go/bin/tun2socks.exe"
+[OK] { "running": true, "if_index": 53, "tun2socks_pid": 14624 }
+$ curl.exe --noproxy "*" http://ip.3322.net
+223.160.134.103                ← DNS 走隧道
+$ --tunnel-stop
+[OK] { "running": false, ... }  ← 1 秒内返回（修复自死锁后）
+残留检查：无路由、无适配器
+```
+
+- **架构收敛**：新建 hypernet-proxy 库 crate（EgressPool/SOCKS5/HTTP），probe 退化为薄封装，Core 内嵌代理线程；TunnelManager 管理 tun2socks 子进程 + 网络配置。
+- **崩溃自愈**：监控线程每秒 try_wait，tun2socks 意外退出自动回滚 IP+路由（否则用户立刻断网）。
+- **RPC**：engine.tunnel.start/stop/status；CLI --tunnel-start/stop/status；Capabilities 打开 udp/proxy_entry/tun_entry。
+- **服务模式实测**：LocalSystem 下 RPC 启停数据面全链路通过；tun2socks stderr 接进 Core 日志（[tun2socks] 前缀），服务模式也有它的运行日志。
+- **两个实测 bug**：① --tunnel-start 路径参数取错索引（args 已 skip(1)，只有带参数分支受影响——带参数分支必须用带参数用例验证）；② stop() 同线程自死锁（Mutex 不可重入，状态更新没用块作用域——症状是"服务端完成了、客户端永远等不到"，靠三层日志交叉定位）。
+- **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
+- 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。

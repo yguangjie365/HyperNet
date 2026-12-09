@@ -1,8 +1,9 @@
-# HyPerNet 开发方案（需求基线 v1.8）
+# HyPerNet 开发方案（需求基线 v1.9）
 
-- 版本：v1.8（P0-0 / P0-1 / P0-2 / P0-3 全部验证通过）
+- 版本：v1.9（P0-0 ~ P0-4 全部验证通过，P0 阶段收口）
 - 日期：2026-12-09
-- 状态：**P0-3 用户态协议栈端到端打通（TUN → tun2socks → 按连接分流 → 双链路公网出口），核心架构风险全部排除；下一个阻断项是 DNS 与 UDP**
+- 状态：**P0 全阶段完成——技术验证收口，产品组件落地（Core 托管数据面、崩溃自愈、RPC 启停）。进入 P1 产品功能实现**
+- v1.9 变更：Core 托管数据面（hypernet-proxy 库 + TunnelManager + 崩溃自愈 + tunnel RPC）；DNS/UDP 经 SOCKS5 UDP ASSOCIATE 打通；记录 Mutex 自死锁等 2 个产品化 bug。
 - v1.8 变更：新增 P0-2（Wintun/IP/路由/环回防御/回滚）与 P0-3（用户态栈集成）实测结论；确立「数据面 tun2socks 独占 session + 控制面 Rust 管网络配置」的所有权分离；记录 ROW2/LUID、DAD、Dormant、pflag 等 7 个硬坑。
 - 关键依据：`Doc/P0-0_技术验证总报告.md`、`Doc/P0-1_服务基础设施验证报告.md`、`Doc/P0-2_网络闭环验证报告.md`、`Doc/P0-3_用户态协议栈集成验证报告.md`、`Doc/架构整改清单.md`、`Doc/流量捕获与转发闭环设计.md`
 - 项目根目录：`D:\MyProject\Rust\HyPerNet`
