@@ -1,0 +1,13 @@
+[package]
+name = "hypernet-probe-tun"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hypernet-probe-tun"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true

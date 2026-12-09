@@ -1,0 +1,15 @@
+[package]
+name = "hypernet-proxy-probe"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hypernet-proxy-probe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+hypernet-nics.workspace = true
+socket2.workspace = true

@@ -4,6 +4,8 @@ members = [
     "crates/hypernet-protocol",
     "crates/hypernet-nics",
     "crates/hypernet-probe-egress",
+    "crates/hypernet-probe-tun",
+    "crates/hypernet-proxy-probe",
 ]
 
 [workspace.package]
