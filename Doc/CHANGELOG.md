@@ -272,6 +272,15 @@ $ --tunnel-stop
 - **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
 - 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。
 
+## v4.10 代理 CONNECT 根因修复 + E1 系统代理（2026-12-09）
+
+- **根因**：Windows `accept` 会让新连接继承监听 socket 的非阻塞模式；监听器为 stop 快速退出被设为非阻塞，导致代理处理线程 `read_exact` 在请求尚未到达时立即返回 `WSAEWOULDBLOCK(10035)`——表现为 SOCKS5 握手成功、CONNECT 即被重置。独立 proxy-probe 使用阻塞监听器，因此一直正常。修复：`detect_and_handle` 入口强制 `set_nonblocking(false)`。
+- **代理日志接入 Core**：新增 `hypernet_proxy::set_logger`，服务模式代理日志写入 `core.log`（此前 stderr 丢失）；`panic.log` 继续保留 panic 栈。
+- **E1 代理独立模式**：新增 `engine.proxy.start/stop/status` 与 CLI `--proxy-start/--proxy-stop/--proxy-status`；只启动代理，不创建 TUN、不改路由；沿用启动预检（代理必须真实 CONNECT 成功）。
+- **系统代理（HTTPS-only）**：Tauri 命令写 HKCU Internet Settings（`https=127.0.0.1:8080`），开启前备份原值到 `%LOCALAPPDATA%\HyPerNet\sysproxy-backup.json`，关闭/应用退出/上次异常残留时还原；UI 设置页系统代理开关已接线，Core/代理停止时 5s 守卫自动还原。首版普通 HTTP 直连，避免当前仅 CONNECT 的入口破坏 HTTP 访问。
+- **预检目标**：改为 `223.5.5.5:53` / `114.114.114.114:53`（本环境实测可达），避免 `1.1.1.1:443` 不可达造成误判。
+- 验证：代理独立模式域名 CONNECT 10/10、HTTP CONNECT 成功、`--proxy-status` 正常；生产 UI `page_load` 为 `http://tauri.localhost/`；`cargo test` proxy 32 + core 5 + app 1（sysproxy 测试默认跳过）。**TUN 数据面仍未启动**。
+
 ## v4.9 TUN 安全护栏：启动预检 + 运行时看门狗 + panic 日志（2026-12-09）
 
 针对“TUN 接管后代理异常导致 TRAE CN 等 Agent 断网”的实测问题：
