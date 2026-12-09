@@ -1,0 +1,7 @@
+# 构建工具链配置
+#
+# 目标：x86_64-pc-windows-msvc（Windows 10/11 原生）。
+# 前置条件：需安装 Visual Studio 2022 Build Tools + C++ 工作负载 + Windows SDK。
+# 安装后使用 Rust 自带 lld-link 作为链接器（避开 Git Bash 的 GNU link.exe）。
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

@@ -66,3 +66,12 @@
 - v0.7 新增 §9：Core 故障状态机、NetworkTransactionManager、出口三级验证、下载任务安全边界（SSRF/路径/Cookie/配额）、文件写入再评估、CFA 调整、安全测试基线、配置管理与错误体系、调度增强、依赖方向。
 - 会话模型确定：单用户交互模型。MTU 默认改 1500，9000 为实验项。
 
+## P0-0 出口绑定探针骨架（2026-12-09）
+
+- 建立 Cargo workspace：`hypernet-protocol`（协议 SSOT 骨架）、`hypernet-nics`（网卡发现与出口绑定）、`hypernet-probe-egress`（独立验证程序）。
+- `hypernet-nics` 采用原始 Win32 FFI（`iphlpapi`/`ws2_32`）封装 `GetAdaptersAddresses`、`IP_UNICAST_IF`、`GetBestInterfaceEx`，刻意避开 windows-rs 版本 API 漂移。
+- 实现三级出口验证：L1 `getsockname` 本地地址、L2 `GetBestInterfaceEx` 路由预期、L3 远端回显源地址（配合 `serve` 回显服务）。
+- 探针设计核心：单网卡测试自动对比 Host/Network 两种字节序，用实测解决 `IP_UNICAST_IF` 参数字节序争议；提供 `list`/`serve`/`test`/`dual` 四个子命令。
+- 新增 `Doc/P0-0_出口绑定验证报告模板.md`：验证步骤、结果记录表、判定标准、失败排查路径、与 Go Core 降级路径的关联。
+- 环境阻塞：本机未安装 VS C++ Build Tools，MSVC 目标缺少系统导入库与 CRT；winget 静默安装因非管理员会话的 UAC 拦截失败（退出码 1602）。代码已完成但未能在本机编译验证，需在具备 VS 构建工具的环境执行。
+
