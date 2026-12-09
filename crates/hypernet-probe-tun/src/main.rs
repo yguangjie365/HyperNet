@@ -491,7 +491,7 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr, no_session: b
             "\n保持 {}s 期间：可启动 tun2socks 接管 TUN",
             hold_ms / 1000
         );
-        println!("  tun2socks -device wintun://{name} -proxy http://127.0.0.1:8080");
+        println!("  tun2socks --device tun://{name} --proxy http://127.0.0.1:8080");
         println!("  此时本机上网流量会经 TUN；Ctrl+C 可提前结束并回滚");
         std::thread::sleep(std::time::Duration::from_millis(hold_ms));
     }

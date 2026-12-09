@@ -95,9 +95,13 @@ if ($proxy.HasExited) {
 Ok "proxy pid=$($proxy.Id)"
 
 # ---------------- 2. tun2socks (creates adapter + owns session) ----------------
+# NOTE: tun2socks v2 registers only two device drivers: "tun" and "fd".
+# On Windows the "tun" driver delegates to wireguard-go's tun.CreateTUN, which
+# is backed by wintun.dll. So the scheme is tun://, NOT wintun://
+# (wintun:// fails with "unsupported driver: wintun").
 Say "2/6 start tun2socks (creates the adapter and owns the session)"
 $t2s = Start-Process -FilePath $Tun2socks `
-    -ArgumentList @("-device", "wintun://$TunName", "-proxy", "http://127.0.0.1:$ProxyPort", "-loglevel", "info") `
+    -ArgumentList @("--device", "tun://$TunName", "--proxy", "http://127.0.0.1:$ProxyPort", "--loglevel", "info") `
     -PassThru -WindowStyle Hidden -RedirectStandardOutput $logT2s -RedirectStandardError "$logT2s.err"
 Start-Sleep -Seconds 4
 if ($t2s.HasExited) {
