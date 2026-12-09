@@ -153,6 +153,28 @@ export function createSettings(): View {
       ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
       : '未启用 · HTTP/HTTPS 走系统代理',
   )
+
+  // 首次启动从配置文件/环境变量读取默认端口（用户手动改过则以本地值为准）
+  void (async () => {
+    try {
+      const mod = await import('@tauri-apps/api/core')
+      const cfg = await mod.invoke<{ proxy_port: number }>('engine_config')
+      if (
+        !localStorage.getItem(SYS_PROXY_PORT_KEY) &&
+        Number.isInteger(cfg.proxy_port) &&
+        cfg.proxy_port >= 1024 &&
+        cfg.proxy_port <= 65535
+      ) {
+        sysProxyPort = cfg.proxy_port
+        sysProxyPortInput.value = String(sysProxyPort)
+        sysProxyStatus.textContent = sysProxyOn
+          ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
+          : '未启用 · HTTP/HTTPS 走系统代理'
+      }
+    } catch {
+      /* 配置读取失败时保留默认 8080 */
+    }
+  })()
   const sysProxySw = switchEl(sysProxyOn, () => void toggleSysProxy())
 
   async function toggleSysProxy(): Promise<void> {

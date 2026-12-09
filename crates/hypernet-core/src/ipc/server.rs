@@ -55,7 +55,9 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     let mut handled: u64 = 0;
 
     let mut authed = false;
+    let mut auth_ok = false;
     let mut session_id = String::new();
+    let mut challenge = String::new();
 
     loop {
         if state.is_shutting_down() {
@@ -88,7 +90,16 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
         handled += 1;
 
         let response = match serde_json::from_str::<proto::Request>(&line) {
-            Ok(req) => dispatch(&req, &state, &mut authed, &mut session_id, pid, trusted),
+            Ok(req) => dispatch(
+                &req,
+                &state,
+                &mut authed,
+                &mut auth_ok,
+                &mut session_id,
+                &mut challenge,
+                pid,
+                trusted,
+            ),
             Err(e) => proto::Response::err(
                 "",
                 proto::errors::INVALID_REQUEST,
@@ -119,6 +130,23 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     ));
 }
 
+/// 生成一次性 challenge（不要求密码学随机，仅用于绑定 hello→auth）。
+fn new_challenge() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut a = RandomState::new().build_hasher();
+    let mut b = RandomState::new().build_hasher();
+    a.write_u128(now);
+    b.write_u128(now ^ 0x9e37_79b9_7f4a_7c15);
+    b.write_u32(std::process::id());
+    format!("{:016x}{:016x}", a.finish(), b.finish())
+}
+
 fn tunnel_status_result(st: &crate::tunnel::TunnelStatus) -> proto::TunnelStatusResult {
     proto::TunnelStatusResult {
         running: st.running,
@@ -143,29 +171,44 @@ fn dispatch(
     req: &proto::Request,
     state: &Arc<CoreState>,
     authed: &mut bool,
+    auth_ok: &mut bool,
     session_id: &mut String,
+    challenge: &mut String,
     pid: u32,
     trusted: bool,
 ) -> proto::Response {
     use proto::methods::*;
 
-    // 变更操作授权（复审 R7）：只读方法对所有本机用户开放，
-    // 启停数据面/修改系统路由必须来自受信目录或管理员进程。
-    if !trusted
-        && matches!(
-            req.method.as_str(),
-            TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
-        )
-    {
-        logging::warn(format!(
-            "拒绝未受信客户端的变更请求 pid={pid} method={}",
-            req.method
-        ));
-        return proto::Response::err(
-            req.id.clone(),
-            proto::errors::UNAUTHORIZED,
-            "客户端进程不在允许目录且未提权，拒绝变更操作",
-        );
+    // 变更操作授权（复审 R7 + 两阶段认证）：
+    // 1) 只读方法对所有本机交互用户开放；
+    // 2) 变更方法必须来自受信目录/管理员进程；
+    // 3) 变更方法还必须在 hello 之后完成 engine.auth 第二阶段。
+    if matches!(
+        req.method.as_str(),
+        TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
+    ) {
+        if !trusted {
+            logging::warn(format!(
+                "拒绝未受信客户端的变更请求 pid={pid} method={}",
+                req.method
+            ));
+            return proto::Response::err(
+                req.id.clone(),
+                proto::errors::UNAUTHORIZED,
+                "客户端进程不在允许目录且未提权，拒绝变更操作",
+            );
+        }
+        if !*auth_ok {
+            logging::warn(format!(
+                "拒绝未完成两阶段认证的变更请求 pid={pid} method={}",
+                req.method
+            ));
+            return proto::Response::err(
+                req.id.clone(),
+                proto::errors::NOT_AUTHENTICATED,
+                "请先完成 engine.hello + engine.auth 两阶段认证",
+            );
+        }
     }
 
     match req.method.as_str() {
@@ -199,10 +242,12 @@ fn dispatch(
             }
 
             *authed = true;
+            *auth_ok = false;
+            *challenge = new_challenge();
             let n = state.requests.load(Ordering::Acquire);
             *session_id = format!("s-{pid:x}-{n:x}");
             logging::info(format!(
-                "握手成功 session={} client={:?} version={}",
+                "握手成功（等待 auth） session={} client={:?} version={}",
                 session_id, params.client, params.client_version
             ));
 
@@ -210,10 +255,51 @@ fn dispatch(
                 protocol: proto::PROTOCOL_VERSION,
                 capabilities: proto::Capabilities::p0_baseline(),
                 session_id: session_id.clone(),
+                challenge: challenge.clone(),
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 mode: state.mode.to_string(),
             };
             proto::Response::ok(req.id.clone(), serde_json::to_value(result).unwrap_or_default())
+        }
+
+        ENGINE_AUTH => {
+            let params: proto::AuthParams = match serde_json::from_value(req.params.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_REQUEST,
+                        format!("auth 参数无效: {e}"),
+                    )
+                }
+            };
+            if session_id.is_empty() || params.session_id != *session_id {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::NOT_AUTHENTICATED,
+                    "会话 ID 不匹配，请重新 hello",
+                );
+            }
+            if params.challenge.is_empty() || params.challenge != *challenge {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::UNAUTHORIZED,
+                    "challenge 不匹配，请重新 hello",
+                );
+            }
+            *auth_ok = true;
+            logging::info(format!(
+                "两阶段认证完成 session={} pid={pid} trusted={trusted}",
+                session_id
+            ));
+            proto::Response::ok(
+                req.id.clone(),
+                serde_json::json!({
+                    "authenticated": true,
+                    "session_id": session_id,
+                    "trusted": trusted,
+                }),
+            )
         }
 
         // 除握手外的所有方法都要求已握手

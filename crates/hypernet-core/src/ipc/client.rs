@@ -25,6 +25,54 @@ fn recv(r: &mut impl BufRead) -> Result<proto::Response> {
     Ok(serde_json::from_str(line.trim())?)
 }
 
+/// 完成 hello + auth 两阶段握手，返回 hello 结果。
+fn handshake(w: &mut impl Write, r: &mut impl BufRead) -> Result<proto::HelloResult> {
+    send(
+        w,
+        &proto::Request {
+            id: "hello".into(),
+            method: proto::methods::ENGINE_HELLO.into(),
+            params: serde_json::to_value(proto::HelloParams {
+                protocol: proto::PROTOCOL_VERSION,
+                client: proto::ClientType::Ui,
+                client_version: env!("CARGO_PKG_VERSION").into(),
+            })?,
+        },
+    )?;
+    let hello = recv(r)?;
+    if let Some(e) = &hello.error {
+        return Err(anyhow!("握手失败: {} {}", e.code, e.message));
+    }
+    let result: proto::HelloResult =
+        serde_json::from_value(hello.result.ok_or_else(|| anyhow!("握手无 result"))?)?;
+
+    send(
+        w,
+        &proto::Request {
+            id: "auth".into(),
+            method: proto::methods::ENGINE_AUTH.into(),
+            params: serde_json::to_value(proto::AuthParams {
+                session_id: result.session_id.clone(),
+                challenge: result.challenge.clone(),
+            })?,
+        },
+    )?;
+    let auth = recv(r)?;
+    if let Some(e) = &auth.error {
+        return Err(anyhow!("两阶段认证失败: {} {}", e.code, e.message));
+    }
+    let ok = auth
+        .result
+        .as_ref()
+        .and_then(|v| v.get("authenticated"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        return Err(anyhow!("两阶段认证未确认"));
+    }
+    Ok(result)
+}
+
 /// 跑一遍握手 → ping → status，任一失败即报错。
 pub fn smoke_test(pipe_path: &str) -> Result<()> {
     let file = OpenOptions::new()
@@ -52,28 +100,10 @@ pub fn smoke_test(pipe_path: &str) -> Result<()> {
         other => return Err(anyhow!("未握手请求应被拒绝，实际: {other:?}")),
     }
 
-    // 2) 握手
-    send(
-        &mut writer,
-        &proto::Request {
-            id: "1".into(),
-            method: proto::methods::ENGINE_HELLO.into(),
-            params: serde_json::to_value(proto::HelloParams {
-                protocol: proto::PROTOCOL_VERSION,
-                client: proto::ClientType::Ui,
-                client_version: env!("CARGO_PKG_VERSION").into(),
-            })?,
-        },
-    )?;
-    eprintln!("[cli] 握手已发送，等待响应…");
-    let hello = recv(&mut reader)?;
-    if let Some(e) = &hello.error {
-        return Err(anyhow!("握手失败: {} {}", e.code, e.message));
-    }
-    let hello_result: proto::HelloResult =
-        serde_json::from_value(hello.result.ok_or_else(|| anyhow!("握手无 result"))?)?;
+    // 2) hello + auth 两阶段握手
+    let hello_result = handshake(&mut writer, &mut reader)?;
     println!(
-        "[OK] 握手成功 session={} protocol={} mode={} server={}",
+        "[OK] 握手+认证 session={} protocol={} mode={} server={}",
         hello_result.session_id, hello_result.protocol, hello_result.mode, hello_result.server_version
     );
 
@@ -143,23 +173,7 @@ pub fn request_shutdown(pipe_path: &str) -> Result<()> {
     let mut writer = file.try_clone()?;
     let mut reader = BufReader::new(file);
 
-    send(
-        &mut writer,
-        &proto::Request {
-            id: "1".into(),
-            method: proto::methods::ENGINE_HELLO.into(),
-            params: serde_json::to_value(proto::HelloParams {
-                protocol: proto::PROTOCOL_VERSION,
-                client: proto::ClientType::Ui,
-                client_version: env!("CARGO_PKG_VERSION").into(),
-            })?,
-        },
-    )?;
-    eprintln!("[cli] 握手已发送，等待响应…");
-    let hello = recv(&mut reader)?;
-    if let Some(e) = &hello.error {
-        return Err(anyhow!("握手失败: {} {}", e.code, e.message));
-    }
+    handshake(&mut writer, &mut reader)?;
 
     send(
         &mut writer,
@@ -189,24 +203,8 @@ fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<
     let mut writer = file.try_clone()?;
     let mut reader = BufReader::new(file);
 
-    send(
-        &mut writer,
-        &proto::Request {
-            id: "1".into(),
-            method: proto::methods::ENGINE_HELLO.into(),
-            params: serde_json::to_value(proto::HelloParams {
-                protocol: proto::PROTOCOL_VERSION,
-                client: proto::ClientType::Ui,
-                client_version: env!("CARGO_PKG_VERSION").into(),
-            })?,
-        },
-    )?;
-    eprintln!("[cli] 握手已发送，等待响应…");
-    let hello = recv(&mut reader)?;
-    if let Some(e) = &hello.error {
-        return Err(anyhow!("握手失败: {} {}", e.code, e.message));
-    }
-    eprintln!("[cli] 握手完成，发送 {method}…");
+    handshake(&mut writer, &mut reader)?;
+    eprintln!("[cli] 握手+认证完成，发送 {method}…");
 
     send(
         &mut writer,
@@ -225,7 +223,7 @@ fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<
     Ok(resp.result.unwrap_or(serde_json::Value::Null))
 }
 
-/// 默认出口 IfIndex：环境变量优先，否则动态枚举候选物理网卡（最多 3 条）。
+/// 默认出口 IfIndex：环境变量 > 配置文件 > 动态枚举候选物理网卡（最多 3 条）。
 fn default_if_indices() -> Vec<u32> {
     if let Ok(v) = std::env::var("HYPERNET_IF_INDEXES") {
         let idx: Vec<u32> = v
@@ -236,6 +234,10 @@ fn default_if_indices() -> Vec<u32> {
             return idx;
         }
     }
+    let cfg = hypernet_config::EngineConfig::load();
+    if !cfg.if_indices.is_empty() {
+        return cfg.if_indices;
+    }
     hypernet_nics::enumerate_adapters()
         .unwrap_or_default()
         .into_iter()
@@ -245,14 +247,19 @@ fn default_if_indices() -> Vec<u32> {
         .collect()
 }
 
-/// 默认测试参数：名称/地址与 P0-2/P0-3 验证一致。
+/// 默认测试参数：名称/地址/端口来自配置（文件 + 环境变量）。
 fn default_tunnel_params(tun2socks: Option<String>) -> serde_json::Value {
-    let if_indices = default_if_indices();
+    let cfg = hypernet_config::EngineConfig::load();
+    let if_indices = if cfg.if_indices.is_empty() {
+        default_if_indices()
+    } else {
+        cfg.if_indices.clone()
+    };
     serde_json::json!({
-        "tun_name": "HyPerNet",
-        "tun_ip": "10.99.0.1",
+        "tun_name": cfg.tun_name,
+        "tun_ip": cfg.tun_ip,
         "if_indices": if_indices,
-        "proxy_port": 8080,
+        "proxy_port": cfg.proxy_port,
         "tun2socks_path": tun2socks,
     })
 }

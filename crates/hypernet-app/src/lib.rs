@@ -52,7 +52,8 @@ pub fn run() {
             core_bridge::proxy_stop,
             core_bridge::system_proxy_enable,
             core_bridge::system_proxy_disable,
-            core_bridge::system_proxy_status
+            core_bridge::system_proxy_status,
+            core_bridge::engine_config
         ])
         .setup(|app| {
             use tauri::{WebviewUrl, WebviewWindowBuilder};

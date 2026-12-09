@@ -199,7 +199,9 @@ fn run_tunnel_status() -> i32 {
 }
 
 fn run_proxy_start(port: Option<&str>) -> i32 {
-    let port = port.and_then(|s| s.parse::<u16>().ok()).unwrap_or(8080);
+    let port = port
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| hypernet_config::EngineConfig::load().proxy_port);
     match ipc::client::proxy_start(proto::CORE_PIPE_PATH, port) {
         Ok(()) => 0,
         Err(e) => {

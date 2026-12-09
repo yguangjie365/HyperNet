@@ -13,6 +13,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hypernet-protocol = { path = "../hypernet-protocol" }
+hypernet-config = { path = "../hypernet-config" }
 hypernet-nics = { path = "../hypernet-nics" }
 hypernet-proxy = { path = "../hypernet-proxy" }
 

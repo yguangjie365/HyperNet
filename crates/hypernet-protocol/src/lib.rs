@@ -71,6 +71,8 @@ pub struct RequestId(pub String);
 pub mod methods {
     /// 握手：协商协议版本与能力，返回会话信息。必须是连接后的第一个请求。
     pub const ENGINE_HELLO: &str = "engine.hello";
+    /// 两阶段认证第二阶段：用 hello 返回的 challenge 完成认证。
+    pub const ENGINE_AUTH: &str = "engine.auth";
     /// 存活探测。
     pub const ENGINE_PING: &str = "engine.ping";
     /// 运行状态快照（版本、能力、链路、任务计数）。
@@ -174,9 +176,19 @@ pub struct HelloResult {
     pub capabilities: Capabilities,
     /// 服务端分配的会话 ID。
     pub session_id: String,
+    /// 两阶段认证 challenge：客户端必须在 `engine.auth` 原样回传。
+    #[serde(default)]
+    pub challenge: String,
     pub server_version: String,
     /// 服务运行模式："service" 或 "console"。
     pub mode: String,
+}
+
+/// `engine.auth` 参数（两阶段认证第二阶段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthParams {
+    pub session_id: String,
+    pub challenge: String,
 }
 
 /// `engine.tunnel.start` 参数。

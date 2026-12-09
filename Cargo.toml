@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/hypernet-protocol",
+    "crates/hypernet-config",
     "crates/hypernet-nics",
     "crates/hypernet-proxy",
     "crates/hypernet-core",

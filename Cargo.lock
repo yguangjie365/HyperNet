@@ -1387,6 +1387,7 @@ dependencies = [
 name = "hypernet-app"
 version = "0.1.0"
 dependencies = [
+ "hypernet-config",
  "hypernet-nics",
  "hypernet-protocol",
  "serde",
@@ -1396,10 +1397,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypernet-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hypernet-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hypernet-config",
  "hypernet-nics",
  "hypernet-protocol",
  "hypernet-proxy",

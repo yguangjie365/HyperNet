@@ -83,6 +83,37 @@ fn rpc_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value
     if let Some(e) = hello_resp.error {
         return Err(format!("握手失败: {} {}", e.code, e.message));
     }
+    let hello_result: proto::HelloResult = serde_json::from_value(
+        hello_resp
+            .result
+            .ok_or_else(|| "握手无 result".to_string())?,
+    )
+    .map_err(|e| format!("握手结果解析失败: {e}"))?;
+
+    // 两阶段认证：hello 发 challenge，auth 原样回传
+    let auth = proto::Request {
+        id: "rpc-auth".into(),
+        method: proto::methods::ENGINE_AUTH.into(),
+        params: serde_json::to_value(proto::AuthParams {
+            session_id: hello_result.session_id,
+            challenge: hello_result.challenge,
+        })
+        .map_err(|e| e.to_string())?,
+    };
+    send(&mut writer, &auth)?;
+    let auth_resp = recv(&mut reader)?;
+    if let Some(e) = auth_resp.error {
+        return Err(format!("两阶段认证失败: {} {}", e.code, e.message));
+    }
+    let authed = auth_resp
+        .result
+        .as_ref()
+        .and_then(|v| v.get("authenticated"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !authed {
+        return Err("两阶段认证未确认".into());
+    }
 
     let req = proto::Request {
         id: "rpc-2".into(),
@@ -184,12 +215,17 @@ pub async fn core_probe() -> CoreProbe {
 /// 显式参数仅用于控制台/开发场景；生产安装把 tun2socks.exe 放到 Core 同目录即可。
 #[tauri::command]
 pub async fn tunnel_start(tun2socks_path: Option<String>) -> TunnelRpc {
+    let cfg = hypernet_config::EngineConfig::load();
+    let if_indices = if cfg.if_indices.is_empty() {
+        tunnel_if_indices()
+    } else {
+        cfg.if_indices.clone()
+    };
     let params = serde_json::json!({
-        "tun_name": "HyPerNet",
-        "tun_ip": "10.99.0.1",
-        // 出口池：与 CLI 默认一致；产品阶段改为持久化配置
-        "if_indices": tunnel_if_indices(),
-        "proxy_port": 8080,
+        "tun_name": cfg.tun_name,
+        "tun_ip": cfg.tun_ip,
+        "if_indices": if_indices,
+        "proxy_port": cfg.proxy_port,
         "tun2socks_path": tun2socks_path,
     });
     let r = run_with_timeout(TUNNEL_START_TIMEOUT, || {
@@ -274,8 +310,14 @@ pub async fn tunnel_status() -> TunnelRpc {
 /// 仅启动内置代理（E1 系统代理模式，不建 TUN）。
 #[tauri::command]
 pub async fn proxy_start(port: u16) -> TunnelRpc {
+    let cfg = hypernet_config::EngineConfig::load();
+    let if_indices = if cfg.if_indices.is_empty() {
+        tunnel_if_indices()
+    } else {
+        cfg.if_indices.clone()
+    };
     let params = serde_json::json!({
-        "if_indices": tunnel_if_indices(),
+        "if_indices": if_indices,
         "proxy_port": port,
     });
     let r = run_with_timeout(TUNNEL_START_TIMEOUT, || {
@@ -331,4 +373,10 @@ pub fn system_proxy_disable() -> Result<(), String> {
 #[tauri::command]
 pub fn system_proxy_status() -> Result<crate::sysproxy::Status, String> {
     crate::sysproxy::status()
+}
+
+/// 查询生效配置（文件 + 环境变量），供 UI 的默认端口等使用。
+#[tauri::command]
+pub fn engine_config() -> hypernet_config::EngineConfig {
+    hypernet_config::EngineConfig::load()
 }

@@ -68,9 +68,9 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 默认 DACL：SYSTEM 与管理员完全控制，已认证用户可读写。
-/// 不授予 Everyone，也不授予匿名；远端连接另由 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝。
-pub const DEFAULT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+/// 默认 DACL：SYSTEM 与管理员完全控制，**交互登录用户**可读写。
+/// 不授予 Everyone/匿名/网络登录用户；远端连接另由 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝。
+pub const DEFAULT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
 /// 一个管道实例（服务端）。
 pub struct PipeInstance {

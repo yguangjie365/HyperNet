@@ -272,6 +272,14 @@ $ --tunnel-stop
 - **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
 - 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。
 
+## v4.13 IPC 两阶段认证 + 配置模块（2026-12-09）
+
+- **两阶段认证**：`engine.hello` 返回一次性 `challenge`；新增 `engine.auth` 校验 `session_id + challenge`，通过后变更方法才放行。仍保留受信目录/管理员校验——未受信客户端即使完成 auth 也无法变更。
+- **DACL 收紧**：管道从 `Authenticated Users` 收紧为 `Interactive Users`（SYSTEM/Administrators 完全控制，交互登录用户读写）；`PIPE_REJECT_REMOTE_CLIENTS` 保持。
+- **配置模块**：新增 `hypernet-config` crate，支持 `%ProgramData%\HyPerNet\config.json`（优先）或 `%LOCALAPPDATA%\HyPerNet\config.json`，以及 `HYPERNET_TUN_NAME` / `HYPERNET_TUN_IP` / `HYPERNET_PROXY_PORT` / `HYPERNET_IF_INDEXES` 覆盖；Core CLI、Tauri tunnel/proxy 默认值与 UI 默认端口已接入，新增 `engine_config` 命令。
+- 验证：`--ping` 握手+认证通过；未受信 PowerShell 完成 auth 后变更仍返回 `unauthorized`；受信 CLI `--proxy-start/stop` 通过；`HYPERNET_PROXY_PORT=9090` 生效；config 2 单测 + core 5 单测；生产 UI `page_load=http://tauri.localhost/`。
+- 说明：challenge 不是密码学凭据，作用是强制两阶段协议并绑定会话；授权仍依赖进程路径/管理员 + DACL。开发目录对当前用户可写，生产安装应放到 Program Files 等受保护目录。
+
 ## v4.12 出口连接快速失败（2026-12-09）
 
 - 单次出口 TCP 连接超时 8s → 3s（`egress::CONNECT_TIMEOUT`）；坏链路 3s 内失败并切换下一条，避免两条链路串行 16s 的等待。
