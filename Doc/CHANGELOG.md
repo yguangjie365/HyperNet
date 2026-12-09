@@ -139,5 +139,5 @@
 - **生命周期**：`CoreState` 持 shutdown 标志；停止时用"自连接 poke"唤醒阻塞的 `ConnectNamedPipe`，accept 循环干净退出并 join 会话线程。
 - **实测**：协议冒烟 5/5（鉴权前置、握手、ping、status、未知方法）；3 路并发各自 5/5；`--stop` 优雅退出，日志完整；`--install` 因 **`sc.exe` 被环境程序黑名单拦截**未能实测（非代码问题）。
 - **新增 `scripts/service.ps1`**：install / uninstall / start / stop / restart / status，供管理员终端一键复核。
-- 详见 `Doc/P0-1_服务基础设施验证报告.md`。git 提交：（见下）。
+- 详见 `Doc/P0-1_服务基础设施验证报告.md`。git 提交：b6886b5。
 
