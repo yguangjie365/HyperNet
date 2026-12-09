@@ -131,6 +131,14 @@ fn tunnel_status_result(st: &crate::tunnel::TunnelStatus) -> proto::TunnelStatus
     }
 }
 
+fn proxy_status_result(st: &crate::tunnel::ProxyStatus) -> proto::ProxyStatusResult {
+    proto::ProxyStatusResult {
+        running: st.running,
+        port: st.port,
+        egress: st.egress.clone(),
+    }
+}
+
 fn dispatch(
     req: &proto::Request,
     state: &Arc<CoreState>,
@@ -146,7 +154,7 @@ fn dispatch(
     if !trusted
         && matches!(
             req.method.as_str(),
-            TUNNEL_START | TUNNEL_STOP | ENGINE_SHUTDOWN
+            TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
         )
     {
         logging::warn(format!(
@@ -368,6 +376,78 @@ fn dispatch(
             proto::Response::ok(
                 req.id.clone(),
                 serde_json::to_value(tunnel_status_result(&st)).unwrap_or_default(),
+            )
+        }
+
+        PROXY_START => {
+            let params: proto::ProxyStartParams =
+                match serde_json::from_value(req.params.clone()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return proto::Response::err(
+                            req.id.clone(),
+                            proto::errors::INVALID_REQUEST,
+                            format!("proxy.start 参数无效: {e}"),
+                        )
+                    }
+                };
+            if params.if_indices.is_empty() {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_REQUEST,
+                    "if_indices 不能为空",
+                );
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                if params.if_indices.iter().any(|i| !seen.insert(*i)) {
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_REQUEST,
+                        "if_indices 存在重复项",
+                    );
+                }
+            }
+            if params.proxy_port == 0 {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_REQUEST,
+                    "proxy_port 不能为 0",
+                );
+            }
+            match state
+                .tunnel
+                .start_proxy(&params.if_indices, params.proxy_port)
+            {
+                Ok(st) => proto::Response::ok(
+                    req.id.clone(),
+                    serde_json::to_value(proxy_status_result(&st)).unwrap_or_default(),
+                ),
+                Err(e) => proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INTERNAL,
+                    format!("{e:#}"),
+                ),
+            }
+        }
+
+        PROXY_STOP => match state.tunnel.stop_proxy() {
+            Ok(st) => proto::Response::ok(
+                req.id.clone(),
+                serde_json::to_value(proxy_status_result(&st)).unwrap_or_default(),
+            ),
+            Err(e) => proto::Response::err(
+                req.id.clone(),
+                proto::errors::INTERNAL,
+                format!("{e:#}"),
+            ),
+        },
+
+        PROXY_STATUS => {
+            let st = state.tunnel.proxy_status();
+            proto::Response::ok(
+                req.id.clone(),
+                serde_json::to_value(proxy_status_result(&st)).unwrap_or_default(),
             )
         }
 

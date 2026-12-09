@@ -225,13 +225,29 @@ fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<
     Ok(resp.result.unwrap_or(serde_json::Value::Null))
 }
 
+/// 默认出口 IfIndex：环境变量优先，否则动态枚举候选物理网卡（最多 3 条）。
+fn default_if_indices() -> Vec<u32> {
+    if let Ok(v) = std::env::var("HYPERNET_IF_INDEXES") {
+        let idx: Vec<u32> = v
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        if !idx.is_empty() {
+            return idx;
+        }
+    }
+    hypernet_nics::enumerate_adapters()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.is_candidate() && !a.looks_virtual)
+        .take(3)
+        .map(|a| a.if_index)
+        .collect()
+}
+
 /// 默认测试参数：名称/地址与 P0-2/P0-3 验证一致。
 fn default_tunnel_params(tun2socks: Option<String>) -> serde_json::Value {
-    let if_indices: Vec<u32> = std::env::var("HYPERNET_IF_INDEXES")
-        .unwrap_or_else(|_| "11,14".into())
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
+    let if_indices = default_if_indices();
     serde_json::json!({
         "tun_name": "HyPerNet",
         "tun_ip": "10.99.0.1",
@@ -239,6 +255,39 @@ fn default_tunnel_params(tun2socks: Option<String>) -> serde_json::Value {
         "proxy_port": 8080,
         "tun2socks_path": tun2socks,
     })
+}
+
+/// 仅启动内置代理（E1 系统代理模式，不建 TUN、不改路由）。
+pub fn proxy_start(pipe_path: &str, port: u16) -> Result<()> {
+    let if_indices = default_if_indices();
+    if if_indices.is_empty() {
+        return Err(anyhow!("未找到候选出口网卡，请设置 HYPERNET_IF_INDEXES"));
+    }
+    let params = serde_json::json!({
+        "if_indices": if_indices,
+        "proxy_port": port,
+    });
+    let r = rpc_call(pipe_path, proto::methods::PROXY_START, params)?;
+    println!("[OK] {}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
+/// 停止内置代理。
+pub fn proxy_stop(pipe_path: &str) -> Result<()> {
+    let r = rpc_call(pipe_path, proto::methods::PROXY_STOP, serde_json::Value::Null)?;
+    println!("[OK] {}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
+/// 查询内置代理状态。
+pub fn proxy_status(pipe_path: &str) -> Result<()> {
+    let r = rpc_call(
+        pipe_path,
+        proto::methods::PROXY_STATUS,
+        serde_json::Value::Null,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
 }
 
 /// `--tunnel-start [tun2socks路径]`：启动数据面并打印状态。

@@ -84,6 +84,13 @@ pub mod methods {
     pub const TUNNEL_STOP: &str = "engine.tunnel.stop";
     /// 查询数据面状态。
     pub const TUNNEL_STATUS: &str = "engine.tunnel.status";
+
+    /// 仅启动内置代理（系统代理/E1 模式，不创建 TUN、不改路由）。
+    pub const PROXY_START: &str = "engine.proxy.start";
+    /// 停止内置代理（数据面运行中不可用）。
+    pub const PROXY_STOP: &str = "engine.proxy.stop";
+    /// 查询内置代理状态（代理独立模式与隧道模式共用）。
+    pub const PROXY_STATUS: &str = "engine.proxy.status";
 }
 
 /// 错误码常量。
@@ -189,10 +196,26 @@ pub struct TunnelStartParams {
     pub tun2socks_path: Option<String>,
 }
 
+/// `engine.proxy.start` 参数（E1 系统代理模式，不改路由）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyStartParams {
+    pub if_indices: Vec<u32>,
+    pub proxy_port: u16,
+}
+
+/// `engine.proxy.*` 结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyStatusResult {
+    pub running: bool,
+    pub port: Option<u16>,
+    /// 出口池健康快照；代理未运行时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<Vec<EgressHealthResult>>,
+}
+
 /// `engine.tunnel.status` 结果（start/stop 也返回同一结构）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TunnelStatusResult {
-    pub running: bool,
+pub struct TunnelStatusResult {    pub running: bool,
     pub tun_name: String,
     pub if_index: Option<u32>,
     pub tun2socks_pid: Option<u32>,

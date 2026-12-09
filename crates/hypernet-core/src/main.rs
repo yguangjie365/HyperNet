@@ -35,6 +35,9 @@ fn main() {
         Some("--tunnel-start") => run_tunnel_start(args.get(1).map(String::as_str)),
         Some("--tunnel-stop") => run_tunnel_stop(),
         Some("--tunnel-status") => run_tunnel_status(),
+        Some("--proxy-start") => run_proxy_start(args.get(1).map(String::as_str)),
+        Some("--proxy-stop") => run_proxy_stop(),
+        Some("--proxy-status") => run_proxy_status(),
         Some("--install") => run_install(),
         Some("--uninstall") => run_uninstall(),
         Some("--status") => run_status(),
@@ -63,6 +66,12 @@ fn print_help() {
            hypernet-core --console    前台运行（开发/调试）\n\
            hypernet-core --ping       连接管道做协议冒烟测试\n\
            hypernet-core --stop       请求控制台模式的 Core 优雅退出\n\
+           hypernet-core --tunnel-start [tun2socks] 启动 TUN 数据面\n\
+           hypernet-core --tunnel-stop  停止 TUN 数据面\n\
+           hypernet-core --tunnel-status 查询数据面状态\n\
+           hypernet-core --proxy-start [port] 仅启动内置代理（系统代理 E1，不建 TUN）\n\
+           hypernet-core --proxy-stop   停止内置代理\n\
+           hypernet-core --proxy-status 查询内置代理状态\n\
            hypernet-core --install    安装服务（需管理员，走 Service API 不用 sc.exe）\n\
            hypernet-core --uninstall  卸载服务（需管理员）\n\
            hypernet-core --status     查询服务状态\n\
@@ -184,6 +193,37 @@ fn run_tunnel_status() -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("tunnel-status 失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_proxy_start(port: Option<&str>) -> i32 {
+    let port = port.and_then(|s| s.parse::<u16>().ok()).unwrap_or(8080);
+    match ipc::client::proxy_start(proto::CORE_PIPE_PATH, port) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("proxy-start 失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_proxy_stop() -> i32 {
+    match ipc::client::proxy_stop(proto::CORE_PIPE_PATH) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("proxy-stop 失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_proxy_status() -> i32 {
+    match ipc::client::proxy_status(proto::CORE_PIPE_PATH) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("proxy-status 失败: {e:#}");
             1
         }
     }

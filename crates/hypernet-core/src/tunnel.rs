@@ -58,6 +58,14 @@ pub struct TunnelStatus {
     pub egress: Option<Vec<hypernet_protocol::EgressHealthResult>>,
 }
 
+/// 内置代理独立模式（E1 系统代理）的状态。
+#[derive(Clone)]
+pub struct ProxyStatus {
+    pub running: bool,
+    pub port: Option<u16>,
+    pub egress: Option<Vec<hypernet_protocol::EgressHealthResult>>,
+}
+
 struct ProxyHandle {
     port: u16,
     /// 创建时代理用的出口集合。重启数据面时若出口选择变了，代理必须
@@ -458,6 +466,90 @@ impl TunnelManager {
         }
     }
 
+    /// 仅启动内置代理（E1 系统代理模式）：不创建 TUN、不修改路由。
+    ///
+    /// 与 TUN 模式共用预检：代理必须真的能 CONNECT 成功才对外宣告可用，
+    /// 避免系统代理指向一个“能握手、不能转发”的端口。
+    pub fn start_proxy(&self, if_indices: &[u32], port: u16) -> Result<ProxyStatus> {
+        {
+            let g = self.inner.state.lock().unwrap();
+            if g.phase != Phase::Stopped {
+                bail!("数据面运行中，代理随数据面管理；请先停止数据面");
+            }
+        }
+        self.ensure_proxy(if_indices, port, false)?;
+        if let Err(e) = self.proxy_health_check(port) {
+            logging::warn(format!("系统代理预检失败，重建代理后重试: {e:#}"));
+            self.ensure_proxy(if_indices, port, true)
+                .context("重建内置代理失败")?;
+            if let Err(e) = self.proxy_health_check(port) {
+                self.stop_proxy_inner();
+                return Err(e.context("系统代理预检失败，拒绝启用（避免系统代理指向不可用端口）"));
+            }
+        }
+        logging::info(format!("系统代理模式已启动 127.0.0.1:{port}"));
+        Ok(self.proxy_status())
+    }
+
+    /// 停止内置代理（仅代理独立模式；数据面运行中需先停数据面）。
+    pub fn stop_proxy(&self) -> Result<ProxyStatus> {
+        {
+            let g = self.inner.state.lock().unwrap();
+            if g.phase != Phase::Stopped {
+                bail!("数据面运行中，请先停止数据面再关闭代理");
+            }
+        }
+        self.stop_proxy_inner();
+        Ok(self.proxy_status())
+    }
+
+    /// 查询内置代理状态（代理独立模式与隧道模式共用）。
+    pub fn proxy_status(&self) -> ProxyStatus {
+        let g = self.inner.state.lock().unwrap();
+        match g.proxy.as_ref() {
+            Some(p) => {
+                let busy = p.pool.scheduler().busy_snapshot();
+                let health = p.pool.scheduler().health_snapshot();
+                let egress = p
+                    .pool
+                    .adapters()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| hypernet_protocol::EgressHealthResult {
+                        if_index: a.if_index,
+                        name: a.name.clone(),
+                        ipv4: a.ipv4.map(|v| v.to_string()),
+                        busy: busy.get(i).copied().unwrap_or(0),
+                        consec_fail: health.get(i).map(|h| h.consec_fail).unwrap_or(0),
+                        cooling: health.get(i).map(|h| h.cooling).unwrap_or(false),
+                        cooldown_left_ms: health.get(i).map(|h| h.cooldown_left_ms).unwrap_or(0),
+                    })
+                    .collect();
+                ProxyStatus {
+                    running: true,
+                    port: Some(p.port),
+                    egress: Some(egress),
+                }
+            }
+            None => ProxyStatus {
+                running: false,
+                port: None,
+                egress: None,
+            },
+        }
+    }
+
+    fn stop_proxy_inner(&self) {
+        if let Some(old) = self.inner.state.lock().unwrap().proxy.take() {
+            old.accept_stop.store(true, Ordering::SeqCst);
+            old.prober_stop.store(true, Ordering::SeqCst);
+            old.weighter_stop.store(true, Ordering::SeqCst);
+            drop(old.listener);
+            std::thread::sleep(Duration::from_millis(100));
+            logging::info("系统代理模式已停止");
+        }
+    }
+
     /// 通过本地代理做一次真实 SOCKS5 CONNECT 健康检查（不经过 TUN）。
     ///
     /// 这是启动预检与运行时看门狗的共同入口：只有代理真的能把 TCP
@@ -741,14 +833,14 @@ fn add_split_routes(
     Ok(())
 }
 
-/// 代理健康检查目标：选 TCP 可达、几乎不拒绝连接的公共地址。
+/// 代理健康检查目标：选本环境实测可达的公共 DNS TCP/53。
 ///
 /// 只要任意一个目标 CONNECT 成功，就说明「本地代理 → 出口网卡」链路可用；
-/// 目标本身不要求业务语义。
+/// 目标本身不要求业务语义。`1.1.1.1:443` 在部分网络不可达，未采用。
 fn probe_targets() -> [SocketAddrV4; 2] {
     [
-        SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443),
         SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53),
+        SocketAddrV4::new(Ipv4Addr::new(114, 114, 114, 114), 53),
     ]
 }
 
