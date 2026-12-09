@@ -9,7 +9,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hypernet_bridge::{read_message, route, write_message, StubCoreClient};
+use hypernet_bridge::core_client::PipeCoreClient;
+use hypernet_bridge::{read_message, route, write_message};
 
 fn log_path() -> Option<PathBuf> {
     // 提权会话 USERPROFILE 可能为空（交接踩坑记录 #2），故保留 USERPROFILE 兜底。
@@ -49,7 +50,7 @@ fn main() {
     let stdout = io::stdout();
     let mut input = stdin.lock();
     let mut output = stdout.lock();
-    let mut client = StubCoreClient;
+    let mut client = PipeCoreClient;
 
     loop {
         match read_message(&mut input) {

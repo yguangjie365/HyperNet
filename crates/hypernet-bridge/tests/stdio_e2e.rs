@@ -36,8 +36,13 @@ fn native_host_round_trip_over_stdio() {
     stdout.read_exact(&mut body).expect("read frame body");
     let reply: serde_json::Value = serde_json::from_slice(&body).expect("parse reply");
 
-    // 骨架阶段没有接 Core，期望收到结构化拒绝而非静默或崩溃。
+    // 真实 Core 客户端：Core 未运行时应收到结构化 core_error 而非静默或崩溃。
+    // （若 Core 恰好在运行，则收到 size 成功响应，也属于合法路径。）
     assert_eq!(reply["type"], "size");
-    assert_eq!(reply["code"], "not_connected");
+    let code = reply["code"].as_str().unwrap_or("");
+    assert!(
+        code == "core_error" || reply["bytes"].is_number(),
+        "unexpected reply: {reply}"
+    );
     assert!(child.wait().expect("wait").success());
 }

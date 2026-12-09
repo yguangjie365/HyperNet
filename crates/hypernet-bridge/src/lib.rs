@@ -13,6 +13,8 @@ use std::io::{self, Read, Write};
 use hypernet_protocol::{native_messages, native_to_rpc};
 use serde_json::Value;
 
+pub mod core_client;
+
 /// Chrome Native Messaging 单帧上限：1 MiB。
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -152,6 +154,32 @@ fn downstream(msg_type: &str, result: &Value) -> Value {
     }
 }
 
+/// 当前用户的下载目录（Bridge 运行在用户会话，可直接取 USERPROFILE）。
+fn downloads_dir() -> Option<String> {
+    let home = std::env::var_os("USERPROFILE")?;
+    let dir = std::path::Path::new(&home).join("Downloads");
+    dir.to_str().map(|s| s.to_string())
+}
+
+/// 扩展侧 camelCase → Core RPC 的 snake_case 字段归一。
+///
+/// 只做字段名转换，不改值；`type` 字段保留（Core 忽略未知字段）。
+fn normalize_params(params: &mut Value) {
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    let renames = [
+        ("totalBytes", "total_bytes"),
+        ("targetDir", "target_dir"),
+        ("taskId", "task_id"),
+    ];
+    for (from, to) in renames {
+        if let Some(v) = obj.remove(from) {
+            obj.entry(to).or_insert(v);
+        }
+    }
+}
+
 /// 路由一条扩展消息。协议层错误也转换为结构化下行消息，
 /// 保证浏览器端总能收到回复，不会因桥接侧异常而挂起。
 pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
@@ -166,7 +194,25 @@ pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
         return rejection(native_messages::REJECTED, "unknown_type", msg_type);
     };
 
-    match client.call(method, incoming.clone()) {
+    // Core 的 download.start 需要落盘目录；扩展消息不带该字段，
+    // 由 Bridge（用户会话）按当前用户的 Downloads 目录补齐。
+    let params = if msg_type == native_messages::TAKE_OVER {
+        let mut p = incoming.clone();
+        if p.get("targetDir").and_then(Value::as_str).is_none() {
+            if let Some(dir) = downloads_dir() {
+                p["targetDir"] = Value::String(dir);
+            }
+        }
+        // Core 参数用 snake_case；扩展侧 camelCase 在此归一。
+        normalize_params(&mut p);
+        p
+    } else {
+        let mut p = incoming.clone();
+        normalize_params(&mut p);
+        p
+    };
+
+    match client.call(method, params) {
         Ok(result) => downstream(msg_type, &result),
         Err(e) => rejection(failure_type(msg_type), &e.code, &e.message),
     }
