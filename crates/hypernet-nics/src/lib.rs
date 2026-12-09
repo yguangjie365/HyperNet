@@ -11,6 +11,7 @@
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::AsRawSocket;
 use std::ptr;
 
 use anyhow::{bail, Context, Result};
@@ -376,7 +377,7 @@ where
 
     // L2 —— 内核路由查询（不感知 socket 绑定，仅作预期参考）。
     let mut best_if = 0u32;
-    let mut sa = SockaddrIn {
+    let sa = SockaddrIn {
         sin_family: AF_INET,
         sin_port: target.port().to_be(),
         sin_addr: u32::from(*target.ip()),

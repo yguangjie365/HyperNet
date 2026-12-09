@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddrV4, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -233,7 +233,7 @@ fn main() -> Result<()> {
                     &adapter,
                     target,
                     order,
-                    Some(|socket| read_remote_source(socket)),
+                    Some(|socket: &socket2::Socket| read_remote_source(socket)),
                 )?;
                 results.push(result);
             }
