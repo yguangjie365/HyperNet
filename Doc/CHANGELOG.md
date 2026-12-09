@@ -212,4 +212,4 @@
 - **纠正一个重要认知**：Wintun 的 `IF_OPER_STATUS` 恒为 `Dormant(5)`，即使地址已 `Preferred`、路由已生效。判断能否转发只能看 `dad_state`，不能看 `oper_status`——这条踩了两轮。
 - **新增 `probe-tun routes` 命令**：`GetIpForwardTable2` 打印路由表，无需管理员，可与 `route print -4` 对照。它是 ROW2 布局的自证手段（104 字节 + 默认路由字段断言），也是方法论转折点：先读通再写。
 - 环回防御经真实数据验证：`IP_UNICAST_IF` 的优先级高于路由表，`/1` 路由指向 TUN 时绑定物理网卡的 socket 仍直连外网。E2 入口的生死线成立。
-- 详见 `Doc/P0-2_网络闭环验证报告.md` §7「三个实测才暴露的坑」。git 提交：（见下）。
+- 详见 `Doc/P0-2_网络闭环验证报告.md` §7「三个实测才暴露的坑」。git 提交：7957294 / 813cdc8。
