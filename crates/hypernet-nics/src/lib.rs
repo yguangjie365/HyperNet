@@ -312,6 +312,18 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
 // 出口绑定与验证
 // ---------------------------------------------------------------------------
 
+/// 便捷封装：按指定出口建立一次连接并返回验证结果（不读取远端回显）。
+///
+/// 主要用途是「路由被指向 TUN 之后，绑定出口的 socket 是否仍能直连外网」——
+/// 即环回防御验证。调用方不必为泛型参数写类型标注。
+pub fn connect_via(
+    adapter: &Adapter,
+    target: SocketAddrV4,
+    byte_order: ByteOrder,
+) -> Result<BindResult> {
+    bind_and_connect::<fn(&Socket) -> Result<String>>(adapter, target, byte_order, None)
+}
+
 /// 将套接字绑定到指定网卡并发起连接，返回三级验证结果。
 ///
 /// `remote_source_reader`：若提供，连接成功后调用，返回值即"远端观察到的源地址"

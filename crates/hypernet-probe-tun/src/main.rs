@@ -328,6 +328,39 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()>
     }
     println!("✅ 路由生效，目标流量已被导向 TUN");
 
+    // 环回防御：/1 路由一旦生效，Core 自己的出站请求也会被导向 TUN（而 TUN 还没接
+    // 用户态栈），结果就是包被吞、连接挂死。P0-0 已验证 IP_UNICAST_IF 能把出口钉到
+    // 指定网卡，这里在路由真实生效的状态下再验一次——这是 E2 入口能否成立的关键。
+    let loop_target = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(223, 5, 5, 5), 443);
+    match hypernet_nics::enumerate_adapters()?
+        .into_iter()
+        .find(|a| a.if_index == baseline)
+    {
+        Some(exit) => {
+            println!(
+                "\n环回防御 : 绑定 IfIndex={baseline}（{}）直连 {loop_target}",
+                exit.name
+            );
+            match hypernet_nics::connect_via(&exit, loop_target, hypernet_nics::ByteOrder::Network) {
+                Ok(r) => {
+                    println!(
+                        "  setsockopt={} connect={} 源地址={}",
+                        if r.setsockopt_ok { "OK" } else { "FAIL" },
+                        if r.connect_ok { "OK" } else { "FAIL" },
+                        r.bound_source_ip
+                    );
+                    if r.connect_ok {
+                        println!("✅ 环回防御成立：路由指向 TUN 时，绑定出口的 socket 仍直连物理网卡");
+                    } else {
+                        println!("❌ 环回防御不成立：连接未能出网，流量疑被 TUN 吞掉");
+                    }
+                }
+                Err(e) => println!("  连接异常: {e}"),
+            }
+        }
+        None => println!("\n⚠️  未找到 IfIndex={baseline} 的网卡，跳过环回防御验证"),
+    }
+
     println!("已登记回滚动作，共 {} 步", txn.step_count());
     if hold_ms > 0 {
         println!("保持 {hold_ms}ms 后回滚…");
