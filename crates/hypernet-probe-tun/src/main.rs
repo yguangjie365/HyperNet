@@ -541,6 +541,171 @@ fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr, no_session: b
     Ok(())
 }
 
+/// P0-3：接管一个**别人创建的** Wintun 适配器，只做网络配置。
+///
+/// 为什么需要这个模式：Wintun 的 session 是独占的，且 **DAD 必须靠 session 才能完成**
+/// —— P0-2 实测：有 session 时 DAD 3.4s 通过、`oper=5(Dormant)`；`--no-session` 时
+/// `oper=0` 且 DAD 10s 卡在 Tentative（ARP 探测发不出去）。
+///
+/// 所以正确的分工是：
+/// - TUN 设备（创建 + session + 读包）→ tun2socks
+/// - 网络配置（IP + DAD + 路由 + 回滚）→ 本进程
+///
+/// 本进程完全不碰 session，因此不需要跨进程传递句柄；按适配器名找到 IfIndex，
+/// 再用 `ConvertInterfaceIndexToLuid` 换成 LUID 即可。
+fn cmd_attach(name: &str, tun_ip: std::net::Ipv4Addr, hold_ms: u64) -> Result<()> {
+    use hypernet_nics::route;
+    use hypernet_nics::route2;
+    use hypernet_nics::txn::NetworkTransaction;
+    use std::sync::atomic::Ordering;
+
+    const TARGET: std::net::Ipv4Addr = std::net::Ipv4Addr::new(8, 8, 8, 8);
+
+    println!("=== P0-3 接管 TUN：按名字定位适配器，只做网络配置 ===");
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+    }
+
+    let baseline = route::best_interface_for(TARGET)?;
+    println!("基线     : 访问 {TARGET} → IfIndex={baseline}");
+    println!("等待适配器 “{name}” 出现（tun2socks 是否已启动？）…");
+
+    let started = std::time::Instant::now();
+    let if_index = loop {
+        if let Ok(list) = hypernet_nics::enumerate_adapters() {
+            if let Some(a) = list.iter().find(|a| {
+                a.name.eq_ignore_ascii_case(name)
+                    || a.name.contains(name)
+                    || a.description.contains(name)
+            }) {
+                break a.if_index;
+            }
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            if let Ok(list) = hypernet_nics::enumerate_adapters() {
+                let mut cands: Vec<String> = list
+                    .iter()
+                    .filter(|a| {
+                        let s = format!("{} {}", a.name, a.description).to_ascii_lowercase();
+                        s.contains("wintun") || s.contains("hypernet")
+                    })
+                    .map(|a| format!("{} (if={})", a.name, a.if_index))
+                    .collect();
+                if cands.is_empty() {
+                    bail!("60s 内未找到适配器 {name}，系统里也没有 Wintun 相关适配器");
+                }
+                cands.sort();
+                bail!(
+                    "60s 内未找到 “{name}”；疑似候选: {}",
+                    cands.join(" | ")
+                );
+            }
+            bail!("60s 内未找到适配器 {name}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    println!(
+        "✅ 适配器已出现: {name}  IfIndex={if_index}（等待 {}ms）",
+        started.elapsed().as_millis()
+    );
+
+    let luid = route::if_index_to_luid(if_index).context("IfIndex 转 LUID 失败")?;
+    println!("   LUID     : 0x{luid:016x}");
+
+    let mut txn = NetworkTransaction::new();
+
+    let ctx = route::add_ipv4(if_index, tun_ip, 24)
+        .with_context(|| format!("给接口 {if_index} 配置 {tun_ip}/24 失败"))?;
+    println!("✅ IP 已配置: {tun_ip}/24");
+    txn.on_rollback("remove ipv4 address", move || {
+        println!("  [undo] 撤销 IP (ctx={ctx})");
+        let _ = route::remove_ipv4(ctx);
+    });
+
+    // 这一步是 P0-3 的关键差别：session 由 tun2socks 持有，DAD 才能完成。
+    let t_dad = std::time::Instant::now();
+    let (_, admin0, oper0) = route::if_state(if_index);
+    println!(
+        "   初始状态: admin={}({}) oper={}({})，等待 DAD…",
+        admin0,
+        route::describe_if_status(admin0),
+        oper0,
+        route::describe_if_status(oper0)
+    );
+    hypernet_nics::wait_ipv4_preferred(if_index, std::time::Duration::from_secs(15))
+        .context("等待 IPv4 完成 DAD 失败（tun2socks 的 session 是否已就绪？）")?;
+    println!(
+        "✅ IPv4 已可用（DAD 耗时 {}ms）",
+        t_dad.elapsed().as_millis()
+    );
+
+    TUN_LUID.store(luid, Ordering::SeqCst);
+    for (dest, prefix) in route::split_default_routes() {
+        let mut chosen: Option<std::net::Ipv4Addr> = None;
+        let mut last_err = String::new();
+        'try_hop: for hop in [std::net::Ipv4Addr::UNSPECIFIED, tun_ip] {
+            for attempt in 1..=4u32 {
+                match route2::add_route(luid, dest, prefix, hop, 1, route2::PROTO_NETMGMT) {
+                    Ok(()) => {
+                        println!(
+                            "✅ 路由已添加: {dest}/{prefix} via {hop} {}（第 {attempt} 次尝试）",
+                            if hop.is_unspecified() { "[on-link]" } else { "[TUN IP]" }
+                        );
+                        chosen = Some(hop);
+                        break 'try_hop;
+                    }
+                    Err(e) => {
+                        last_err = format!("{e:#}");
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                }
+            }
+        }
+        let hop = match chosen {
+            Some(h) => h,
+            None => bail!("添加路由 {dest}/{prefix} 失败: {last_err}"),
+        };
+        TUN_NEXT_HOP.store(u32::from(hop), Ordering::SeqCst);
+        txn.on_rollback("delete split route", move || {
+            println!("  [undo] 删除路由 {dest}/{prefix}");
+            let _ = route2::delete_route(luid, dest, prefix, hop, route2::PROTO_NETMGMT);
+        });
+    }
+
+    match route::best_interface_for(TARGET) {
+        Ok(after) if after == if_index => {
+            println!("\n✅ 路由生效：访问 {TARGET} → IfIndex={after}（已导向 TUN）");
+        }
+        Ok(after) => println!(
+            "\n⚠️  内核仍选 IfIndex={after}（期望 {if_index}，基线 {baseline}）"
+        ),
+        Err(e) => println!("\n⚠️  内核判定不可达: {e:#}"),
+    }
+
+    println!("已登记回滚动作，共 {} 步", txn.step_count());
+    if hold_ms > 0 {
+        println!(
+            "\n保持 {}s：tun2socks 应已接管流量，可另开终端执行 curl 验证",
+            hold_ms / 1000
+        );
+        println!("  curl --noproxy \"*\" http://ip.3322.net");
+        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    }
+
+    println!("\n回滚网络配置（适配器由 tun2socks 负责销毁）…");
+    drop(txn);
+    TUN_LUID.store(0, Ordering::SeqCst);
+    TUN_NEXT_HOP.store(0, Ordering::SeqCst);
+
+    match route::best_interface_for(TARGET) {
+        Ok(r) if r == baseline => println!("✅ 路由已回到基线 IfIndex={r}"),
+        Ok(r) => println!("⚠️  回滚后走 IfIndex={r}（基线 {baseline}），请人工确认"),
+        Err(e) => println!("⚠️  回滚后查询失败: {e:#}"),
+    }
+    println!("结论: 接管-配置-校验-回滚闭环完成（适配器生命周期归 tun2socks）");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
@@ -554,6 +719,28 @@ fn main() -> Result<()> {
             .unwrap_or("HyPerNet");
         let commit = args.iter().any(|a| a == "--commit");
         return cmd_txn(name, commit);
+    }
+
+    if cmd == "attach" {
+        let name = args
+            .iter()
+            .skip(2)
+            .find(|a| !a.starts_with("--"))
+            .map(String::as_str)
+            .unwrap_or("HyPerNet");
+        let hold_ms = args
+            .iter()
+            .position(|a| a == "--hold")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tun_ip = args
+            .iter()
+            .position(|a| a == "--ip")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            .unwrap_or_else(|| std::net::Ipv4Addr::new(10, 99, 0, 1));
+        return cmd_attach(name, tun_ip, hold_ms);
     }
 
     if cmd == "routes" {
@@ -589,6 +776,8 @@ fn main() -> Result<()> {
         eprintln!("  hypernet-probe-tun create <wintun.dll> [名称]   创建适配器（需管理员）");
         eprintln!("  hypernet-probe-tun txn    [名称] [--commit]     网络事务回滚验证（需管理员）");
         eprintln!("  hypernet-probe-tun routes                          打印 IPv4 路由表（无需管理员）");
+        eprintln!("  hypernet-probe-tun attach [名称] [--hold ms] [--ip A.B.C.D]");
+        eprintln!("                                                  接管已存在的 TUN（tun2socks 创建，需管理员）");
         eprintln!("  hypernet-probe-tun route  [名称] [--hold ms] [--ip A.B.C.D] [--no-session]");
         eprintln!("                                                  适配器+IP+/1路由+回滚闭环（需管理员）");
         eprintln!("                                                  --no-session 留给 tun2socks 独占");

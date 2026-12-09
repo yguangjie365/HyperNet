@@ -64,6 +64,7 @@ extern "system" {
     ) -> u32;
     fn DeleteIPAddress(nte_context: u32) -> u32;
     fn ConvertInterfaceLuidToIndex(luid: *const u64, if_index: *mut u32) -> u32;
+    fn ConvertInterfaceIndexToLuid(interface_index: u32, interface_luid: *mut u64) -> u32;
     fn GetBestInterfaceEx(sockaddr: *const std::ffi::c_void, best_if_index: *mut u32) -> u32;
     fn GetIfEntry(row: *mut MibIfRow) -> u32;
 }
@@ -94,6 +95,19 @@ pub fn luid_to_if_index(luid: u64) -> Result<u32> {
         bail!("ConvertInterfaceLuidToIndex 失败，Win32 {ret}");
     }
     Ok(index)
+}
+
+/// 接口索引 → LUID。
+///
+/// 用于「适配器不是我创建的」场景：P0-3 里 TUN 由 tun2socks 创建并持有 session，
+/// 控制面只能按名字找到 IfIndex，其余配置需要 LUID 时靠这个换算。
+pub fn if_index_to_luid(if_index: u32) -> Result<u64> {
+    let mut luid: u64 = 0;
+    let ret = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
+    if ret != NO_ERROR {
+        bail!("ConvertInterfaceIndexToLuid({if_index}) 失败，Win32 {ret}");
+    }
+    Ok(luid)
 }
 
 /// 给接口添加一个 IPv4 地址，返回可用于撤销的 NTE 上下文。
