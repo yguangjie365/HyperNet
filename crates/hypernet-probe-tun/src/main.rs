@@ -27,6 +27,10 @@ extern "system" {
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> Hmodule;
     fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const i8) -> FarProc;
     fn FreeLibrary(h_module: Hmodule) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
 }
 
 fn to_wide(s: &OsStr) -> Vec<u16> {
@@ -231,6 +235,143 @@ fn cmd_txn(name: &str, commit: bool) -> Result<()> {
     Ok(())
 }
 
+/// Ctrl+C 兜底：路由生效后被强行终止时 Drop 不会执行，用户会断网。
+///
+/// 这里只做一件事——删掉我们添加的两条 /1 路由（幂等，删不存在的路由不报错）。
+/// handler 里不做分配、不打日志以外的复杂操作，避免在信号上下文里出错。
+static TUN_IF_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> i32 {
+    use std::sync::atomic::Ordering;
+    let idx = TUN_IF_INDEX.load(Ordering::SeqCst);
+    if idx != 0 {
+        for (dest, prefix) in hypernet_nics::route::split_default_routes() {
+            let _ = hypernet_nics::route::delete_route(
+                dest,
+                prefix,
+                std::net::Ipv4Addr::UNSPECIFIED,
+                idx,
+            );
+        }
+        eprintln!("\n[!] 捕获到中断，已兜底删除 TUN 路由");
+    }
+    1
+}
+
+/// P0-2 网络闭环验证：适配器 → IP → /1 路由 → 校验 → 回滚。
+///
+/// 唯一会「动真格」的地方是两条 /1 路由：生效期间本机真实出站流量会被导向
+/// TUN（而 TUN 尚未接用户态栈），表现为短暂断网。因此默认立即回滚，
+/// 并注册 Ctrl+C 兜底与手动清理提示。
+fn cmd_route(name: &str, hold_ms: u64, tun_ip: std::net::Ipv4Addr) -> Result<()> {
+    use hypernet_nics::route;
+    use hypernet_nics::txn::NetworkTransaction;
+    use hypernet_nics::wintun::{self, WintunAdapter};
+    use std::sync::atomic::Ordering;
+
+    const TARGET: std::net::Ipv4Addr = std::net::Ipv4Addr::new(8, 8, 8, 8);
+
+    println!("=== P0-2 网络闭环：适配器 + IP + /1 路由 + 回滚 ===");
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+    }
+
+    let api = wintun::load_default().context("加载 wintun.dll 失败")?;
+    println!("DLL      : {}", api.path());
+
+    let baseline = route::best_interface_for(TARGET)?;
+    println!("基线     : 访问 {TARGET} → IfIndex={baseline}");
+
+    let mut txn = NetworkTransaction::new();
+
+    let adapter = WintunAdapter::create(&api, name, "HyperNet")?;
+    let luid = adapter.luid();
+    let adapter_name = adapter.name().to_string();
+    println!("✅ 适配器已创建: {adapter_name}  LUID=0x{luid:016x}");
+    txn.on_rollback("close wintun adapter", move || {
+        println!("  [undo] 关闭适配器 {adapter_name}");
+        drop(adapter);
+    });
+
+    let if_index = route::luid_to_if_index(luid).context("LUID 转接口索引失败")?;
+    TUN_IF_INDEX.store(if_index, Ordering::SeqCst);
+    println!("   接口索引 : {if_index}");
+
+    let ctx = route::add_ipv4(if_index, tun_ip, 24)
+        .with_context(|| format!("给接口 {if_index} 配置 {tun_ip}/24 失败"))?;
+    println!("✅ IP 已配置: {tun_ip}/24");
+    txn.on_rollback("remove ipv4 address", move || {
+        println!("  [undo] 撤销 IP (ctx={ctx})");
+        let _ = route::remove_ipv4(ctx);
+    });
+
+    // 接口未 Up 时加路由会返回「找不到元素」，必须先等
+    route::wait_interface_up(if_index, std::time::Duration::from_secs(8))
+        .context("等待 TUN 接口 Up 超时")?;
+    println!("✅ 接口已 Up");
+
+    for (dest, prefix) in route::split_default_routes() {
+        route::add_route(dest, prefix, std::net::Ipv4Addr::UNSPECIFIED, if_index, 1)
+            .with_context(|| format!("添加路由 {dest}/{prefix} 失败"))?;
+        println!("✅ 路由已添加: {dest}/{prefix} → IfIndex {if_index}");
+        txn.on_rollback("delete split route", move || {
+            println!("  [undo] 删除路由 {dest}/{prefix}");
+            let _ = route::delete_route(dest, prefix, std::net::Ipv4Addr::UNSPECIFIED, if_index);
+        });
+    }
+
+    // 强证据：不是查表比对，而是让内核重新做一次出口决策
+    let after = route::best_interface_for(TARGET)?;
+    println!("\n校验     : 访问 {TARGET} → IfIndex={after}（基线 {baseline}）");
+    if after != if_index {
+        bail!("路由未生效：期望 IfIndex={if_index}，实际 {after}（事务将回滚）");
+    }
+    println!("✅ 路由生效，目标流量已被导向 TUN");
+
+    println!("已登记回滚动作，共 {} 步", txn.step_count());
+    if hold_ms > 0 {
+        println!("保持 {hold_ms}ms 后回滚…");
+        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    }
+
+    println!("\n触发回滚（模拟后续步骤失败）…");
+    drop(txn);
+    TUN_IF_INDEX.store(0, Ordering::SeqCst);
+
+    let restored = route::best_interface_for(TARGET)?;
+    println!("回滚后   : 访问 {TARGET} → IfIndex={restored}（基线 {baseline}）");
+    if restored != baseline {
+        println!("⚠️  未回到基线，可能是系统中其它路由变动所致，请人工确认");
+        println!("   手动清理: route delete 0.0.0.0 mask 128.0.0.0");
+        println!("             route delete 128.0.0.0 mask 128.0.0.0");
+    } else {
+        println!("✅ 路由已回到基线，未残留");
+    }
+
+    let mut residual = true;
+    for i in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let names: Vec<String> = hypernet_nics::enumerate_adapters()?
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        if !names.iter().any(|n| n.contains(name)) {
+            residual = false;
+            println!("回滚后网卡数: {}（第 {} 次检查，残留消失）", names.len(), i + 1);
+            break;
+        }
+    }
+    if residual {
+        println!("⚠️  仍能枚举到 {name}，注销可能较慢，请确认:");
+        println!("    Get-NetAdapter | Where-Object Name -like '{name}*' | Remove-NetAdapter");
+    } else {
+        println!("✅ 适配器已注销，无残留");
+    }
+
+    println!("\n结论: 适配器/IP/路由的创建-校验-回滚闭环成立。");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
@@ -246,11 +387,35 @@ fn main() -> Result<()> {
         return cmd_txn(name, commit);
     }
 
+    if cmd == "route" {
+        let name = args
+            .iter()
+            .skip(2)
+            .find(|a| !a.starts_with("--"))
+            .map(String::as_str)
+            .unwrap_or("HyPerNet");
+        let hold_ms = args
+            .iter()
+            .position(|a| a == "--hold")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tun_ip = args
+            .iter()
+            .position(|a| a == "--ip")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            .unwrap_or_else(|| std::net::Ipv4Addr::new(10, 99, 0, 1));
+        return cmd_route(name, hold_ms, tun_ip);
+    }
+
     if args.len() < 3 {
         eprintln!("用法:");
         eprintln!("  hypernet-probe-tun probe  <wintun.dll>          加载与导出探测");
         eprintln!("  hypernet-probe-tun create <wintun.dll> [名称]   创建适配器（需管理员）");
         eprintln!("  hypernet-probe-tun txn    [名称] [--commit]     网络事务回滚验证（需管理员）");
+        eprintln!("  hypernet-probe-tun route  [名称] [--hold ms] [--ip A.B.C.D]");
+        eprintln!("                                                  适配器+IP+/1路由+回滚闭环（需管理员）");
         std::process::exit(2);
     }
     let dll = Path::new(&args[2]);
@@ -258,7 +423,7 @@ fn main() -> Result<()> {
         "probe" => cmd_probe(dll),
         "create" => cmd_create(dll, args.get(3).map(|s| s.as_str()).unwrap_or("HyPerNet Probe")),
         _ => {
-            eprintln!("未知命令: {cmd}（可用: probe / create / txn）");
+            eprintln!("未知命令: {cmd}（可用: probe / create / txn / route）");
             std::process::exit(2);
         }
     }
