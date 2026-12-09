@@ -193,6 +193,25 @@ pub struct TunnelStatusResult {
     pub tun2socks_pid: Option<u32>,
     pub proxy_port: Option<u16>,
     pub error: Option<String>,
+    /// 出口池健康快照（数据面未启动时为 null）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<Vec<EgressHealthResult>>,
+}
+
+/// 单个出口的运行状态（P1 健康管理透出）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressHealthResult {
+    pub if_index: u32,
+    pub name: String,
+    pub ipv4: Option<String>,
+    /// 活跃连接数。
+    pub busy: usize,
+    /// 连续超时失败次数。
+    pub consec_fail: u32,
+    /// 是否正在冷却（连续超时触发的退避）。
+    pub cooling: bool,
+    /// 剩余冷却毫秒数（cooling=false 时为 0）。
+    pub cooldown_left_ms: u64,
 }
 
 /// `engine.status` 结果。

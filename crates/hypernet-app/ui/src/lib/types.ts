@@ -131,6 +131,18 @@ export interface Snapshot {
       tun2socks_pid: number | null
       proxy_port: number | null
       error: string | null
+      /** 出口池健康快照（Core 内置代理运行时才有值） */
+      egress?:
+        | {
+            if_index: number
+            name: string
+            ipv4: string | null
+            busy: number
+            consec_fail: number
+            cooling: boolean
+            cooldown_left_ms: number
+          }[]
+        | null
     } | null
     /** 以下字段来自 Core 的 engine.status；未连上时为 0 */
     uptimeSeconds: number

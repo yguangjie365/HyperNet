@@ -131,6 +131,8 @@ export function createSettings(): View {
     tunnelBtn.textContent = app.snapshot.core.tunnel?.running === true ? '停止' : '启动'
   }
   const pipeTag = h('span', { class: 'tag a' }, '已连接')
+  // 出口池健康行（P1）：每出口 busy/冷却状态，由 tunnel.status 的 egress 快照驱动
+  const egressDs = h('div', { class: 'ds' }, '出口池未运行')
 
   const left = h(
     'div',
@@ -258,6 +260,11 @@ export function createSettings(): View {
         h(
           'div',
           { class: 'srow' },
+          h('div', null, h('div', { class: 'nm' }, '出口池健康'), egressDs),
+        ),
+        h(
+          'div',
+          { class: 'srow' },
           h('div', null, h('div', { class: 'nm' }, '命名管道'), h('div', { class: 'ds' }, '\\\\.\\pipe\\hypernet-core · DACL 已加固')),
           h('div', { class: 'rt' }, pipeTag),
         ),
@@ -334,6 +341,19 @@ export function createSettings(): View {
     tunnelBtn.textContent = tRunning ? '停止' : '启动'
     pipeTag.textContent = s.core.running ? '已连接' : '断开'
     pipeTag.className = 'tag ' + (s.core.running ? 'a' : '')
+    // 出口池健康（真实快照回填）
+    const eg = t?.egress
+    if (eg && eg.length > 0) {
+      egressDs.textContent = eg
+        .map((e) => {
+          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy}`
+          if (e.cooling) return `${base} · 冷却 ${Math.ceil(e.cooldown_left_ms / 1000)}s`
+          return e.consec_fail > 0 ? `${base} · 失败 ${e.consec_fail} 次` : `${base} · 正常`
+        })
+        .join('  /  ')
+    } else {
+      egressDs.textContent = '出口池未运行'
+    }
   }
 
   return { el, update }

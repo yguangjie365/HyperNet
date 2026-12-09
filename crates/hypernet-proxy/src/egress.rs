@@ -7,6 +7,7 @@
 //! 只有两层都做，在有 TUN `/1` 路由的情况下流量才会真的从物理网卡出去
 //! （否则会被路由表导向 TUN，形成环路）。
 
+use std::io::ErrorKind;
 use std::net::{SocketAddrV4, TcpStream};
 use std::time::Duration;
 
@@ -66,7 +67,9 @@ impl EgressPool {
     ///
     /// 成功返回 `(连接, BusyGuard)`：guard 在连接生命周期内维持该出口的
     /// busy 计数，转发结束离开作用域自动归还（RAII，不依赖调用方清理）。
-    /// 连接失败时不计数（不污染调度状态）。
+    ///
+    /// 健康归因（P1）：**超时**失败计入出口健康（连续超时 → 冷却退避）；
+    /// refused/reset 等错误不计——那多半是目标服务器的问题，不是链路问题。
     pub fn tcp_connect(
         &self,
         idx: usize,
@@ -79,8 +82,13 @@ impl EgressPool {
         sock.bind(&SockAddr::from(SocketAddrV4::new(src, 0)))
             .with_context(|| format!("bind 到 {src}:0 失败"))?;
         set_unicast_if(&sock, adapter.if_index, ByteOrder::Network)?;
-        sock.connect_timeout(&SockAddr::from(target), timeout)
-            .with_context(|| format!("连接 {target} 失败"))?;
+        if let Err(e) = sock.connect_timeout(&SockAddr::from(target), timeout) {
+            if e.kind() == ErrorKind::TimedOut {
+                self.scheduler.report_failure(idx);
+            }
+            return Err(e).with_context(|| format!("连接 {target} 失败"));
+        }
+        self.scheduler.report_success(idx);
         let guard = self.scheduler.guard(idx);
         Ok((sock.into(), guard))
     }

@@ -112,6 +112,7 @@ fn tunnel_status_result(st: &crate::tunnel::TunnelStatus) -> proto::TunnelStatus
         tun2socks_pid: st.tun2socks_pid,
         proxy_port: st.proxy_port,
         error: st.error.clone(),
+        egress: st.egress.clone(),
     }
 }
 

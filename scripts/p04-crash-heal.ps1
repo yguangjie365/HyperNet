@@ -9,13 +9,27 @@
 #   3. --tunnel-status 的 running 变 false 且带 error
 #   4. 再次 --tunnel-start 可以正常拉起（回滚幂等）
 
+param(
+    [string]$Root      = "D:\MyProject\Rust\HyPerNet",
+    [string]$Tun2socks = ""
+)
+
 $ErrorActionPreference = 'Continue'
 $Root = "D:\MyProject\Rust\HyPerNet"
+
+# 服务跑在 LocalSystem 下，%USERPROFILE% 指向 systemprofile，
+# 所以必须显式把用户目录里的 tun2socks 路径传给 --tunnel-start。
+if (-not $Tun2socks) { $Tun2socks = Join-Path $env:USERPROFILE "go\bin\tun2socks.exe" }
+if (-not (Test-Path $Tun2socks)) {
+    Write-Host "MISSING: $Tun2socks" -ForegroundColor Red
+    exit 2
+}
+Write-Host "tun2socks path: $Tun2socks"
 
 function Step($m) { Write-Host "`n=== $m ===" -ForegroundColor Cyan }
 
 Step "1. start data plane"
-& "$Root\target\release\hypernet-core.exe" --tunnel-start
+& "$Root\target\release\hypernet-core.exe" --tunnel-start $Tun2socks
 if ($LASTEXITCODE -ne 0) { Write-Host "tunnel-start 失败" -ForegroundColor Red; exit 1 }
 
 $pidLine = (& "$Root\target\release\hypernet-core.exe" --tunnel-status) -join ''
@@ -45,6 +59,6 @@ if (-not $leftRoute -and $st -match '"running":\s*false') {
 }
 
 Step "5. re-start (rollback must be idempotent)"
-& "$Root\target\release\hypernet-core.exe" --tunnel-start
+& "$Root\target\release\hypernet-core.exe" --tunnel-start $Tun2socks
 & "$Root\target\release\hypernet-core.exe" --tunnel-stop
 Write-Host "`ndone"

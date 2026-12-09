@@ -48,10 +48,14 @@ pub struct TunnelStatus {
     pub tun2socks_pid: Option<u32>,
     pub proxy_port: Option<u16>,
     pub error: Option<String>,
+    /// 出口池健康快照；数据面从未启动时为 None。
+    pub egress: Option<Vec<hypernet_protocol::EgressHealthResult>>,
 }
 
 struct ProxyHandle {
     port: u16,
+    /// 保留引用：status 快照要透出各出口的 busy/健康状态。
+    pool: std::sync::Arc<EgressPool>,
 }
 
 #[derive(PartialEq)]
@@ -267,6 +271,24 @@ impl TunnelManager {
 
     pub fn status(&self) -> TunnelStatus {
         let g = self.inner.state.lock().unwrap();
+        let egress = g.proxy.as_ref().map(|p| {
+            let busy = p.pool.scheduler().busy_snapshot();
+            let health = p.pool.scheduler().health_snapshot();
+            p.pool
+                .adapters()
+                .iter()
+                .enumerate()
+                .map(|(i, a)| hypernet_protocol::EgressHealthResult {
+                    if_index: a.if_index,
+                    name: a.name.clone(),
+                    ipv4: a.ipv4.map(|v| v.to_string()),
+                    busy: busy.get(i).copied().unwrap_or(0),
+                    consec_fail: health.get(i).map(|h| h.consec_fail).unwrap_or(0),
+                    cooling: health.get(i).map(|h| h.cooling).unwrap_or(false),
+                    cooldown_left_ms: health.get(i).map(|h| h.cooldown_left_ms).unwrap_or(0),
+                })
+                .collect()
+        });
         TunnelStatus {
             running: g.phase == Phase::Running,
             tun_name: g.tun_name.clone(),
@@ -274,6 +296,7 @@ impl TunnelManager {
             tun2socks_pid: g.tun2socks_pid,
             proxy_port: g.proxy.as_ref().map(|p| p.port),
             error: g.error.clone(),
+            egress,
         }
     }
 
@@ -296,11 +319,12 @@ impl TunnelManager {
         let pool = Arc::new(EgressPool::new(if_indices)?);
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
             .with_context(|| format!("代理监听 127.0.0.1:{port} 失败"))?;
+        let pool_for_threads = pool.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
                     Ok(c) => {
-                        let pool = pool.clone();
+                        let pool = pool_for_threads.clone();
                         std::thread::spawn(move || hypernet_proxy::detect_and_handle(c, pool));
                     }
                     Err(e) => logging::warn(format!("代理 accept 失败: {e}")),
@@ -309,7 +333,10 @@ impl TunnelManager {
         });
         logging::info(format!("内置代理已监听 127.0.0.1:{port}"));
         let mut g = self.inner.state.lock().unwrap();
-        g.proxy = Some(ProxyHandle { port });
+        g.proxy = Some(ProxyHandle {
+            port,
+            pool: pool.clone(),
+        });
         Ok(())
     }
 }

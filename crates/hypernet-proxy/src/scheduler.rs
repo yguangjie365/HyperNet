@@ -21,6 +21,15 @@
 //!
 //! 未实现（后续阶段）：滑动窗口容量估计、探索性分配、低置信度状态机。
 
+use std::time::{Duration, Instant};
+
+/// 连续超时失败达到该次数，出口进入冷却。
+const FAIL_THRESHOLD: u32 = 2;
+/// 冷却时长基数：第 n 次连续失败（n >= 阈值）冷却 base * 2^(n-阈值)。
+const DEFAULT_COOLDOWN_BASE: Duration = Duration::from_secs(2);
+/// 冷却封顶，防止长期坏链路退避到不可用的时长。
+const DEFAULT_COOLDOWN_MAX: Duration = Duration::from_secs(30);
+
 /// 单个出口的调度状态。
 #[derive(Debug)]
 struct EgressSlot {
@@ -30,12 +39,28 @@ struct EgressSlot {
     /// 活跃连接数（TCP 由 BusyGuard 维护；UDP 不计——DNS/QUIC 短会话，
     /// 会话级偏置意义有限，留给会话聚合阶段）。
     busy: usize,
+    /// 连续超时失败计数（P1 健康管理）。成功一次即清零。
+    consec_fail: u32,
+    /// 冷却截止时刻；None = 健康。冷却中的出口被 pick 排除。
+    cooldown_until: Option<Instant>,
+}
+
+/// 单个出口的健康快照（状态透出给 UI）。
+#[derive(Debug, Clone)]
+pub struct EgressHealth {
+    pub consec_fail: u32,
+    /// 是否正在冷却中。
+    pub cooling: bool,
+    /// 剩余冷却毫秒数（cooling=false 时为 0）。
+    pub cooldown_left_ms: u64,
 }
 
 pub struct Scheduler {
-    /// 状态（current/busy/weight）统一由这把锁保护：pick 是微秒级操作，
+    /// 状态（current/busy/weight/健康）统一由这把锁保护：pick 是微秒级操作，
     /// 不会影响转发吞吐（转发在锁外）。
     slots: std::sync::Mutex<Vec<EgressSlot>>,
+    cooldown_base: Duration,
+    cooldown_max: Duration,
 }
 
 impl Scheduler {
@@ -45,16 +70,25 @@ impl Scheduler {
 
     /// 按给定权重创建。权重 <= 0 视为 1（防御配置错误）。
     pub fn with_weights(weights: Vec<f64>) -> Self {
+        Self::with_backoff(weights, DEFAULT_COOLDOWN_BASE, DEFAULT_COOLDOWN_MAX)
+    }
+
+    /// 测试/调参用：自定义冷却退避参数。
+    pub fn with_backoff(weights: Vec<f64>, base: Duration, max: Duration) -> Self {
         let slots = weights
             .into_iter()
             .map(|w| EgressSlot {
                 weight: if w <= 0.0 { 1.0 } else { w },
                 current: 0.0,
                 busy: 0,
+                consec_fail: 0,
+                cooldown_until: None,
             })
             .collect();
         Self {
             slots: std::sync::Mutex::new(slots),
+            cooldown_base: base,
+            cooldown_max: max,
         }
     }
 
@@ -65,7 +99,8 @@ impl Scheduler {
     /// 2. **忙碌出口（busy > 0）排除出候选**，其配额转移给空闲者——
     ///    语义是"饱和抑制"，比除法公式可预测（除法会让被抑制者
     ///    的累积值无界增长、最终压过抑制）；
-    /// 3. 全员忙碌则全员参与（总得选一个）。
+    /// 3. **冷却中的出口（连续超时未恢复）同样排除**（P1 健康管理）；
+    /// 4. 候选为空（全员忙碌或全员冷却）则全员参与（总得选一个）。
     pub fn pick(&self) -> usize {
         let mut slots = self.slots.lock().unwrap();
         let total: f64 = slots.iter().map(|s| s.weight).sum();
@@ -74,12 +109,25 @@ impl Scheduler {
             s.current += s.weight;
         }
 
-        let idle: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].busy == 0).collect();
-        let candidates: Vec<usize> = if idle.is_empty() {
-            (0..slots.len()).collect()
-        } else {
-            idle
-        };
+        // 冷却到期的出口就地恢复（惰性检查，省一个定时器线程）
+        let now = Instant::now();
+        for s in slots.iter_mut() {
+            if let Some(t) = s.cooldown_until {
+                if t <= now {
+                    s.cooldown_until = None;
+                }
+            }
+        }
+
+        let mut candidates: Vec<usize> = Vec::new();
+        for (i, s) in slots.iter().enumerate() {
+            if s.busy == 0 && s.cooldown_until.is_none() {
+                candidates.push(i);
+            }
+        }
+        if candidates.is_empty() {
+            candidates = (0..slots.len()).collect();
+        }
 
         let mut best = candidates[0];
         let mut best_score = f64::NEG_INFINITY;
@@ -117,6 +165,52 @@ impl Scheduler {
 
     pub fn weights(&self) -> Vec<f64> {
         self.slots.lock().unwrap().iter().map(|s| s.weight).collect()
+    }
+
+    /// 报告一次**超时类**连接失败（出口健康输入）。
+    ///
+    /// 注意归因边界：只有超时才调用这里。ConnectionRefused / Reset 多半是
+    /// 目标服务器的问题，与出口链路无关——拿它冷却好出口会误伤。
+    /// 连续失败达到阈值后按指数退避进入冷却：base * 2^(n-阈值)，封顶 max。
+    pub fn report_failure(&self, idx: usize) {
+        let mut slots = self.slots.lock().unwrap();
+        let s = &mut slots[idx];
+        s.consec_fail = s.consec_fail.saturating_add(1);
+        if s.consec_fail >= FAIL_THRESHOLD {
+            let exp = (s.consec_fail - FAIL_THRESHOLD).min(5);
+            let d = self.cooldown_base * (1u32 << exp);
+            s.cooldown_until = Some(Instant::now() + d.min(self.cooldown_max));
+        }
+    }
+
+    /// 报告一次连接成功：失败计数清零、冷却解除。
+    pub fn report_success(&self, idx: usize) {
+        let mut slots = self.slots.lock().unwrap();
+        let s = &mut slots[idx];
+        s.consec_fail = 0;
+        s.cooldown_until = None;
+    }
+
+    /// 健康快照（状态透出给 UI）。
+    pub fn health_snapshot(&self) -> Vec<EgressHealth> {
+        let now = Instant::now();
+        self.slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| match s.cooldown_until {
+                Some(t) if t > now => EgressHealth {
+                    consec_fail: s.consec_fail,
+                    cooling: true,
+                    cooldown_left_ms: (t - now).as_millis() as u64,
+                },
+                _ => EgressHealth {
+                    consec_fail: s.consec_fail,
+                    cooling: false,
+                    cooldown_left_ms: 0,
+                },
+            })
+            .collect()
     }
 }
 
@@ -242,5 +336,98 @@ mod tests {
         s.set_weight(1, 1.0);
         let c = distribution(&s, 2, 40);
         assert_eq!(c, vec![30, 10], "运行时改权重应生效");
+    }
+
+    // ---------- P1 健康冷却 ----------
+
+    fn backoff_scheduler() -> Scheduler {
+        // 测试用超短退避：base=10ms, max=80ms
+        Scheduler::with_backoff(vec![1.0, 1.0], Duration::from_millis(10), Duration::from_millis(80))
+    }
+
+    #[test]
+    fn failure_below_threshold_does_not_cooldown() {
+        let s = backoff_scheduler();
+        s.report_failure(0); // 只 1 次，未达阈值 2
+        let c = distribution(&s, 2, 10);
+        assert_eq!(c, vec![5, 5], "未达阈值的失败不应触发冷却");
+        assert!(!s.health_snapshot()[0].cooling);
+    }
+
+    #[test]
+    fn consecutive_failures_cooldown_the_egress() {
+        let s = backoff_scheduler();
+        s.report_failure(0);
+        s.report_failure(0); // 达阈值 → 冷却 10ms
+        assert!(s.health_snapshot()[0].cooling);
+        let c = distribution(&s, 2, 10);
+        assert_eq!(c, vec![0, 10], "冷却中的出口应被 pick 排除");
+    }
+
+    #[test]
+    fn cooldown_expires_and_distribution_resumes() {
+        let s = backoff_scheduler();
+        s.report_failure(0);
+        s.report_failure(0);
+        std::thread::sleep(Duration::from_millis(15)); // 冷却 10ms 到期
+        let c = distribution(&s, 2, 10);
+        assert_eq!(c, vec![5, 5], "冷却到期后应恢复参与调度");
+        assert!(!s.health_snapshot()[0].cooling);
+    }
+
+    #[test]
+    fn backoff_doubles_per_extra_failure() {
+        let s = backoff_scheduler(); // base=10ms, max=80ms
+        s.report_failure(0);
+        s.report_failure(0);
+        let h1 = s.health_snapshot()[0].clone();
+        assert!(h1.cooling && h1.cooldown_left_ms <= 10, "首次冷却 = base");
+        s.report_failure(0);
+        let h2 = s.health_snapshot()[0].clone();
+        assert!(h2.cooling && h2.cooldown_left_ms > 10 && h2.cooldown_left_ms <= 20, "第二次应翻倍到 ~20ms");
+        s.report_failure(0);
+        let h3 = s.health_snapshot()[0].clone();
+        assert!(h3.cooling && h3.cooldown_left_ms > 20 && h3.cooldown_left_ms <= 40, "第三次应到 ~40ms");
+    }
+
+    #[test]
+    fn backoff_capped_at_max() {
+        let s = backoff_scheduler(); // max=80ms
+        for _ in 0..20 {
+            s.report_failure(0);
+        }
+        let h = s.health_snapshot()[0].clone();
+        assert!(h.cooldown_left_ms <= 80, "退避必须封顶在 max");
+    }
+
+    #[test]
+    fn success_resets_failure_count() {
+        let s = backoff_scheduler();
+        s.report_failure(0);
+        s.report_success(0);
+        s.report_failure(0); // 计数已清零，现在只有 1 次
+        let c = distribution(&s, 2, 10);
+        assert_eq!(c, vec![5, 5], "成功后失败计数应清零");
+    }
+
+    #[test]
+    fn success_lifts_active_cooldown() {
+        let s = backoff_scheduler();
+        s.report_failure(0);
+        s.report_failure(0); // 冷却中
+        s.report_success(0); // 主动恢复（如手动探测成功）
+        let c = distribution(&s, 2, 10);
+        assert_eq!(c, vec![5, 5], "成功应立即解除冷却");
+    }
+
+    #[test]
+    fn all_cooled_down_falls_back_to_everyone() {
+        let s = backoff_scheduler();
+        s.report_failure(0);
+        s.report_failure(0);
+        s.report_failure(1);
+        s.report_failure(1);
+        let idx = s.pick(); // 候选为空也不能 panic
+        assert!(idx == 0 || idx == 1);
     }
 }
