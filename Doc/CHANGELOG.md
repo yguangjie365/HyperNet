@@ -272,6 +272,16 @@ $ --tunnel-stop
 - **P0 全阶段（P0-0~P0-4）完成**。进入 P1 产品功能实现。
 - 详见 `Doc/P0-4_Core托管数据面验证报告.md`。git 提交：9f68d18 / 8d560e0 / c011197 / b52dcbd / e3b0e73 /（本次文档）。
 
+## v4.4 出口健康冷却 + 状态透出（自主执行，2026-12-09）
+
+用户离线期间自主推进，P1 调度器优化第一块：
+
+- **健康冷却**（`scheduler.rs`，单测 12→20）：TCP 连接**超时**失败计入出口健康（refused/reset 归因为目标侧问题，不计——避免冷却好出口），连续 2 次超时进入指数退避冷却（base 2s，2 倍增长，30s 封顶）；连接成功清零并立即解除冷却；`pick` 排除冷却中出口，候选为空回退全员；冷却到期惰性检查（免定时器线程）。测试经 `with_backoff` 注入超短退避（10ms/80ms）覆盖阈值/翻倍/封顶/到期恢复/成功清零/全员冷却回退。
+- **状态透出全链路**：`tcp_connect` 挂钩 report_success/failure → `TunnelStatus.egress` 快照（`ProxyHandle` 保留 pool 引用）→ `protocol::EgressHealthResult`（if_index/name/ipv4/busy/consec_fail/cooling/cooldown_left_ms）→ UI 设置页新增「出口池健康」行（活跃数 / 失败次数 / 冷却剩余秒）。
+- **p04 脚本修复**：补 `param()` 并显式传 tun2socks 路径给 `--tunnel-start`——服务跑在 LocalSystem 下 `%USERPROFILE%` 指向 systemprofile，不传路径必然找不到（与 P0-4 实测结论一致）。UI 侧无此问题（用户态进程自己解析路径再传字符串）。
+- 验证：`cargo test --release` 全过（proxy 20 passed）、workspace release 构建通过、UI `tsc + vite build` 通过。git 提交 f403a23。
+- 待用户实测：`scripts/p04-crash-heal.ps1`（管理员：kill tun2socks → watcher 回滚 → 重启幂等）。
+
 ## v4.3 调度器 + UI 数据面控制（自主执行，2026-12-09）
 
 用户离线期间自主推进：
