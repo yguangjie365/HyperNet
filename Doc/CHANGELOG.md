@@ -403,3 +403,20 @@ P1 剩余核心项一次做完，单测 20→28：
 - **同日修复（实机·注册表结构）**：根因是注册脚本把 `com.hypernet.bridge` 写成 `NativeMessagingHosts` 父键下的**命名值**，而 Chrome/Edge 要求它是**同名子键**、manifest 路径写入该子键**默认值**。修正脚本：清理误写命名值 + `Ensure-RegistryKey` 建子键 + `Set-ItemProperty '(default)'`。重跑后两处结构与已存在的 `com.quark.hostclient` 一致。提交 e769200。
 - **教训**：Native Messaging 注册的正确结构是 `NativeMessagingHosts\<host>\(default)=manifest路径`，不是父键下的命名值；排障时可对照机器上已有的第三方 host 注册项。
 - git 提交：51196be / 653a892 / aecb87e / f4affc8 / ce660f1 / 708ad40 / 7dee27c / e769200。
+
+## v4.16 P2 下载接管闭环 —— Core/Bridge/引擎接入（2026-12-10 凌晨）
+
+> 决策：开发期 Core 用 console 模式（天然授信 debug 目录 Bridge）；生产授信留 P3。Range 请求先直连，不接出口绑定。
+
+- **协议**：`Capabilities::download_takeover` 打开（784b201）。
+- **下载引擎**（`hypernet-downloader`）：curl.exe 直连传输层（HTTPS Schannel，`--noproxy '*'` 绕开 WorkBuddy 注入的 HTTP_PROXY，`--ssl-no-revoke` 规避离线 CRL）；HEAD 探测（重定向/Content-Length/Accept-Ranges/ETag）；Range 分块并发 + 工作窃取雏形；`.hypernet.part` 预分配 + 按偏移写盘 + 原子重命名 + 旁车元数据；Range 限速自动降级单流。提交 91fb7b4 / f6a0a7f / 6c3a1f2。
+- **Core**：`CoreState.downloads: DownloadManager`；`dispatch` 新增 `download.probe/start/status/cancel`，纳入两阶段认证 + 受信判定；下载任务结果异步日志。未碰调度器与隧道生命周期。提交 3f2c882。
+- **Bridge**：`PipeCoreClient` 替换 Stub——每次消息独立连接 + hello/auth + 目标 RPC；camelCase→snake_case 参数归一；Bridge 自动补 `targetDir`（`%USERPROFILE%\Downloads`）。提交 43271c7。
+- **三个实测才暴露的关键 bug**（均已单测锁定）：
+  1. curl 继承 `HTTP_PROXY=http://127.0.0.1:57122` 导致 CONNECT 超时（P0-3 同类坑）——`--noproxy '*'` 强制直连。
+  2. **多线程 `File::try_clone()` 在 Windows 共享文件偏移**，各块 seek 相互覆盖导致写错位置、文件变成 2 倍大小——改为每线程独立 `OpenOptions::open()`。
+  3. voidtools 对 Range 限速至 ~14KB/s 且 HEAD 反复请求后封 IP——单块 30s 超时 + 字节数校验，自动降级单流。
+- **确定性验证**：新增本地可控 HTTP 夹具 `crates/hypernet-downloader/tests/engine_e2e.rs`（HEAD/Range/GET），2 项 E2E 通过：HEAD 正确解析 3MiB+123 与 ETag；完整下载写盘字节与内容**逐字节一致**。外部站点测试标记 `#[ignore]`（依赖 Core + 外网，易被站点限流）。
+- **实机状态**：Core console 模式运行（PID 见运行日志），`--ping` 5/5 通过；Bridge→Core `probeSize` 返回真实 `bytes=3071656, supportsRange=true`；`takeOver` 返回 `accepted taskId=dl-0`。voidtools 因测试流量封禁本机 IP，最终浏览器端到端改用 python.org 等稳定源待用户验证。
+- **遗留**：出口绑定（EgressBinder）未接，Range 请求为直连，多网卡聚合暂不生效；生产模式 Core 服务的 Bridge 授信（`HYPERNET_TRUSTED_CLIENT_DIRS` 或同目录部署）留 P3。
+- git 提交：784b201 / 91fb7b4 / afbb089 / 3f2c882 / 94d185a / 43271c7 / 66558bf / f6a0a7f / 6c3a1f2。
