@@ -71,7 +71,15 @@ class AppState {
    * 这样 AppState 不直接依赖 Tauri API。
    */
   startCorePolling(probe: () => Promise<CoreStatusProbe>, intervalMs = 5000): void {
+    // N-21：单飞 + 代次。Core 响应慢于轮询周期时，旧响应可能在新响应之后
+    // 才返回并覆盖新状态；这里跳过重叠轮询，并用代次丢弃过期结果。
+    let inFlight = false
+    let generation = 0
+    let applied = 0
     const tick = async (): Promise<void> => {
+      if (inFlight) return
+      inFlight = true
+      const myGen = ++generation
       let result: CoreStatusProbe
       try {
         result = await probe()
@@ -80,7 +88,12 @@ class AppState {
           running: false,
           error: e instanceof Error ? e.message : String(e),
         }
+      } finally {
+        inFlight = false
       }
+      // 只应用最新一代结果；旧响应直接丢弃，避免倒序覆盖。
+      if (myGen < applied) return
+      applied = myGen
       this.source.applyCoreStatus(result)
       await this.guardSystemProxy(result)
     }

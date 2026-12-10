@@ -42,6 +42,11 @@ pub fn start_dispatcher() -> Result<()> {
 fn run_service() -> Result<()> {
     logging::init(true).ok();
     logging::info("Core 服务启动中");
+    // N-26：配置解析错误写入正式日志（服务模式 stderr 不可见）。
+    let _ = hypernet_config::EngineConfig::load();
+    if let Some(e) = hypernet_config::take_last_error() {
+        logging::warn(e);
+    }
 
     let state = Arc::new(CoreState::new("service"));
 

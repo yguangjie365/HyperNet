@@ -69,24 +69,24 @@ impl CoreState {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let token = format!("h-{nanos}-{}", self.requests.fetch_add(1, Ordering::AcqRel));
-        if let Ok(mut map) = self.handoffs.lock() {
-            map.retain(|_, h| h.created.elapsed() < HANDOFF_TTL);
-            map.insert(
-                token.clone(),
-                Handoff {
-                    url: url.to_string(),
-                    created: Instant::now(),
-                },
-            );
-        }
+        // N-24：锁中毒时用 `into_inner()` 恢复，避免"发放了令牌却没登记"——
+        // 那会让后续 consume 必然失败，表现为随机的 handoff_expired。
+        let mut map = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, h| h.created.elapsed() < HANDOFF_TTL);
+        map.insert(
+            token.clone(),
+            Handoff {
+                url: url.to_string(),
+                created: Instant::now(),
+            },
+        );
         token
     }
 
     /// 校验并消费令牌；URL 不一致或过期一律拒绝。
     pub fn consume_handoff(&self, token: &str, url: &str) -> bool {
-        let Ok(mut map) = self.handoffs.lock() else {
-            return false;
-        };
+        // N-24：锁中毒不直接拒绝（那会永久失效），恢复内层数据继续判定。
+        let mut map = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, h| h.created.elapsed() < HANDOFF_TTL);
         map.remove(token).is_some_and(|h| h.url == url)
     }

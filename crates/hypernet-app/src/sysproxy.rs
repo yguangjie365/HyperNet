@@ -272,6 +272,21 @@ pub fn enable(port: u16) -> Result<(), String> {
 
 /// 还原系统代理：有备份则恢复原值，否则关闭 ProxyEnable。
 pub fn disable() -> Result<(), String> {
+    // N-28：只有当前系统代理仍指向本应用（127.0.0.1）时才还原。
+    // 否则用户可能在运行期间手动改成了自己的代理，退出时不应覆盖。
+    if let Ok(st) = status() {
+        let ours = st
+            .server
+            .as_deref()
+            .map(|s| s.contains("127.0.0.1"))
+            .unwrap_or(false);
+        if !st.enabled || !ours {
+            // 已不是本应用设置的代理：只清理备份，不动用户设置。
+            let _ = std::fs::remove_file(backup_path());
+            return Ok(());
+        }
+    }
+
     let Some(backup) = read_backup() else {
         let h = open_key(KEY_READ | KEY_WRITE)?;
         let result = set_dword(h, "ProxyEnable", 0);

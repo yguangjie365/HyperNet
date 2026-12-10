@@ -182,6 +182,12 @@ impl DownloadTask {
     }
 }
 
+/// 任务表上限（N-23）：长生命周期服务反复创建任务时防止内存线性增长，
+/// 也避免 `download.list` 响应超过协议 64 KiB 帧上限。
+const MAX_TRACKED_TASKS: usize = 100;
+/// 幂等表上限（N-23）：按启动时间淘汰最旧项。
+const MAX_IDEMPOTENCY_ENTRIES: usize = 200;
+
 /// 任务管理器：Core 持有其 Arc，通过 RPC 创建/查询/取消任务。
 #[derive(Debug, Default)]
 pub struct DownloadManager {
@@ -290,12 +296,42 @@ impl DownloadManager {
         // 后台线程自行运行至结束；查询方通过 Arc 共享状态读取进度。
         // JoinHandle 被丢弃即detached，任务生命周期由 Core 进程统一管控。
         drop(handle);
-        self.tasks.lock().expect("tasks lock").push(Arc::clone(&task_for_thread));
+        // N-23：任务表有上限，只淘汰终态任务，进行中的永远保留。
+        {
+            let mut tasks = self.tasks.lock().expect("tasks lock");
+            tasks.push(Arc::clone(&task_for_thread));
+            if tasks.len() > MAX_TRACKED_TASKS {
+                let mut excess = tasks.len() - MAX_TRACKED_TASKS;
+                tasks.retain(|t| {
+                    if excess == 0 {
+                        return true;
+                    }
+                    let terminal = matches!(
+                        t.status().state,
+                        TaskState::Completed | TaskState::Failed | TaskState::Canceled
+                    );
+                    if terminal {
+                        excess -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
         if let Some(key) = request_id.filter(|s| !s.trim().is_empty()) {
-            self.by_request
-                .lock()
-                .expect("by_request lock")
-                .insert(key.to_string(), Arc::clone(&task));
+            // N-23：幂等表同样有上限，按启动时间淘汰最旧项。
+            let mut m = self.by_request.lock().expect("by_request lock");
+            m.insert(key.to_string(), Arc::clone(&task));
+            if m.len() > MAX_IDEMPOTENCY_ENTRIES {
+                let mut entries: Vec<(String, Instant)> =
+                    m.iter().map(|(k, v)| (k.clone(), v.started)).collect();
+                entries.sort_by_key(|(_, t)| *t);
+                let remove_n = m.len() - MAX_IDEMPOTENCY_ENTRIES;
+                for (k, _) in entries.into_iter().take(remove_n) {
+                    m.remove(&k);
+                }
+            }
         }
         Ok(task)
     }

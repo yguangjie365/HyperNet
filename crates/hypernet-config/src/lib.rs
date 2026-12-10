@@ -10,8 +10,20 @@
 //! 文件可用部分字段（`#[serde(default)]`），缺省字段回落默认值。
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+/// 最近一次配置加载错误（N-26）。
+///
+/// 服务模式下 stderr 通常不可见，仅 `eprintln!` 会让配置损坏静默回落默认值。
+/// 这里留存错误，供 Core 启动时写入正式日志。
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// 取走最近一次配置加载错误。
+pub fn take_last_error() -> Option<String> {
+    LAST_ERROR.lock().ok().and_then(|mut g| g.take())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,7 +76,14 @@ impl EngineConfig {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 match serde_json::from_str::<EngineConfig>(&text) {
                     Ok(file_cfg) => cfg = file_cfg,
-                    Err(e) => eprintln!("[config] 解析 {} 失败，使用默认值: {e}", path.display()),
+                    Err(e) => {
+                        let msg = format!("[config] 解析 {} 失败，使用默认值: {e}", path.display());
+                        eprintln!("{msg}");
+                        // N-26：留存错误，Core 启动时写入正式日志。
+                        if let Ok(mut g) = LAST_ERROR.lock() {
+                            *g = Some(msg);
+                        }
+                    }
                 }
             }
         }

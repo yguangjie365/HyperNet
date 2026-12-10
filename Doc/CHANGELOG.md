@@ -604,3 +604,16 @@ P1 剩余核心项一次做完，单测 20→28：
 - **N-18（出口重试与冷却）**：`Scheduler` 新增 `pick_excluding`（排除已试出口，排除为空回退全部），`EgressPool::pick_excluding`；SOCKS5/HTTP 重试循环记录 `tried` 并排除，避免高权重坏出口被反复命中；`tcp_connect` 的健康归因从"仅超时"扩展到超时/网络不可达(10051)/主机不可达(10065)/地址不可用(10049)，`ConnectionRefused/Reset` 仍不计冷却。
 - **验证**：`cargo test --workspace` **139 passed / 0 failed / 3 ignored**（新增 3 项：`pick_excluding` 排除与高权重坏出口、取消 kill 在飞 curl）；`tsc --noEmit` 通过。
 - **状态**：release 已重建并实机复验：N-15（无效 if_index 重建失败，旧代理 8080/11/14 保留）、N-16（`tun_name=LAN` 被拒，IfIndex 11）、N-17（40 空闲连接下 T+2s 满 32 实例 `--ping` 被拒，T+13s 握手超时释放后恢复）均通过；N-06 由 e2e 取消测试覆盖。测试首次在并发压测干扰下偶发 1 项失败，单独复跑 e2e 4/4 通过。
+
+## v4.31 复审 Minor 八项：IPC 帧上限、UI 错误态与轮询、UDP 会话、配置日志、系统代理归属（2026-12-10 下午）
+
+- **N-19（帧上限）**：`read_line` 的 EOF 分支补长度校验（此前超长帧在连接关闭时被放行）；`write_line` 对响应同样限制 64 KiB，超限返回明确错误而非发送客户端无法解析的帧。
+- **N-20（错误态）**：`DownloadTask` 新增 `error`，`realDownloadTask` 透传 Core 的失败原因；下载页把 `error` 视为终态——隐藏速率/暂停/取消，页脚显示"失败：原因"。
+- **N-21（轮询竞态）**：`startCorePolling` 加单飞（in-flight 跳过重叠）与代次（丢弃过期响应），防止慢响应倒序覆盖新状态。
+- **N-23（资源上限）**：`DownloadManager` 任务表上限 100（只淘汰终态，进行中永远保留），幂等表上限 200（按启动时间淘汰），避免长生命周期内存增长与 `download.list` 响应超帧。
+- **N-24（锁中毒）**：`issue_handoff`/`consume_handoff` 在锁中毒时用 `into_inner()` 恢复，不再"发放未登记令牌"；`sessions` 计数改为 RAII `SessionCountGuard`，panic 也能归还。
+- **N-25（UDP 会话）**：UDP ASSOCIATE 只接受首个来源并锁定 `client_udp`，其他来源包直接丢弃，防止本机进程覆盖后劫持下行。
+- **N-26（配置静默）**：`hypernet-config` 留存最近一次解析错误，Core 控制台/服务模式启动时写入正式日志（服务模式 stderr 不可见）。
+- **N-28（系统代理归属）**：`disable()` 先校验当前 `ProxyServer` 仍指向 127.0.0.1；若用户已改成自己的代理，只清理备份、不覆盖注册表。
+- **未处理**：N-22（在飞上限有界但不可取消，属 MN-9/R9 已知残余，需异步 IO 重构）、N-27（脚本硬编码/BOM、文档快照滞后，属工程治理项）。
+- **验证**：`cargo test --workspace` 139 passed / 0 failed；`tsc --noEmit` 通过；UI 回归 13+6+14=33 项全通过；release Core/App 重建成功，`--ping` 全过。

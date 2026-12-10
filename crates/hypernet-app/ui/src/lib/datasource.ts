@@ -268,6 +268,8 @@ function realDownloadTask(
     savePath,
     resumable: true,
     fromCore: true,
+    // N-20：把 Core 的失败原因带到 UI，否则 failed 只能显示成一个空错误态。
+    error: t.error ?? undefined,
     shares,
     chunks,
     streams,

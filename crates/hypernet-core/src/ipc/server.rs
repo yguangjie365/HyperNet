@@ -51,6 +51,16 @@ pub fn accept_loop(state: Arc<CoreState>, path: &str) {
     logging::info("accept 循环已退出");
 }
 
+/// 会话计数守卫（N-24）：即使会话线程 panic，Drop 也能归还计数，
+/// 避免 sessions 只增不减导致 UI 显示失真。
+struct SessionCountGuard(Arc<CoreState>);
+
+impl Drop for SessionCountGuard {
+    fn drop(&mut self) {
+        self.0.sessions.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     let pid = pipe.client_pid().unwrap_or(0);
     let image = process::image_path(pid).unwrap_or_else(|| "<unknown>".to_string());
@@ -66,6 +76,7 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
         process::is_trusted_client(&image, pid) || process::is_install_user(pid)
     };
     state.sessions.fetch_add(1, Ordering::AcqRel);
+    let _session_count = SessionCountGuard(Arc::clone(&state));
     let session_started = std::time::Instant::now();
     let mut handled: u64 = 0;
 
@@ -164,7 +175,7 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
         }
     }
 
-    state.sessions.fetch_sub(1, Ordering::AcqRel);
+    // sessions 计数由 `_session_count` 守卫在作用域结束时归还（N-24）。
     pipe.disconnect();
     // 一行汇总代替「连接 + 断开」两条，UI 周期探测时日志不会翻倍
     logging::info(format!(

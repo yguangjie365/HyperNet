@@ -65,6 +65,8 @@ export interface DownloadTask {
    * RPC 之前，UI 对其不提供暂停操作，避免「点了没反应、1 秒后复活」的假操作。
    */
   fromCore?: boolean
+  /** 失败原因（Core 的 `error` 字段）。error 状态时用于渲染错误条。 */
+  error?: string
   /** 各链路字节/速率/流数 */
   shares: LinkShare[]
   chunks: Chunk[]

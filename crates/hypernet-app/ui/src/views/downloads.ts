@@ -138,15 +138,25 @@ export function createDownloads(): View {
     footbar.style.display = ''
 
     const isDone = dl.status === 'complete'
+    // N-20：失败是终态，不应继续显示速率/剩余时间，也不应提供暂停/取消。
+    const isError = dl.status === 'error'
     ext.textContent = dl.ext
     name.textContent = dl.name
     const ratio = pct(dl.doneBytes, dl.totalBytes)
     const remainSec = dl.speed > 0 ? (dl.totalBytes - dl.doneBytes) / (dl.speed * 1024 * 1024) : 0
     meta.textContent =
       `${fmtBytes(dl.doneBytes)} / ${fmtBytes(dl.totalBytes)} · ${ratio}%` +
-      (isDone ? ' · 已完成' : dl.status === 'paused' ? ' · 已暂停' : remainSec > 0 ? ` · 剩余 ${Math.ceil(remainSec / 60)}m` : '')
+      (isError
+        ? ' · 失败'
+        : isDone
+          ? ' · 已完成'
+          : dl.status === 'paused'
+            ? ' · 已暂停'
+            : remainSec > 0
+              ? ` · 剩余 ${Math.ceil(remainSec / 60)}m`
+              : '')
 
-    const sp = splitSpeed(isDone || dl.status === 'paused' ? 0 : dl.speed)
+    const sp = splitSpeed(isDone || isError || dl.status === 'paused' ? 0 : dl.speed)
     replace(bigSpeed, sp.v, h('small', null, sp.u))
 
     // 图例
@@ -234,16 +244,18 @@ export function createDownloads(): View {
       ),
     )
 
-    footHint.textContent = isDone
-      ? `已完成 · 保存于 ${dl.savePath}`
-      : `保存到 ${dl.savePath}${dl.resumable ? ' · 可续传' : ''}`
-    // 已完成任务只供回看统计，暂停/取消对其无意义，隐藏避免误触下发 RPC。
+    footHint.textContent = isError
+      ? `失败${dl.error ? `：${dl.error}` : ''}`
+      : isDone
+        ? `已完成 · 保存于 ${dl.savePath}`
+        : `保存到 ${dl.savePath}${dl.resumable ? ' · 可续传' : ''}`
+    // 已完成/失败任务只供回看，暂停/取消对其无意义，隐藏避免误触下发 RPC。
     // 真实接管任务（fromCore）的暂停/继续尚未下发 Core（协议无 download.pause），
     // 显示出来只会造成「点了没反应、1 秒后被 probe 覆盖」的假操作，故对真实任务
     // 隐藏暂停，仅保留已真实生效的取消（复审 N-11）。
-    const canPause = !isDone && !dl.fromCore
+    const canPause = !isDone && !isError && !dl.fromCore
     pauseBtn.style.display = canPause ? '' : 'none'
-    cancelBtn.style.display = isDone ? 'none' : ''
+    cancelBtn.style.display = isDone || isError ? 'none' : ''
     pauseBtn.textContent = dl.status === 'paused' ? '继续' : '暂停'
     pauseBtn.onclick = () => {
       if (dl.status === 'paused') app.source.resumeDownload(dl.id)

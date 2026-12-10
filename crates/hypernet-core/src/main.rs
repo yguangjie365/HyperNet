@@ -152,6 +152,11 @@ fn run_console() -> i32 {
         eprintln!("日志初始化失败（继续运行）: {e}");
     }
     logging::info("Core 控制台模式启动");
+    // N-26：配置解析错误写入正式日志（服务/控制台 stderr 可能不可见）。
+    let _ = hypernet_config::EngineConfig::load();
+    if let Some(e) = hypernet_config::take_last_error() {
+        logging::warn(e);
+    }
 
     let state = Arc::new(CoreState::new("console"));
     let _ = GLOBAL_STATE.set(Arc::clone(&state));

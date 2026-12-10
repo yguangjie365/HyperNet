@@ -293,7 +293,15 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
         match front.recv_from(&mut buf) {
             Ok((n, from)) => {
                 if let Some(a) = from.as_socket() {
-                    *client_udp.lock().unwrap() = Some(a);
+                    // N-25：只接受首个来源并锁定，防止本机其他进程覆盖
+                    // client_udp 后劫持下行响应（监听仅 127.0.0.1，风险有限
+                    // 但仍应隔离）。
+                    let mut cur = client_udp.lock().unwrap();
+                    if cur.is_none() {
+                        *cur = Some(a);
+                    } else if *cur != Some(a) {
+                        continue;
+                    }
                 }
                 // SAFETY: 前 n 字节已被 recv_from 写入
                 let data = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };

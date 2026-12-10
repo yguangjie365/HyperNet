@@ -340,6 +340,15 @@ impl PipeInstance {
                 // ERROR_BROKEN_PIPE(109) / ERROR_PIPE_NOT_CONNECTED(233)
                 if err == 109 || err == 233 {
                     if self.read_len > self.read_pos {
+                        let content_len = self.read_len - self.read_pos;
+                        // N-19：EOF 分支同样要执行帧上限校验，否则超长帧在
+                        // 连接关闭时会被当作合法请求放行。
+                        if content_len > max_line + 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("单帧超过协议上限 {max_line} 字节"),
+                            ));
+                        }
                         let mut line =
                             String::from_utf8_lossy(&self.read_buf[self.read_pos..self.read_len])
                                 .into_owned();
@@ -362,6 +371,15 @@ impl PipeInstance {
 
     /// 写一行（自动补 \n）并刷新。
     pub fn write_line(&self, line: &str) -> io::Result<()> {
+        // N-19：响应侧同样受帧上限约束，避免服务端产生客户端无法解析的超长帧
+        //（例如 download.list 任务过多）。超限直接报错，由调用方裁剪或分页。
+        let max_line = hypernet_protocol::MAX_MESSAGE_BYTES;
+        if line.len() > max_line {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("响应超过协议上限 {max_line} 字节"),
+            ));
+        }
         let mut data = Vec::with_capacity(line.len() + 1);
         data.extend_from_slice(line.as_bytes());
         data.push(b'\n');
