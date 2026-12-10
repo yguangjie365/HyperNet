@@ -49,6 +49,8 @@ pub struct DownloadRequest {
     pub target_dir: PathBuf,
     /// 扩展侧 HEAD 预检的结果（可选）；None 时由引擎自行探测。
     pub total_bytes: Option<u64>,
+    /// 浏览器下载来源页；非空时作为 Referer 附加（NVIDIA CDN 实测必需）。
+    pub referrer: Option<String>,
     /// 出口源 IP 列表（Core 从 EgressPool 提供）。None/空 = 直连（默认路由）。
     /// 分块下载按块索引轮转绑定，实现多网卡并行聚合。
     pub egress: Option<Vec<String>>,
@@ -196,7 +198,8 @@ fn run_download(
     total_out: &Arc<std::sync::Mutex<Option<u64>>>,
 ) -> anyhow::Result<PathBuf> {
     // 1) HEAD 探测（跟随重定向），得到最终 URL 与元信息。
-    let head: HeadInfo = http::probe_head(&request.url, curl)?;
+    let referrer = request.referrer.as_deref().filter(|s| !s.trim().is_empty());
+    let head: HeadInfo = http::probe_head(&request.url, curl, referrer)?;
     let total = head.bytes.ok_or_else(|| {
         anyhow::anyhow!("Content-Length 缺失，降级单流尚未实现")
     })?;
@@ -240,6 +243,7 @@ fn run_download(
                 total,
                 &egress,
                 total_connections,
+                referrer,
             )?;
             if !ok {
                 // 服务器对 Range 限速/封禁（如 voidtools 实测 14KB/s）：
@@ -259,7 +263,7 @@ fn run_download(
         file.seek(SeekFrom::Start(0))
             .map_err(|e| anyhow::anyhow!("降级单流 seek 失败: {e}"))?;
         let bind = pick_egress(&egress, 0);
-        http::download_whole(&head.final_url, &file, curl, bind)?;
+        http::download_whole(&head.final_url, &file, curl, bind, referrer)?;
         downloaded.store(total, Ordering::Release);
     }
 
@@ -318,6 +322,7 @@ fn run_ranged(
     total: u64,
     egress: &[String],
     total_connections: usize,
+    referrer: Option<&str>,
 ) -> anyhow::Result<bool> {
     // 用通道分发块索引，工作线程竞争领取（工作窃取雏形）。
     let queue: Arc<std::sync::Mutex<Vec<usize>>> =
@@ -334,6 +339,7 @@ fn run_ranged(
         let curl = curl.to_string();
         let part_path = part_path.to_path_buf();
         let egress = egress.to_vec();
+        let referrer = referrer.map(|s| s.to_string());
         // 关键：每个工作线程必须用【独立文件句柄】——try_clone/DuplicateHandle
         // 会共享文件偏移，多线程 seek 相互覆盖导致写错位置。
         let mut file = std::fs::OpenOptions::new()
@@ -358,7 +364,7 @@ fn run_ranged(
                 let bind = pick_egress(&egress, idx);
                 file.seek(SeekFrom::Start(chunk.start))
                     .map_err(|e| HttpError::Io(e.to_string()))?;
-                http::download_chunk(&url, chunk, &file, &curl, bind)?;
+                http::download_chunk(&url, chunk, &file, &curl, bind, referrer.as_deref())?;
                 downloaded.fetch_add(chunk.len(), Ordering::AcqRel);
             }
             Ok(())
@@ -449,6 +455,7 @@ mod tests {
                     target_dir: dir,
                     total_bytes: Some(100),
                     egress: None,
+                    referrer: None,
                 },
                 "curl.exe".into(),
             )

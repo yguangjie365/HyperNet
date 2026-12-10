@@ -56,13 +56,24 @@ fn main() {
         match read_message(&mut input) {
             Ok(None) => break,
             Ok(Some(incoming)) => {
-                log(&format!("recv type={}", field(&incoming, "type")));
+                // 诊断关键字段：takeOver 的 targetDir 是否随消息到达/为空。
+                log(&format!(
+                    "recv type={} url={} filename={} targetDir={}",
+                    field(&incoming, "type"),
+                    field(&incoming, "url"),
+                    field(&incoming, "filename"),
+                    field(&incoming, "targetDir"),
+                ));
                 let reply = route(&mut client, &incoming);
                 if let Err(e) = write_message(&mut output, &reply) {
                     log(&format!("write error: {e}"));
                     break;
                 }
-                log(&format!("sent type={}", field(&reply, "type")));
+                let reason = reply
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                log(&format!("sent type={} reason={reason}", field(&reply, "type")));
             }
             Err(e) => {
                 log(&format!("read error: {e}"));

@@ -123,7 +123,7 @@ fn head_probe_parses_length_and_range() {
     let (url, host, server) = spawn_fixture(Arc::clone(&data), Arc::clone(&stop));
     let curl = http::find_curl().expect("curl.exe required");
 
-    let info = http::probe_head(&url, &curl).expect("probe_head");
+    let info = http::probe_head(&url, &curl, None).expect("probe_head");
     assert_eq!(info.bytes, Some(PAYLOAD_SIZE as u64));
     assert!(info.supports_range);
     assert_eq!(info.etag.as_deref(), Some("\"fixture-v1\""));
@@ -153,6 +153,7 @@ fn full_download_writes_exact_bytes() {
                 target_dir: dir.clone(),
                 total_bytes: None,
                 egress: None,
+                referrer: None,
             },
             curl,
         )
@@ -208,6 +209,7 @@ fn download_with_egress_binding_writes_exact_bytes() {
                 target_dir: dir.clone(),
                 total_bytes: None,
                 egress: Some(vec![host.split(':').next().unwrap_or("127.0.0.1").to_string()]),
+                referrer: None,
             },
             curl,
         )

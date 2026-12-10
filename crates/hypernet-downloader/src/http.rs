@@ -52,15 +52,38 @@ pub struct HeadInfo {
 /// curl `-w` 输出分隔符（ASCII Unit Separator，避免与响应头混淆）。
 const SEP: &str = "\x1f";
 
+/// 通用浏览器 UA：部分 CDN（实测 NVIDIA cn.download）拒绝 `curl/x` UA 的
+/// GET（HEAD 反而放行），伪装主流浏览器 UA 是下载器的行业惯例。
+/// 站点特定的 Referer 由调用方按 `referrer` 参数另行附加。
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// 组装公共参数（直连/UA/超时），`referrer` 非空时附加 `-e`。
+fn base_args(cmd: &mut Command, referrer: Option<&str>) {
+    cmd.args([
+        "-s",
+        "-S",
+        "--noproxy",
+        "*",
+        "--ssl-no-revoke",
+        "--connect-timeout",
+        "10",
+        "-A",
+        BROWSER_UA,
+    ]);
+    if let Some(r) = referrer.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-e").arg(r);
+    }
+}
+
 /// HEAD 探测：`curl -I -L`，解析最后一跳响应头。
 ///
 /// curl 的 `-I -L` 输出重定向链每一跳的响应头；取最后一块即最终响应。
 /// `-w` 追加最终 URL 与 HTTP 码，便于解析。
-pub fn probe_head(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
+pub fn probe_head(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadInfo, HttpError> {
     // 国际站点直连存在瞬时抖动（实测 python.org 偶发连接超时），重试一次。
     let mut last_err = None;
     for attempt in 0..2 {
-        match probe_head_once(url, exe) {
+        match probe_head_once(url, exe, referrer) {
             Ok(info) => return Ok(info),
             Err(e) => {
                 last_err = Some(e);
@@ -73,29 +96,17 @@ pub fn probe_head(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
     Err(last_err.expect("at least one attempt"))
 }
 
-fn probe_head_once(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
-    let output = Command::new(exe)
-        .args([
-            "-I",
-            "-L",
-            "-s",
-            "-S",
-            // 强制直连：忽略 HTTP_PROXY/HTTPS_PROXY 环境变量（交接踩坑 P0-3），
-            // 下载接管是独立通道，不能走系统代理。Schannel 吊销检查在本机
-            // 离线 CRL 场景会失败（CRYPT_E_REVOCATION_OFFLINE），需跳过。
-            "--noproxy",
-            "*",
-            "--ssl-no-revoke",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            "-w",
-            &format!("{SEP}%{{url_effective}}{SEP}%{{http_code}}"),
-            url,
-        ])
-        .output()
-        .map_err(|e| HttpError::Spawn(e.to_string()))?;
+fn probe_head_once(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadInfo, HttpError> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["-I", "-L"]);
+    // 强制直连：忽略 HTTP_PROXY/HTTPS_PROXY 环境变量（交接踩坑 P0-3），
+    // 下载接管是独立通道，不能走系统代理。
+    base_args(&mut cmd, referrer);
+    cmd.args(["--max-time", "30"]);
+    cmd.arg("-w")
+        .arg(format!("{SEP}%{{url_effective}}{SEP}%{{http_code}}"))
+        .arg(url);
+    let output = cmd.output().map_err(|e| HttpError::Spawn(e.to_string()))?;
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
@@ -165,26 +176,15 @@ pub fn download_chunk(
     out: &std::fs::File,
     exe: &str,
     interface_ip: Option<&str>,
+    referrer: Option<&str>,
 ) -> Result<(), HttpError> {
     let range = format!("{}-{}", chunk.start, chunk.end);
     let mut cmd = Command::new(exe);
-    cmd.args([
-            "-s",
-            "-S",
-            "--fail",
-            "-L",
-            "--noproxy",
-            "*",
-            "--ssl-no-revoke",
-            "--connect-timeout",
-            "10",
-            // 单块 30s 超时：服务器对 Range 限速时可快速判定并降级单流，
-            // 避免 300s 长等待拖死整个任务（voidtools 实测 14KB/s）。
-            "--max-time",
-            "30",
-            "-r",
-            &range,
-        ]);
+    cmd.args(["--fail", "-L"]);
+    base_args(&mut cmd, referrer);
+    // 单块 30s 超时：服务器对 Range 限速时可快速判定并降级单流，
+    // 避免 300s 长等待拖死整个任务（voidtools 实测 14KB/s）。
+    cmd.args(["--max-time", "30", "-r", &range]);
     if let Some(ip) = interface_ip {
         cmd.arg("--interface").arg(ip);
     }
@@ -213,22 +213,18 @@ pub fn download_chunk(
 /// 单流下载（不支持 Range / 无 Content-Length 时的降级路径）。
 ///
 /// 两级回退：绑定出口失败（curl 45，本地绑定错误）→ 直连重试一次。
-pub fn download_whole(url: &str, out: &std::fs::File, exe: &str, interface_ip: Option<&str>) -> Result<(), HttpError> {
+pub fn download_whole(
+    url: &str,
+    out: &std::fs::File,
+    exe: &str,
+    interface_ip: Option<&str>,
+    referrer: Option<&str>,
+) -> Result<(), HttpError> {
     let attempt = |ip: Option<&str>| -> Result<(), HttpError> {
         let mut cmd = Command::new(exe);
-        cmd.args([
-            "-s",
-            "-S",
-            "--fail",
-            "-L",
-            "--noproxy",
-            "*",
-            "--ssl-no-revoke",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "3600",
-        ]);
+        cmd.arg("--fail").arg("-L");
+        base_args(&mut cmd, referrer);
+        cmd.arg("--max-time").arg("3600");
         if let Some(ip) = ip {
             cmd.arg("--interface").arg(ip);
         }

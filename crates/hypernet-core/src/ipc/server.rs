@@ -567,7 +567,8 @@ fn dispatch(
                 }
             };
             let curl = hypernet_downloader::http::find_curl().unwrap_or_else(|| "curl.exe".into());
-            match hypernet_downloader::http::probe_head(&params.url, &curl) {
+            let referrer = Some(params.referrer.trim()).filter(|s| !s.is_empty());
+            match hypernet_downloader::http::probe_head(&params.url, &curl, referrer) {
                 Ok(info) => {
                     let result = proto::DownloadProbeResult {
                         final_url: info.final_url,
@@ -625,6 +626,11 @@ fn dispatch(
                 target_dir: std::path::PathBuf::from(&params.target_dir),
                 total_bytes: params.total_bytes,
                 egress,
+                referrer: if params.referrer.trim().is_empty() {
+                    None
+                } else {
+                    Some(params.referrer.clone())
+                },
             };
             match state.downloads.start(request, curl) {
                 Ok(task) => {

@@ -361,6 +361,9 @@ pub struct DownloadProbeParams {
     pub url: String,
     #[serde(default)]
     pub headers: Vec<Header>,
+    /// 浏览器下载来源页；非空时以 `-e` 附加为 Referer（部分 CDN 校验）。
+    #[serde(default)]
+    pub referrer: String,
 }
 
 /// `download.probe` 结果（Bridge `size` 消息映射）。
@@ -393,6 +396,11 @@ pub struct DownloadStartParams {
     pub filename: String,
     /// 目标目录由用户会话侧（Bridge）决定，Core 不自行假定。
     pub target_dir: String,
+    /// 浏览器下载来源页（`downloads.DownloadItem.referrer`）；非空时
+    /// 引擎以 `-e` 附加为 Referer——实测 NVIDIA CDN 校验 Referer，
+    /// 缺失则 Range GET 403。
+    #[serde(default)]
+    pub referrer: String,
     /// 接管判定时的资源大小（来自 HEAD 或 onChanged）。
     #[serde(default)]
     pub total_bytes: Option<u64>,
