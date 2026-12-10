@@ -291,7 +291,14 @@ fn run_download(
         validator,
         completed: Vec::new(),
     };
-    let meta_path = part_path.with_extension("hypernet.meta.json");
+    // 旁车元数据：把 ".hypernet.part" 整段后缀换成 ".hypernet.meta.json"。
+    // with_extension 只替换最后一个扩展段，会产生双重后缀，故手动拼接。
+    let meta_path = part_path
+        .as_os_str()
+        .to_string_lossy()
+        .trim_end_matches(".hypernet.part")
+        .to_owned()
+        + ".hypernet.meta.json";
     let _ = std::fs::write(
         meta_path,
         serde_json::to_vec(&meta).unwrap_or_default(),
