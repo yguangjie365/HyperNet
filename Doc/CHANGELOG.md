@@ -435,3 +435,15 @@ P1 剩余核心项一次做完，单测 20→28：
 - `cargo test --workspace` 全绿 / 零警告 / tsc 通过。
 - **待实机**：WLAN 在线后验证多网卡聚合吞吐（预计 LAN+WLAN 并行 Range 分块）。
 - git 提交：746bf0d / c3ed4f3 / 8c30d71 / dfff735 / cadd6ad / fad0f7e。
+
+## v4.17.1 多网卡聚合实机验证通过（2026-12-10 上午）
+
+> 场景：LAN 家宽 192.168.1.2 + WLAN 手机热点 10.44.148.209 同时在线；验证源为腾讯 CDN 微信安装包 283MB（Range 支持）。
+
+- **链路基准**（curl 单连接实测）：LAN 3.07 MB/s、WLAN 3.05 MB/s——两链路质量相当，单连接均 ~25Mbps。
+- **发现并修正关键语义 bug**（ca992d8）：`DEFAULT_CONCURRENCY=8` 是全局 worker 数，双出口只是把同样 8 个连接重分布到两条链路——首测双出口 23.6 MB/s 与单出口完全相同，聚合无增益。修正为【每出口并发】语义：总连接 = 每出口 8 × 出口数。
+- **聚合实测（修正后）**：双出口 16 连接下载 283MB 用时 ~6 秒 ≈ **45 MB/s（~380Mbps）**，与理论值 2 链路 × 8 连接 × 3MB/s = 384Mbps 吻合；较单出口 **2 倍线性增益**。
+- **CLI 增强**：`--proxy-start [port] [if_index...]` 支持指定出口子集（首数字仍按端口解释，向后兼容）；新增 `hypernet-bridge` 的 `examples/send.rs` 诊断工具（任意消息→帧→pretty 回复，progress 轮询即用）。
+- 实机日志证据：`下载任务出口绑定: ["192.168.1.2", "10.44.148.209"]`、`state=Completed bytes=283125176/283125176`，`.part` 原子重命名正常。
+- 已知小瑕疵：meta 旁车文件名双重后缀（`.hypernet.hypernet.meta.json`，`with_extension` 语义误用），不影响功能，待修。
+- git 提交：ca992d8。
