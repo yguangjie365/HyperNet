@@ -151,6 +151,40 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// 目标目录必须位于调用者的下载根目录之下（N-01）。
+///
+/// Core 以 LocalSystem 运行，`download.start` 的 `target_dir` 来自 Bridge
+/// 参数；若不校验，标准用户可借受信 Bridge 让服务写入 `C:\Windows\System32`
+/// 等任意目录，构成本地提权/持久化。这里要求 canonicalize 后真正落在
+/// 调用者（浏览器用户）的下载目录内，重解析点也会被 canonicalize 展开。
+pub fn ensure_under(target_dir: &Path, root: &Path) -> Result<(), String> {
+    let t = target_dir
+        .canonicalize()
+        .map_err(|e| format!("目标目录不可访问: {} ({e})", target_dir.display()))?;
+    let r = root
+        .canonicalize()
+        .map_err(|e| format!("下载根目录不可访问: {} ({e})", root.display()))?;
+    // Windows 路径大小写不敏感，且必须按目录边界比较：
+    // `C:\Downloads2` 不应被 `C:\Downloads` 前缀误判为子目录。
+    let ts = t.to_string_lossy().to_ascii_lowercase();
+    let rs = r.to_string_lossy().to_ascii_lowercase();
+    let inside = ts == rs
+        || (ts.starts_with(&rs)
+            && ts
+                .as_bytes()
+                .get(rs.len())
+                .map(|b| *b == b'\\' || *b == b'/')
+                .unwrap_or(false));
+    if !inside {
+        return Err(format!(
+            "目标目录 {} 不在调用者下载目录 {} 之下",
+            t.display(),
+            r.display()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +250,29 @@ mod tests {
         let base = Path::new("C:/Users/test/Downloads");
         assert!(ensure_within(base, Path::new("C:/Users/test/Downloads/a.exe")).is_ok());
         assert!(ensure_within(base, Path::new("C:/Users/test/Documents/a.exe")).is_err());
+    }
+
+    #[test]
+    fn ensure_under_accepts_descendant_and_rejects_outside() {
+        let root = std::env::temp_dir();
+        let sub = root.join("hypernet-ensure-under-test");
+        std::fs::create_dir_all(&sub).expect("create temp subdir");
+        // 子目录与根目录本身都应被接受。
+        assert!(ensure_under(&sub, &root).is_ok(), "子目录应允许");
+        assert!(ensure_under(&root, &root).is_ok(), "根目录本身应允许");
+        // 系统目录必须被拒绝（真实存在，canonicalize 可成功）。
+        assert!(
+            ensure_under(Path::new("C:/Windows/System32"), &root).is_err(),
+            "系统目录应拒绝"
+        );
+        // 前缀相同但不是子目录（test2 vs test）必须拒绝。
+        let sibling = root.join("hypernet-ensure-under-test2");
+        std::fs::create_dir_all(&sibling).expect("create sibling");
+        assert!(
+            ensure_under(&sibling, &sub).is_err(),
+            "仅前缀相同的兄弟目录应拒绝"
+        );
+        let _ = std::fs::remove_dir(&sibling);
+        let _ = std::fs::remove_dir(&sub);
     }
 }

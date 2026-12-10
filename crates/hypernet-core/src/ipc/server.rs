@@ -13,12 +13,14 @@ use crate::state::CoreState;
 
 /// 接受连接的主循环。每连上一个客户端就新建一个实例继续等待。
 pub fn accept_loop(state: Arc<CoreState>, path: &str) {
+    // N-02：按安装用户 SID 收紧 DACL（install.sid 缺失时回退默认 IU）。
+    let sddl = pipe::installed_sddl();
     loop {
         if state.is_shutting_down() {
             break;
         }
 
-        let pipe_instance = match PipeInstance::create(path, pipe::DEFAULT_SDDL) {
+        let pipe_instance = match PipeInstance::create(path, &sddl) {
             Ok(p) => p,
             Err(e) => {
                 logging::error(format!("创建管道实例失败: {e}"));
@@ -47,9 +49,17 @@ pub fn accept_loop(state: Arc<CoreState>, path: &str) {
 fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     let pid = pipe.client_pid().unwrap_or(0);
     let image = process::image_path(pid).unwrap_or_else(|| "<unknown>".to_string());
-    // 变更操作授权（复审 R7）：控制台模式本身就以当前用户运行，不做限制；
-    // 服务模式只允许同目录/受信目录/管理员客户端执行 tunnel.* 与 shutdown。
-    let trusted = state.mode == "console" || process::is_trusted_client(&image, pid);
+    // 变更操作授权（复审 R7 + N-03）：
+    // - console 模式：仅信任**同登录用户**或已提权客户端。前台以管理员运行时
+    //   若放行所有本地进程，普通用户可借提权 Core 改路由/代理。
+    // - 服务模式：只允许同目录/受信目录/管理员客户端。
+    let trusted = if state.mode == "console" {
+        process::same_user(pid) || process::is_elevated(pid)
+    } else {
+        // 服务模式：策略/同目录/管理员，或安装用户（UI 与 Bridge 均属该用户，
+        // 避免安装 HKLM 策略后 UI 的只读探测被误拒，见 N-04）。
+        process::is_trusted_client(&image, pid) || process::is_install_user(pid)
+    };
     state.sessions.fetch_add(1, Ordering::AcqRel);
     let session_started = std::time::Instant::now();
     let mut handled: u64 = 0;
@@ -90,16 +100,37 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
         handled += 1;
 
         let response = match serde_json::from_str::<proto::Request>(&line) {
-            Ok(req) => dispatch(
-                &req,
-                &state,
-                &mut authed,
-                &mut auth_ok,
-                &mut session_id,
-                &mut challenge,
-                pid,
-                trusted,
-            ),
+            Ok(req) => {
+                // N-01：download.start 需要调用者的下载目录。
+                // - console 模式：Core 本就以调用者身份运行，直接取当前身份目录，
+                //   无需 impersonation（普通用户也没有 SeImpersonatePrivilege）。
+                // - 服务模式（LocalSystem）：在 impersonation 下解析调用者目录，
+                //   RAII guard 在本分支结束自动 RevertToSelf；失败得到 None，
+                //   由 dispatch 保守拒绝写盘。
+                let caller_downloads = if req.method == proto::methods::DOWNLOAD_START {
+                    if state.mode == "console" {
+                        process::known_folder_downloads()
+                    } else {
+                        match pipe.impersonate() {
+                            Some(_guard) => process::known_folder_downloads(),
+                            None => None,
+                        }
+                    }
+                } else {
+                    None
+                };
+                dispatch(
+                    &req,
+                    &state,
+                    &mut authed,
+                    &mut auth_ok,
+                    &mut session_id,
+                    &mut challenge,
+                    pid,
+                    trusted,
+                    caller_downloads.as_deref(),
+                )
+            }
             Err(e) => proto::Response::err(
                 "",
                 proto::errors::INVALID_REQUEST,
@@ -176,17 +207,25 @@ fn dispatch(
     challenge: &mut String,
     pid: u32,
     trusted: bool,
+    // 调用者（经 impersonation 解析）的下载目录，仅 `download.start` 需要。
+    caller_downloads: Option<&std::path::Path>,
 ) -> proto::Response {
     use proto::methods::*;
 
     // 变更操作授权（复审 R7 + 两阶段认证）：
-    // 1) 只读方法对所有本机交互用户开放；
+    // 1) 只读方法默认对本机交互用户开放；但 `download.*` 涉及任务 URL/路径/出口，
+    //    属于敏感数据，一并纳入授权，防止跨用户读取（复审 N-02）。
     // 2) 变更方法必须来自受信目录/管理员进程；
     // 3) 变更方法还必须在 hello 之后完成 engine.auth 第二阶段。
+    //
+    // console 模式（N-03）：不再无条件信任所有本地客户端。前台以管理员运行时，
+    // 普通用户若能连管道即可借提权进程改路由/代理；因此 console 下也要求
+    // 客户端与当前进程同一登录用户，或客户端本身已提权。
     if matches!(
         req.method.as_str(),
         TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
         | DOWNLOAD_START | DOWNLOAD_CANCEL | DOWNLOAD_PROBE
+        | DOWNLOAD_LIST | DOWNLOAD_STATUS
     ) {
         if !trusted {
             logging::warn(format!(
@@ -691,6 +730,37 @@ fn dispatch(
                     format!("目标路径被安全策略拒绝: {reason}"),
                 );
             }
+            // N-01：目标目录必须位于调用者（浏览器用户）的下载目录之下。
+            // 上面 `ensure_within` 的 base 就是调用方自报的 target_dir，恒真；
+            // 真正的安全边界是「调用者身份能写哪里」，只能由 impersonation
+            // 解析出的已知文件夹决定，不能采信 RPC 参数。
+            match caller_downloads {
+                Some(root) => {
+                    if let Err(reason) = hypernet_downloader::policy::ensure_under(&target_dir, root)
+                    {
+                        logging::warn(format!(
+                            "download.start 拒绝越权目录: {reason} target={} root={}",
+                            target_dir.display(),
+                            root.display()
+                        ));
+                        return proto::Response::err(
+                            req.id.clone(),
+                            proto::errors::SECURITY_POLICY_REJECTED,
+                            format!("目标目录被安全策略拒绝: {reason}"),
+                        );
+                    }
+                }
+                None => {
+                    logging::warn(format!(
+                        "download.start 拒绝: 无法确认调用者下载目录 pid={pid}"
+                    ));
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::SECURITY_POLICY_REJECTED,
+                        "无法确认调用者下载目录，拒绝写盘",
+                    );
+                }
+            }
             // P2-08：幂等检查必须先于一次性令牌消费——扩展在 reply 丢失时
             // 会用同一 request_id 重发，若先消费令牌会因 HANDOFF_EXPIRED 拒绝重试。
             if let Some(existing) = state.downloads.get_by_request(params.request_id.as_deref()) {
@@ -1059,7 +1129,7 @@ mod tests {
         };
 
         // console 模式 trusted=true，但未完成两阶段认证 → 拒绝
-        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, true);
+        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, true, None);
         assert_eq!(
             resp.error.map(|e| e.code),
             Some(proto::errors::NOT_AUTHENTICATED.to_string())
@@ -1084,7 +1154,80 @@ mod tests {
             }),
         };
 
-        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, true);
+        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, true, None);
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(proto::errors::SECURITY_POLICY_REJECTED.to_string())
+        );
+    }
+
+    #[test]
+    fn download_start_rejects_target_outside_caller_downloads() {
+        // N-01：即使 target_dir 非空且文件名合法，只要不在调用者下载目录之下
+        // 就必须拒绝。这里用真实存在的 C:\Windows\System32 与临时目录作根，
+        // 确保走的是「越界」分支而非「路径不存在」分支。
+        let state = std::sync::Arc::new(CoreState::new("console"));
+        let mut authed = true;
+        let mut auth_ok = true;
+        let mut sid = "s-test".to_string();
+        let mut challenge = "c-test".to_string();
+        let req = proto::Request {
+            id: "t3".into(),
+            method: proto::methods::DOWNLOAD_START.into(),
+            params: serde_json::json!({
+                "url": "https://example.com/x",
+                "filename": "x.bin",
+                "target_dir": "C:\\Windows\\System32",
+                "total_bytes": 1024,
+            }),
+        };
+        let root = std::env::temp_dir();
+        let resp = dispatch(
+            &req,
+            &state,
+            &mut authed,
+            &mut auth_ok,
+            &mut sid,
+            &mut challenge,
+            1,
+            true,
+            Some(root.as_path()),
+        );
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(proto::errors::SECURITY_POLICY_REJECTED.to_string())
+        );
+    }
+
+    #[test]
+    fn download_start_rejects_when_caller_dir_unknown() {
+        // N-01：无法确认调用者下载目录时必须 fail-closed，不得写盘。
+        let state = std::sync::Arc::new(CoreState::new("console"));
+        let mut authed = true;
+        let mut auth_ok = true;
+        let mut sid = "s-test".to_string();
+        let mut challenge = "c-test".to_string();
+        let req = proto::Request {
+            id: "t4".into(),
+            method: proto::methods::DOWNLOAD_START.into(),
+            params: serde_json::json!({
+                "url": "https://example.com/x",
+                "filename": "x.bin",
+                "target_dir": std::env::temp_dir().to_string_lossy(),
+                "total_bytes": 1024,
+            }),
+        };
+        let resp = dispatch(
+            &req,
+            &state,
+            &mut authed,
+            &mut auth_ok,
+            &mut sid,
+            &mut challenge,
+            1,
+            true,
+            None,
+        );
         assert_eq!(
             resp.error.map(|e| e.code),
             Some(proto::errors::SECURITY_POLICY_REJECTED.to_string())

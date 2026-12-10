@@ -195,8 +195,31 @@ pub fn install(exe: &Path) -> Result<()> {
     println!("  可执行文件: {}", exe.display());
     println!("  启动类型: 自动（LocalSystem）");
     println!("  失败恢复: 5s / 10s / 30s 三次重启");
+    record_install_sid();
     warn_bridge_deployment(exe);
     Ok(())
+}
+
+/// 把当前（安装者）用户 SID 写入 `%ProgramData%\HyPerNet\install.sid`（N-02）。
+///
+/// 管道 DACL 据此只授予该用户读写，而非所有交互用户。写入失败不阻断安装，
+/// `installed_sddl()` 会回退为默认 IU，保持可用性。
+fn record_install_sid() {
+    let Some(sid) = crate::process::current_user_sid() else {
+        eprintln!("警告：无法获取安装用户 SID，管道 DACL 将回退为交互用户可读写");
+        return;
+    };
+    let Some(dir) = std::env::var_os("ProgramData")
+        .map(|p| std::path::PathBuf::from(p).join("HyPerNet"))
+    else {
+        eprintln!("警告：缺少 ProgramData，无法记录安装 SID");
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(dir.join("install.sid"), &sid))
+    {
+        eprintln!("警告：写入安装 SID 失败（DACL 将回退）: {e}");
+    }
 }
 
 pub fn uninstall() -> Result<()> {

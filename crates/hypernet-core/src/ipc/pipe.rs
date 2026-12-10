@@ -58,6 +58,8 @@ extern "system" {
         sd: *mut *mut c_void,
         size: *mut u32,
     ) -> i32;
+    fn ImpersonateNamedPipeClient(pipe: Handle) -> i32;
+    fn RevertToSelf() -> i32;
 }
 
 fn last_error() -> io::Error {
@@ -71,6 +73,39 @@ fn to_wide(s: &str) -> Vec<u16> {
 /// 默认 DACL：SYSTEM 与管理员完全控制，**交互登录用户**可读写。
 /// 不授予 Everyone/匿名/网络登录用户；远端连接另由 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝。
 pub const DEFAULT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+
+/// 构造只授予 SYSTEM/管理员/指定用户读写权限的 DACL 字符串。
+pub fn sddl_for_sid(sid: &str) -> String {
+    format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})")
+}
+
+/// 服务模式 DACL：SYSTEM/管理员完全控制，**仅安装用户**读写。
+///
+/// N-02：默认 `IU` 会让同机任意交互用户都能连管道并读取 `download.list`
+/// （任务 URL/落盘路径/出口）。安装时把安装者 SID 写入 `install.sid`，
+/// 此处据此收紧；文件缺失（开发/未安装）时回退默认，避免破坏本地调试。
+pub fn installed_sddl() -> String {
+    if let Some(sid) = crate::process::install_user_sid() {
+        return sddl_for_sid(&sid);
+    }
+    DEFAULT_SDDL.to_string()
+}
+
+/// 客户端身份模拟（RAII）：`Drop` 时必定 `RevertToSelf`，
+/// 覆盖提前返回与 panic，避免线程带着客户端身份继续执行（N-01）。
+pub struct Impersonation {
+    active: bool,
+}
+
+impl Drop for Impersonation {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                RevertToSelf();
+            }
+        }
+    }
+}
 
 /// 一个管道实例（服务端）。
 pub struct PipeInstance {
@@ -156,6 +191,20 @@ impl PipeInstance {
         let ok = unsafe { GetNamedPipeClientProcessId(self.handle, &mut pid) };
         if ok != 0 {
             Some(pid)
+        } else {
+            None
+        }
+    }
+
+    /// 模拟已连接客户端的身份（N-01）。返回的 guard 存活期间，
+    /// 当前线程以调用者令牌执行；`Drop` 自动 `RevertToSelf`。
+    ///
+    /// 仅应在管道已完成连接、且服务端持有 `SeImpersonatePrivilege`
+    /// （LocalSystem 具备）时调用；失败返回 None，调用方须按失败处理。
+    pub fn impersonate(&self) -> Option<Impersonation> {
+        let ok = unsafe { ImpersonateNamedPipeClient(self.handle) };
+        if ok != 0 {
+            Some(Impersonation { active: true })
         } else {
             None
         }
@@ -293,5 +342,28 @@ impl Drop for PipeInstance {
         unsafe {
             CloseHandle(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sddl_for_sid_grants_only_system_admin_and_user() {
+        let sddl = sddl_for_sid("S-1-5-21-1-2-3-1001");
+        assert!(sddl.contains("(A;;GA;;;SY)"), "应授予 SYSTEM 完全控制");
+        assert!(sddl.contains("(A;;GA;;;BA)"), "应授予管理员完全控制");
+        assert!(
+            sddl.contains("(A;;GRGW;;;S-1-5-21-1-2-3-1001)"),
+            "应授予安装用户读写"
+        );
+        assert!(!sddl.contains(";;;IU"), "不得再向所有交互用户开放");
+    }
+
+    #[test]
+    fn default_sddl_keeps_iu_fallback() {
+        // 未安装（开发/console）场景回退默认，避免破坏本地调试。
+        assert!(DEFAULT_SDDL.contains(";;;IU"));
     }
 }

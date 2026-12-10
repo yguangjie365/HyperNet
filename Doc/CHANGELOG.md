@@ -582,3 +582,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **N-09（Major，CSP 残留开发源）**：`devUrl` 已移除、生产包统一加载内嵌资源，但 `tauri.conf.json` 的 CSP `connect-src` 仍放行 `ws/http://127.0.0.1:1420`。修复：生产 `csp` 移除 1420 源，另设 `devCsp` 保留 Vite HMR 源供 `tauri dev` 使用。
 - **验证**：`cargo test --workspace` 131 passed / 0 failed / 3 ignored（与基线一致）；`tsc --noEmit` 与 `vite build` 通过；`cargo build -p hypernet-app --release` 通过（确认 Tauri 2 接受 `devCsp`）；UI 回归 13（handoff，含新增 3）+ 6（dom）+ 14（lifecycle）= 33 项全通过。
 - **未处置（需设计决策）**：N-01 任意目录写盘（需 `ImpersonateNamedPipeClient` 身份模拟 + 按调用者身份推导下载目录）；N-02/N-03 IPC DACL 与 console 模式授权边界；N-04 策略多映像白名单。已核实 Core 当前仅有 `GetNamedPipeClientProcessId`/`GetTokenInformation`，无 impersonation，根治属中等规模工程。其余 Major/Minor 与 8 项实机待验证项列入后续批次。
+
+## v4.29 权限架构三项：IPC 授权、console 信任、落盘身份校验（2026-12-10 下午）
+
+- **背景**：处置复审报告三项 Critical（N-01 任意目录写盘、N-02 DACL/只读 RPC 跨用户泄露、N-03 console 无条件信任）。用户明确接受 UI/多用户行为变化。
+- **N-02（DACL + 只读 RPC）**：① 服务安装（`--install`）时把安装者 SID 写入 `%ProgramData%\HyPerNet\install.sid`，`pipe::installed_sddl()` 据此生成 `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;<SID>)`，不再授予 `IU`（所有交互用户）；文件缺失（开发/console）回退默认，不破坏本地调试。② `DOWNLOAD_LIST`/`DOWNLOAD_STATUS` 纳入授权列表（需受信 + 两阶段认证），防止跨用户读取任务 URL/落盘路径/出口。③ 配套 N-04 缓解：服务模式 `trusted` 增加 `process::is_install_user(pid)`，避免安装 HKLM 策略（只固定 Bridge）后 UI 的只读探测被误拒。
+- **N-03（console 信任）**：`handle_session` 的 `trusted` 在 console 模式下不再无条件为真，改为 `process::same_user(pid) || process::is_elevated(pid)`——仅同登录用户或已提权客户端可执行变更，堵住普通用户借管理员前台 Core 改路由/代理。
+- **N-01（落盘身份校验）**：`pipe.rs` 新增 `ImpersonateNamedPipeClient`/`RevertToSelf`（RAII `Impersonation`，Drop 必回滚，覆盖提前返回与 panic）；服务模式下 `handle_session` 在 impersonation 内调用 `process::known_folder_downloads()`（`SHGetKnownFolderPath(FOLDERID_Downloads)`）解析**调用者**下载目录；`download.start` 新增 `policy::ensure_under` 校验 `target_dir` 必须位于该目录之下，无法确认时 fail-closed 拒绝。console 模式 Core 本就以调用者身份运行，直接取当前身份目录（普通用户无 `SeImpersonatePrivilege`）。
+- **`ensure_under` 正确性**：canonicalize 后做大小写归一（Windows 路径不敏感）并检查目录边界，避免 `Downloads2` 被 `Downloads` 前缀误判；重解析点由 canonicalize 展开。
+- **验证**：`cargo test --workspace` 136 passed / 0 failed / 3 ignored（新增 5 项：`ensure_under` 边界、`download.start` 越界拒绝、调用者目录未知 fail-closed、SDDL 构造与回退）；`tsc --noEmit` 通过；release Core/App 编译通过；实机 console 模式 `--ping` 五项全过（未握手拒绝/握手认证/ping/status/未知方法拒绝），`--download-list` 在同用户 + 认证下正常返回 `{"tasks":[]}`，证明授权未误伤合法客户端。
+- **行为变化**：服务安装后，非安装用户的交互账户无法连接管道（多用户隔离生效）；console 模式仅同用户/管理员可执行变更。单用户场景无感。
+- **未实机验证**：服务模式（LocalSystem）的 impersonation 路径需 `--install` 安装服务后复验；多用户场景需第二账户验证 DACL 拒绝。
