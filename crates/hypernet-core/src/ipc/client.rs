@@ -340,6 +340,24 @@ pub fn app_stats(pipe_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// `--diagnostic [输出路径]`：一键诊断包（P3 §8.1）。
+///
+/// 传路径时把结构化快照写入该文件（UTF-8 JSON），不传则打印到 stdout。
+/// 导出目录须已存在；失败返回明确错误，不静默吞掉。
+pub fn diagnostic_run(pipe_path: &str, out: Option<&str>) -> Result<()> {
+    let r = rpc_call(pipe_path, proto::methods::DIAGNOSTIC_RUN, serde_json::Value::Null)?;
+    let text = serde_json::to_string_pretty(&r)?;
+    match out {
+        Some(path) => {
+            std::fs::write(path, format!("{text}\n"))
+                .map_err(|e| anyhow::anyhow!("写入诊断包 {path} 失败: {e}"))?;
+            println!("诊断包已导出: {path}");
+        }
+        None => println!("{text}"),
+    }
+    Ok(())
+}
+
 /// `--download-cancel <task_id>`：取消接管任务（诊断/回归用，与 UI 取消按钮同 RPC）。
 pub fn download_cancel(pipe_path: &str, task_id: &str) -> Result<()> {
     let params = serde_json::json!({ "task_id": task_id });

@@ -11,13 +11,55 @@
   - 本脚本只做开发/手动加载验证；生产部署（Program Files 受保护路径）留到 P3。
 #>
 param(
-    [Parameter(Mandatory = $true)]
     [string]$BridgeExe,
 
-    [string]$ExtensionId = "REPLACE_WITH_EXTENSION_ID"
+    [string]$ExtensionId = "REPLACE_WITH_EXTENSION_ID",
+
+    [switch]$Unregister
 )
 
 $ErrorActionPreference = "Stop"
+
+$roots = @(
+    "HKCU:\Software\Google\Chrome\NativeMessagingHosts",
+    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts"
+)
+
+# P3 卸载路径：删除 Chrome/Edge 的 host 子键与 manifest 文件。
+# 只删 HyPerNet 自己的项，不动用户其他 Native Messaging host。
+if ($Unregister) {
+    foreach ($root in $roots) {
+        $hostKey = Join-Path $root "com.hypernet.bridge"
+        if (Test-Path -LiteralPath $hostKey) {
+            Remove-Item -LiteralPath $hostKey -Recurse -Force
+            Write-Output "UNREGISTERED: $hostKey"
+        }
+        if (Test-Path -LiteralPath $root) {
+            $item = Get-Item -LiteralPath $root
+            if ($item.GetValueNames() -contains "com.hypernet.bridge") {
+                Remove-ItemProperty -LiteralPath $root -Name "com.hypernet.bridge" -Force
+                Write-Output "CLEANED: $root\com.hypernet.bridge (命名值)"
+            }
+        }
+    }
+    $localAppData = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($localAppData) -and $env:USERPROFILE) {
+        $localAppData = Join-Path $env:USERPROFILE "AppData\Local"
+    }
+    if ($localAppData) {
+        $manifest = Join-Path $localAppData "HyPerNet\native-host\com.hypernet.bridge.json"
+        if (Test-Path -LiteralPath $manifest) {
+            Remove-Item -LiteralPath $manifest -Force
+            Write-Output "REMOVED: $manifest"
+        }
+    }
+    Write-Output "Native Messaging host 已注销。"
+    exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($BridgeExe)) {
+    throw "注册模式需要 -BridgeExe 参数；卸载请加 -Unregister。"
+}
 
 if (-not (Test-Path -LiteralPath $BridgeExe -PathType Leaf)) {
     throw "找不到 Bridge 可执行文件: $BridgeExe"
@@ -50,11 +92,6 @@ $manifest = [ordered]@{
 }
 $json = $manifest | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText($manifestPath, $json, [System.Text.UTF8Encoding]::new($false))
-
-$roots = @(
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts",
-    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts"
-)
 
 # 逐级创建缺失的父键：New-Item -Force 在父键不存在时会尝试删除已存在项，
 # 报"该子项不存在，因此无法删除子项目录树"（本机 Chrome 父链不存在时实测）。

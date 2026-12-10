@@ -774,3 +774,20 @@ P1 剩余核心项一次做完，单测 20→28：
 - **T-23**：冷缓存并行 `cargo test` 的 Tauri codegen `os error 5` 记录为构建环境风险，未改工程配置；复现步骤保留在审查报告第六节。
 - **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **157 passed / 0 failed**；`tsc --noEmit && vite build` 通过（bundle `index-B_CZDYZ_.js`）；UI 回归 13+6+14+16 项与 `verify-fallback.mjs` 全通过；三个 PowerShell 脚本语法/BOM 校验通过；release Core/App 已替换为新二进制。
 - **仍需人工**：禁 TCP/53 网络下 E1/E2 实机验证、服务模式下 `start-tun.ps1` 单 Core 验证、双用户 DACL 与安装 ACL 验证、`tun2socks_path` 注入验证、WebView 沙箱第二机验证。当前运行中的提权 Core 仍持有旧 exe 句柄，归档后 `release\hypernet-core.exe.previous-20261210-185221` 须在该进程退出后删除。
+
+## v4.42 关闭第三轮遗留四项风险（2026-12-10 晚）
+
+- **T-24（出口误伤）**：`socks5.rs`/`http.rs` 重试循环不再对所有失败出口无条件 `report_failure`；健康归因统一交给 `tcp_connect`，只有超时/网络不可达(10051)/主机不可达(10065)/地址不可用(10049) 计入冷却，refused/reset 不误伤好链路。提取 `is_link_failure` 纯函数并补边界单测。
+- **T-25（UDP 非回环丢包）**：UDP ASSOCIATE 入口从固定绑 `127.0.0.1` 改为绑定控制连接对端 IP，BND 字段同步返回实际地址；修正 N-25 源 IP 校验在非回环连接下全量丢包的问题。
+- **T-26（PID 错归属）**：`clientid` 的 TCP 连接表快照改为返回 `(本地IP, 端口, PID)`，`pid_of_peer` 同时匹配 IP 与端口，避免不同本地地址同号端口互相串账。
+- **T-27（续传误判）**：`Validator::matches` 要求至少一个双方均存在的可比对维度；新增 `can_compare`，`decide_resume` 在无公共维度时降级单流（Downgrade）而非全量重下（Discard）。
+- **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **160 passed / 0 failed**（新增 3 项）；UI `tsc --noEmit && vite build` 通过；UI 回归 13+6+14+16 项全通过。提交 `e12c414`。
+
+## v4.43 P3 产品化基础（2026-12-10 晚）
+
+- **诊断包 `diagnostic.run`**（设计 §8.1）：协议层新增方法常量与 `DiagnosticResult`/`DiagnosticAdapter`/`DiagnosticRoute`/`DiagnosticDataPlane`/`DiagnosticEgress`；server 汇总真实网卡（含 MTU/oper_status）、真实 IPv4 路由表（排查 /1 残留）、隧道/代理状态、任务数。未接入的调度权重、WFP 命中、L3 出口验证、安全事件如实列入 `unverified`，不伪造数据。
+- **CLI**：`hypernet-core.exe --diagnostic [路径]` 导出 JSON，不传则打印；纳入只读敏感方法放行集。
+- **卸载注销**：`register-native-host.ps1` 新增 `-Unregister`，删除 Chrome/Edge host 子键与 manifest，只删自有项；语法/BOM 校验通过。
+- **安装包框架**：新增 `installer/hypernet.iss`（Inno Setup）：文件清单、`--install`/`--uninstall` 顺序、升级前停服、Native Messaging 清理钩子。状态详见 `Doc/P3_产品化状态_20261210.md`。
+- **实机验收进展**：E1 单出口代理转发实测 HTTP 200、出口真实吞吐非零、app.stats 正常。**阻碍**：WLAN(IfIndex 14) 当前 Disconnected，仅 LAN=11 Up，双链路聚合效率与吞吐复测无法进行；当前会话非管理员，TUN/服务安装/双用户 DACL 需用户提权配合。
+- **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **160 passed / 0 failed**；诊断包实机导出成功（含真实网卡/路由/未验证标注）。

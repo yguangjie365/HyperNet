@@ -111,6 +111,8 @@ pub mod methods {
     pub const DOWNLOAD_LIST: &str = "download.list";
     /// 进程级连接与速率统计（应用加速页数据源，只读）。
     pub const APP_STATS: &str = "app.stats";
+    /// 一键诊断包：汇总网卡/隧道/代理/调度快照（P3 §8.1，只读）。
+    pub const DIAGNOSTIC_RUN: &str = "diagnostic.run";
 }
 
 /// 扩展 ↔ Bridge（Native Messaging）消息类型常量（设计 §3.2）。
@@ -535,6 +537,80 @@ pub struct AppStatEntry {
     pub proxied_bytes: u64,
     /// 经本代理的瞬时速率（字节/秒，按两次采样差值计算）。
     pub bytes_per_sec: u64,
+}
+
+// ---------------------------------------------------------------------------
+// P3 诊断包（详细设计 §8.1）：一键导出结构化状态快照
+// ---------------------------------------------------------------------------
+
+/// `diagnostic.run` 结果：现场问题的结构化快照，避免"现场猜原因"。
+///
+/// 设计 §8.1 要求至少含网卡表、Wintun IfIndex、WFP 状态、活跃流、调度权重、
+/// 最近安全事件。当前实现提供其中可由 Core 直接观测的子集；WFP 命中计数与
+/// L3 出口验证尚未接入（如实标注 `unverified`），不伪造数据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticResult {
+    /// 导出时刻（Unix 秒）。
+    pub timestamp: u64,
+    /// Core 运行模式（console/service）。
+    pub mode: String,
+    /// 协议版本。
+    pub protocol: u32,
+    /// 网卡快照（真实枚举结果）。
+    pub adapters: Vec<DiagnosticAdapter>,
+    /// IPv4 路由表快照（排查 /1 路由残留与崩溃回滚）。
+    pub routes: Vec<DiagnosticRoute>,
+    /// 数据面状态摘要。
+    pub data_plane: DiagnosticDataPlane,
+    /// 接管任务数。
+    pub download_tasks: usize,
+    /// 尚未接入验证的维度（如实列出，不伪造）。
+    pub unverified: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticAdapter {
+    pub if_index: u32,
+    pub name: String,
+    pub kind: String,
+    pub ipv4: Option<String>,
+    pub mtu: u32,
+    /// oper_status == Up 且非虚拟网卡。仅表示接口可用，不代表正在被聚合。
+    pub healthy: bool,
+}
+
+/// 真实 IPv4 路由表条目（来自 GetIpForwardTable2），用于排查 /1 路由残留。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticRoute {
+    pub destination: String,
+    pub prefix_length: u8,
+    pub next_hop: String,
+    pub interface_index: u32,
+    pub metric: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticDataPlane {
+    /// 隧道（TUN）是否在跑。
+    pub tunnel_running: bool,
+    /// 系统代理是否在跑。
+    pub proxy_running: bool,
+    /// 代理端口。
+    pub proxy_port: Option<u16>,
+    /// 出口健康快照（每卡权重/locale）。
+    pub egress: Vec<DiagnosticEgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticEgress {
+    pub if_index: u32,
+    pub name: String,
+    pub ipv4: Option<String>,
+    pub busy: usize,
+    pub bytes_per_sec: f64,
+    pub cooling: bool,
+    pub consec_fail: u32,
+    pub cooldown_left_ms: u64,
 }
 
 // ---------------------------------------------------------------------------

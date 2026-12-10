@@ -235,6 +235,81 @@ fn proxy_status_result(st: &crate::tunnel::ProxyStatus) -> proto::ProxyStatusRes
     }
 }
 
+/// P3 §8.1：一键诊断包——汇总现场可观测的状态，避免"现场猜原因"。
+/// 所有数据都取自真实运行时状态，未接入验证的维度如实列入 `unverified`。
+fn build_diagnostic(state: &Arc<CoreState>) -> proto::DiagnosticResult {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let adapters = hypernet_nics::enumerate_adapters()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| proto::DiagnosticAdapter {
+            if_index: a.if_index,
+            name: a.name,
+            kind: if a.looks_virtual { "virtual" } else { "physical" }.into(),
+            ipv4: a.ipv4.map(|ip| ip.to_string()),
+            mtu: a.mtu,
+            healthy: a.oper_status == 1 && !a.looks_virtual,
+        })
+        .collect();
+
+    // 真实 IPv4 路由表：崩溃安全/回滚验收时可直接看到 /1 路由是否残留。
+    let routes = hypernet_nics::route2::dump_routes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| proto::DiagnosticRoute {
+            destination: r.destination.to_string(),
+            prefix_length: r.prefix_length,
+            next_hop: r.next_hop.to_string(),
+            interface_index: r.interface_index,
+            metric: r.metric,
+        })
+        .collect();
+
+    let tunnel_st = state.tunnel.status();
+    let proxy_st = state.tunnel.proxy_status();
+    let egress = proxy_st
+        .egress
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| proto::DiagnosticEgress {
+            if_index: e.if_index,
+            name: e.name,
+            ipv4: e.ipv4,
+            busy: e.busy,
+            bytes_per_sec: e.bytes_per_sec,
+            cooling: e.cooling,
+            consec_fail: e.consec_fail,
+            cooldown_left_ms: e.cooldown_left_ms,
+        })
+        .collect();
+
+    proto::DiagnosticResult {
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        mode: state.mode.to_string(),
+        protocol: proto::PROTOCOL_VERSION,
+        adapters,
+        routes,
+        data_plane: proto::DiagnosticDataPlane {
+            tunnel_running: tunnel_st.running,
+            proxy_running: proxy_st.running,
+            proxy_port: proxy_st.port,
+            egress,
+        },
+        download_tasks: state.downloads.list().len(),
+        unverified: vec![
+            "调度权重快照：scheduler 内部状态未暴露给诊断 RPC".into(),
+            "WFP 过滤器状态与命中计数：尚未接入诊断 RPC".into(),
+            "出口三级验证 L3（远端回显源地址）：需对端探测能力，当前未验证".into(),
+            "最近安全事件日志：结构化事件流尚未接入诊断包".into(),
+        ],
+    }
+}
+
 fn dispatch(
     req: &proto::Request,
     state: &Arc<CoreState>,
@@ -291,7 +366,7 @@ fn dispatch(
     }
     // 只读敏感方法（download.list/status）：允许安装用户（UI 只读探测），
     // 但仍要求两阶段认证。变更方法不受此放行（N-04）。
-    if matches!(req.method.as_str(), DOWNLOAD_LIST | DOWNLOAD_STATUS | APP_STATS) {
+    if matches!(req.method.as_str(), DOWNLOAD_LIST | DOWNLOAD_STATUS | APP_STATS | DIAGNOSTIC_RUN) {
         if !trusted_read {
             logging::warn(format!(
                 "拒绝未受信客户端的只读敏感请求 pid={pid} method={}",
@@ -684,6 +759,11 @@ fn dispatch(
                 serde_json::to_value(proxy_status_result(&st)).unwrap_or_default(),
             )
         }
+
+        DIAGNOSTIC_RUN => proto::Response::ok(
+            req.id.clone(),
+            serde_json::to_value(build_diagnostic(state)).unwrap_or_default(),
+        ),
 
         ENGINE_SHUTDOWN => {
             // 服务模式下生命周期归 SCM，不接受客户端要求退出

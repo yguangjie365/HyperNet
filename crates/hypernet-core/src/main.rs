@@ -55,6 +55,15 @@ fn main() {
                 1
             }
         },
+        Some("--diagnostic") => {
+            match ipc::client::diagnostic_run(proto::CORE_PIPE_PATH, args.get(1).map(String::as_str)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("diagnostic 失败: {e:#}");
+                    1
+                }
+            }
+        }
         Some("--download-cancel") => match args.get(1).map(String::as_str) {
             Some(id) => match ipc::client::download_cancel(proto::CORE_PIPE_PATH, id) {
                 Ok(()) => 0,
@@ -106,7 +115,8 @@ fn print_help() {
            hypernet-core --proxy-stop   停止内置代理\n\
            hypernet-core --proxy-status 查询内置代理状态\n\
            hypernet-core --download-list 列出接管任务（含每出口字节贡献）\n\
-           hypernet-core --app-stats 进程级连接与经代理吞吐（应用加速诊断）\n\
+           hypernet-core --app-stats 进程级连接与经代理吞吐（应用加速诊断）
+           hypernet-core --diagnostic [路径] 一键诊断包（导出 JSON，不传则打印）\n\
            hypernet-core --download-cancel <task_id> 取消指定接管任务\n\
            hypernet-core --install    安装服务（需管理员，走 Service API 不用 sc.exe）\n\
            hypernet-core --uninstall  卸载服务（需管理员）\n\
