@@ -35,7 +35,7 @@ fn main() {
         Some("--tunnel-start") => run_tunnel_start(args.get(1).map(String::as_str)),
         Some("--tunnel-stop") => run_tunnel_stop(),
         Some("--tunnel-status") => run_tunnel_status(),
-        Some("--proxy-start") => run_proxy_start(args.get(1).map(String::as_str)),
+        Some("--proxy-start") => run_proxy_start(&args),
         Some("--proxy-stop") => run_proxy_stop(),
         Some("--proxy-status") => run_proxy_status(),
         Some("--install") => run_install(),
@@ -198,11 +198,24 @@ fn run_tunnel_status() -> i32 {
     }
 }
 
-fn run_proxy_start(port: Option<&str>) -> i32 {
-    let port = port
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or_else(|| hypernet_config::EngineConfig::load().proxy_port);
-    match ipc::client::proxy_start(proto::CORE_PIPE_PATH, port) {
+fn run_proxy_start(args: &[String]) -> i32 {
+    // 语法：--proxy-start [port] [if_index...]
+    // 仅给 port 时出口取配置默认；给 indices 则精确指定出口子集。
+    let mut port: Option<u16> = None;
+    let mut indices: Vec<u32> = Vec::new();
+    for a in args.iter().skip(1) {
+        let n: u32 = match a.parse() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if port.is_none() && indices.is_empty() {
+            port = Some(n as u16); // 首个数字按端口解释（保持向后兼容）
+        } else {
+            indices.push(n);
+        }
+    }
+    let port = port.unwrap_or_else(|| hypernet_config::EngineConfig::load().proxy_port);
+    match ipc::client::proxy_start(proto::CORE_PIPE_PATH, port, &indices) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("proxy-start 失败: {e:#}");

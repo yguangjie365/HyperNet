@@ -17,7 +17,9 @@ use crate::chunks::{plan_chunks, Chunk, ChunkPlan};
 use crate::http::{self, HeadInfo, HttpError};
 use crate::integrity::{Validator, PartMetadata};
 
-/// 每主机并发硬上限（设计 §3.4：每卡 8 / 全局 32，本步直连先取 8）。
+/// 每主机并发硬上限（设计 §3.4：每卡 8 / 全局 32）。
+/// 注意语义是【每出口】的连接数：总并发 = 每出口并发 × 出口数，
+/// 否则多出口只是把固定 8 个连接重新分布，总吞吐不变（双出口实测）。
 const DEFAULT_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,8 +202,11 @@ fn run_download(
     })?;
     *total_out.lock().expect("total lock") = Some(total);
 
-    // 2) 分块计划。
-    let plan = plan_chunks(Some(total), head.supports_range, DEFAULT_CONCURRENCY);
+    // 2) 分块计划。并发连接数按【每出口 8】计算：
+    //    双出口 16 连接，各链路独立打满（单链路单连接实测仅 ~3MB/s）。
+    let egress_count = request.egress.as_ref().map(|e| e.len().max(1)).unwrap_or(1);
+    let total_connections = DEFAULT_CONCURRENCY * egress_count;
+    let plan = plan_chunks(Some(total), head.supports_range, total_connections);
     let final_path = request.target_dir.join(sanitize_filename(&request.filename));
     let part_path = request.target_dir.join(format!(
         "{}.hypernet.part",
@@ -221,6 +226,7 @@ fn run_download(
     let validator = Validator::new(head.etag, head.last_modified);
 
     let egress = request.egress.clone().unwrap_or_default();
+    let total_connections = DEFAULT_CONCURRENCY * egress.len().max(1);
 
     let ranged_ok = match plan {
         ChunkPlan::Ranged { chunks, .. } => {
@@ -233,6 +239,7 @@ fn run_download(
                 downloaded,
                 total,
                 &egress,
+                total_connections,
             )?;
             if !ok {
                 // 服务器对 Range 限速/封禁（如 voidtools 实测 14KB/s）：
@@ -303,13 +310,15 @@ fn run_ranged(
     downloaded: &Arc<AtomicU64>,
     total: u64,
     egress: &[String],
+    total_connections: usize,
 ) -> anyhow::Result<bool> {
     // 用通道分发块索引，工作线程竞争领取（工作窃取雏形）。
     let queue: Arc<std::sync::Mutex<Vec<usize>>> =
         Arc::new(std::sync::Mutex::new((0..chunks.len()).collect()));
     let mut handles = Vec::new();
 
-    for _ in 0..DEFAULT_CONCURRENCY.min(chunks.len()) {
+    // worker 数 = 每出口并发 × 出口数（总连接数）；上限仍受块数约束。
+    for _ in 0..total_connections.min(chunks.len()) {
         let queue = Arc::clone(&queue);
         let cancel = Arc::clone(cancel);
         let downloaded = Arc::clone(downloaded);

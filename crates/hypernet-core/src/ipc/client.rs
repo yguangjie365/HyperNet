@@ -265,13 +265,20 @@ fn default_tunnel_params(tun2socks: Option<String>) -> serde_json::Value {
 }
 
 /// 仅启动内置代理（E1 系统代理模式，不建 TUN、不改路由）。
-pub fn proxy_start(pipe_path: &str, port: u16) -> Result<()> {
-    let if_indices = default_if_indices();
-    if if_indices.is_empty() {
-        return Err(anyhow!("未找到候选出口网卡，请设置 HYPERNET_IF_INDEXES"));
-    }
+///
+/// `if_indices` 为空时回退配置默认（EngineConfig.if_indices）。
+pub fn proxy_start(pipe_path: &str, port: u16, if_indices: &[u32]) -> Result<()> {
+    let indices = if if_indices.is_empty() {
+        let cfg = default_if_indices();
+        if cfg.is_empty() {
+            return Err(anyhow!("未找到候选出口网卡，请设置 HYPERNET_IF_INDEXES"));
+        }
+        cfg
+    } else {
+        if_indices.to_vec()
+    };
     let params = serde_json::json!({
-        "if_indices": if_indices,
+        "if_indices": indices,
         "proxy_port": port,
     });
     let r = rpc_call(pipe_path, proto::methods::PROXY_START, params)?;
