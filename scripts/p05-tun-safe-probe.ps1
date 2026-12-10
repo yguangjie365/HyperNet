@@ -12,7 +12,8 @@
 # 需要管理员；建议在无进行中任务、可接受 ~30s 网络抖动的窗口执行。
 
 param(
-    [string]$Root      = "D:\MyProject\Rust\HyPerNet",
+    # N-27：默认取脚本所在目录的父目录（仓库根），不再硬编码某台机器的路径。
+    [string]$Root      = (Split-Path -Parent $PSScriptRoot),
     [string]$Tun2socks = "",
     [int]$ProbeCount   = 6,     # 探针轮数（每轮 ~3s，TUN 挂载期）
     [int]$FailLimit    = 2      # 连续失败阈值，达到即回滚

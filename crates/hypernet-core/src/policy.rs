@@ -22,6 +22,8 @@ const SCHEMA_VERSION: u32 = 1;
 const VALUE_SCHEMA: &str = "SchemaVersion";
 const VALUE_PATH: &str = "BridgePath";
 const VALUE_SHA256: &str = "BridgeSHA256";
+/// N-04：额外受信映像（UI 等），JSON 数组 `[[path, sha256], ...]`。
+const VALUE_EXTRA: &str = "ExtraEntries";
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -87,6 +89,9 @@ pub struct TrustPolicy {
     pub schema: u32,
     pub bridge_path: PathBuf,
     pub bridge_sha256: String,
+    /// N-04：额外受信映像（UI 等），(路径, SHA256)。
+    /// 策略不再只认单个 Bridge，否则安装策略后 UI 的变更 RPC 会被误拒。
+    pub extra: Vec<(PathBuf, String)>,
 }
 
 /// 读取 HKLM 策略。`Ok(None)` = 未安装（开发期回退同目录规则）；
@@ -124,10 +129,20 @@ fn read_policy(key: isize) -> anyhow::Result<TrustPolicy> {
     if path.trim().is_empty() || !valid_sha256_hex(&digest) {
         return Err(anyhow::anyhow!("授信策略路径或 SHA256 值无效"));
     }
+    // N-04：额外映像列表可选；解析失败视为无额外项（不阻断 Bridge 校验）。
+    let extra = read_sz(key, VALUE_EXTRA)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<(String, String)>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(p, h)| !p.trim().is_empty() && valid_sha256_hex(h))
+        .map(|(p, h)| (PathBuf::from(p), h.to_ascii_lowercase()))
+        .collect();
     Ok(TrustPolicy {
         schema,
         bridge_path: PathBuf::from(path),
         bridge_sha256: digest.to_ascii_lowercase(),
+        extra,
     })
 }
 
@@ -277,10 +292,31 @@ pub fn install(bridge: &Path) -> anyhow::Result<TrustPolicy> {
         unsafe { RegCloseKey(key) };
         return Err(e);
     }
+    // N-04：自动把 Bridge 同目录的 UI 纳入白名单（存在且可哈希时）。
+    // 否则安装策略后 UI 的变更 RPC 会被误拒，只能靠"安装用户"身份绕过，
+    // 那会让安装用户下的任意进程都能执行变更，策略的哈希绑定形同虚设。
+    let mut extra: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(dir) = bridge.parent() {
+        let ui = dir.join("hypernet-app.exe");
+        if let Ok(c) = ui.canonicalize() {
+            if let Ok(h) = sha256_file(&c) {
+                if valid_sha256_hex(&h) {
+                    extra.push((c, h.to_ascii_lowercase()));
+                }
+            }
+        }
+    }
+    let extra_json = serde_json::to_string(
+        &extra
+            .iter()
+            .map(|(p, h)| (p.to_string_lossy().to_string(), h.clone()))
+            .collect::<Vec<_>>(),
+    )?;
     // 阶段 2：写值并提交。
     let result = (|| -> anyhow::Result<()> {
         write_sz(key, VALUE_PATH, &bridge.to_string_lossy())?;
         write_sz(key, VALUE_SHA256, &digest)?;
+        write_sz(key, VALUE_EXTRA, &extra_json)?;
         write_u32(key, VALUE_SCHEMA, SCHEMA_VERSION)?;
         Ok(())
     })();
@@ -291,6 +327,7 @@ pub fn install(bridge: &Path) -> anyhow::Result<TrustPolicy> {
         schema: SCHEMA_VERSION,
         bridge_path: bridge,
         bridge_sha256: digest,
+        extra,
     })
 }
 
@@ -312,21 +349,31 @@ pub fn verify(image: &str, policy: &TrustPolicy) -> Option<String> {
     let Ok(candidate) = Path::new(image).canonicalize() else {
         return Some("客户端映像路径不存在".into());
     };
-    let Ok(pinned) = policy.bridge_path.canonicalize() else {
-        return Some("策略固定的 Bridge 路径不存在".into());
-    };
-    if !candidate.eq_ignore_ascii_case_path(&pinned) {
-        return Some(format!(
-            "客户端映像路径不符: {} ≠ {}",
-            candidate.display(),
-            pinned.display()
-        ));
+    // N-04：按多映像白名单校验（Bridge + UI 等），不再只认单个 Bridge。
+    let mut entries: Vec<(&Path, &str)> = vec![(
+        policy.bridge_path.as_path(),
+        policy.bridge_sha256.as_str(),
+    )];
+    for (p, h) in &policy.extra {
+        entries.push((p.as_path(), h.as_str()));
     }
-    match sha256_file(&candidate) {
-        Ok(digest) if digest.eq_ignore_ascii_case(&policy.bridge_sha256) => None,
-        Ok(_) => Some("客户端映像 SHA256 与策略不符（二进制被替换）".into()),
-        Err(e) => Some(format!("无法校验客户端 SHA256: {e}")),
+    for (pinned, expected) in entries {
+        let Ok(pinned) = pinned.canonicalize() else {
+            continue;
+        };
+        if !candidate.eq_ignore_ascii_case_path(&pinned) {
+            continue;
+        }
+        return match sha256_file(&candidate) {
+            Ok(digest) if digest.eq_ignore_ascii_case(expected) => None,
+            Ok(_) => Some("客户端映像 SHA256 与策略不符（二进制被替换）".into()),
+            Err(e) => Some(format!("无法校验客户端 SHA256: {e}")),
+        };
     }
+    Some(format!(
+        "客户端映像不在策略白名单: {}",
+        candidate.display()
+    ))
 }
 
 /// Windows 路径大小写不敏感比较（UTF-8 层近似，避免依赖 windows crate 类型）。
@@ -370,6 +417,7 @@ mod tests {
             schema: 1,
             bridge_path: bridge.clone(),
             bridge_sha256: digest.clone(),
+            extra: Vec::new(),
         };
         assert_eq!(verify(bridge.to_str().unwrap(), &policy), None);
 

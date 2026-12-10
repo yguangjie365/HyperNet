@@ -167,16 +167,24 @@ fn do_connect(
     let mut last_err = None;
     let mut connected = None;
     let mut tried: Vec<usize> = Vec::with_capacity(n);
+    let mut failed: Vec<usize> = Vec::with_capacity(n);
     for _ in 0..n {
         let (idx, adapter) = pool.pick_excluding(&tried);
         match pool.tcp_connect(idx, target, egress::CONNECT_TIMEOUT) {
             Ok((s, guard)) => {
+                // N-18：其他出口成功而此前出口失败，说明失败更可能是链路问题
+                // 而非目标问题，补计一次健康失败，避免该出口在后续请求中继续
+                // 被高权重优先选中（refused/reset 本身不计冷却）。
+                for f in &failed {
+                    pool.scheduler().report_failure(*f);
+                }
                 connected = Some((idx, adapter, s, guard));
                 break;
             }
             Err(e) => {
                 crate::log(format!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name));
                 tried.push(idx);
+                failed.push(idx);
                 last_err = Some(e);
             }
         }
@@ -211,6 +219,10 @@ fn do_connect(
 // ---------------------------------------------------------------------------
 
 fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
+    // N-25：控制连接对端 IP，用于校验 UDP 来源，防止本机其他进程先发包抢占会话。
+    let peer_ip = peer
+        .rsplit_once(':')
+        .and_then(|(ip, _)| ip.parse::<std::net::IpAddr>().ok());
     // 客户端发来的 UDP 入口。绑回环即可——客户端就在本机（tun2socks）。
     let front = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .context("创建 UDP 入口 socket 失败")?;
@@ -293,9 +305,14 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
         match front.recv_from(&mut buf) {
             Ok((n, from)) => {
                 if let Some(a) = from.as_socket() {
-                    // N-25：只接受首个来源并锁定，防止本机其他进程覆盖
-                    // client_udp 后劫持下行响应（监听仅 127.0.0.1，风险有限
-                    // 但仍应隔离）。
+                    // N-25：UDP 源 IP 必须与控制连接一致，防止本机其他进程
+                    // 先发包抢占会话。端口取首个包（客户端可能未在 ASSOCIATE
+                    // 请求中声明端口）。
+                    if let Some(want) = peer_ip {
+                        if a.ip() != want {
+                            continue;
+                        }
+                    }
                     let mut cur = client_udp.lock().unwrap();
                     if cur.is_none() {
                         *cur = Some(a);

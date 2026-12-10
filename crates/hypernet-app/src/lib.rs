@@ -65,9 +65,9 @@ pub fn run() {
             // 窗口在代码里创建而非 tauri.conf.json：只有这里才能把
             // additional_browser_args 真正传给 WebView2。
             //
-            // --no-sandbox：本机 WebView2 158 在默认沙箱下渲染进程不导航，
-            // 窗口整片纯白（CDP 页面目标 url 为空、脚本不执行）。实测加该参数后
-            // 页面立即加载。UI 只加载本地内嵌资源，攻击面有限。
+            // N-08：默认仍保留 --no-sandbox——本机 WebView2 158 在默认沙箱下
+            // 渲染进程不导航，窗口整片纯白。设置 HYPERNET_WEBVIEW_SANDBOX=1
+            // 可启用沙箱用于验证是否已修复；确认无白屏后应移除该参数。
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("HyPerNet")
                 .inner_size(1180.0, 760.0)
@@ -75,9 +75,7 @@ pub fn run() {
                 .decorations(false)
                 .resizable(true)
                 .center()
-                .additional_browser_args(
-                    "--no-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
-                )
+                .additional_browser_args(&webview_args())
                 .build()?;
 
             let _ = &window;
@@ -95,4 +93,18 @@ pub fn run() {
             let _ = sysproxy::disable();
         }
     });
+}
+
+/// WebView2 启动参数（N-08）。
+///
+/// 默认保留 `--no-sandbox` 以兼容本机 WebView2 158（默认沙箱下渲染进程不导航，
+/// 窗口纯白）。设置 `HYPERNET_WEBVIEW_SANDBOX=1` 时不加该参数，用于验证沙箱
+/// 是否已可用；确认无白屏后应删除默认分支。
+fn webview_args() -> String {
+    let base = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+    if std::env::var("HYPERNET_WEBVIEW_SANDBOX").as_deref() == Ok("1") {
+        base.to_string()
+    } else {
+        format!("--no-sandbox {base}")
+    }
 }

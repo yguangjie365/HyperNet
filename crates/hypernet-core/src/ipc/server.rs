@@ -69,11 +69,12 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
     //   若放行所有本地进程，普通用户可借提权 Core 改路由/代理。
     // - 服务模式：只允许同目录/受信目录/管理员客户端。
     let trusted = if state.mode == "console" {
-        process::same_user(pid) || process::is_elevated(pid)
+        // N-03：同用户 **且完整性匹配**。Core 以管理员启动时，普通用户进程
+        // 与 Core 的用户 SID 相同但完整性级别更低，不应允许变更操作。
+        let core_elevated = process::is_elevated(std::process::id());
+        process::same_user(pid) && (!core_elevated || process::is_elevated(pid))
     } else {
-        // 服务模式：策略/同目录/管理员，或安装用户（UI 与 Bridge 均属该用户，
-        // 避免安装 HKLM 策略后 UI 的只读探测被误拒，见 N-04）。
-        process::is_trusted_client(&image, pid) || process::is_install_user(pid)
+        process::is_trusted_client(&image, pid)
     };
     state.sessions.fetch_add(1, Ordering::AcqRel);
     let _session_count = SessionCountGuard(Arc::clone(&state));
@@ -236,6 +237,9 @@ fn dispatch(
 ) -> proto::Response {
     use proto::methods::*;
 
+    // N-04：只读敏感方法允许安装用户（UI 的只读探测），变更方法不认该身份。
+    let trusted_read = trusted || process::is_install_user(pid);
+
     // 变更操作授权（复审 R7 + 两阶段认证）：
     // 1) 只读方法默认对本机交互用户开放；但 `download.*` 涉及任务 URL/路径/出口，
     //    属于敏感数据，一并纳入授权，防止跨用户读取（复审 N-02）。
@@ -249,7 +253,6 @@ fn dispatch(
         req.method.as_str(),
         TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
         | DOWNLOAD_START | DOWNLOAD_CANCEL | DOWNLOAD_PROBE
-        | DOWNLOAD_LIST | DOWNLOAD_STATUS
     ) {
         if !trusted {
             logging::warn(format!(
@@ -267,6 +270,28 @@ fn dispatch(
                 "拒绝未完成两阶段认证的变更请求 pid={pid} method={}",
                 req.method
             ));
+            return proto::Response::err(
+                req.id.clone(),
+                proto::errors::NOT_AUTHENTICATED,
+                "请先完成 engine.hello + engine.auth 两阶段认证",
+            );
+        }
+    }
+    // 只读敏感方法（download.list/status）：允许安装用户（UI 只读探测），
+    // 但仍要求两阶段认证。变更方法不受此放行（N-04）。
+    if matches!(req.method.as_str(), DOWNLOAD_LIST | DOWNLOAD_STATUS) {
+        if !trusted_read {
+            logging::warn(format!(
+                "拒绝未受信客户端的只读敏感请求 pid={pid} method={}",
+                req.method
+            ));
+            return proto::Response::err(
+                req.id.clone(),
+                proto::errors::UNAUTHORIZED,
+                "客户端无权读取下载任务",
+            );
+        }
+        if !*auth_ok {
             return proto::Response::err(
                 req.id.clone(),
                 proto::errors::NOT_AUTHENTICATED,
@@ -458,22 +483,33 @@ fn dispatch(
             // 名字合法，不保证不撞车；一旦命中物理网卡，后续 /24 地址与 /1
             // 路由会叠加到该网卡上，整机流量被重定向甚至断网。
             // 允许同名但 looks_virtual 的残留 TUN（重启场景）。
-            if let Ok(adapters) = hypernet_nics::enumerate_adapters() {
-                if let Some(hit) = adapters
-                    .iter()
-                    .find(|a| a.name.eq_ignore_ascii_case(&params.tun_name) && !a.looks_virtual)
-                {
-                    logging::warn(format!(
-                        "tunnel.start 拒绝: tun_name '{}' 命中物理网卡 IfIndex {}",
-                        params.tun_name, hit.if_index
-                    ));
+            // N-16：枚举失败时不能跳过校验（fail-open），必须拒绝启动。
+            match hypernet_nics::enumerate_adapters() {
+                Ok(adapters) => {
+                    if let Some(hit) = adapters
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&params.tun_name) && !a.looks_virtual)
+                    {
+                        logging::warn(format!(
+                            "tunnel.start 拒绝: tun_name '{}' 命中物理网卡 IfIndex {}",
+                            params.tun_name, hit.if_index
+                        ));
+                        return proto::Response::err(
+                            req.id.clone(),
+                            proto::errors::INVALID_PARAMS,
+                            format!(
+                                "tun_name '{}' 与现有物理网卡同名（IfIndex {}），拒绝以避免改写系统路由",
+                                params.tun_name, hit.if_index
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    logging::warn(format!("tunnel.start 拒绝: 无法枚举网卡: {e:#}"));
                     return proto::Response::err(
                         req.id.clone(),
                         proto::errors::INVALID_PARAMS,
-                        format!(
-                            "tun_name '{}' 与现有物理网卡同名（IfIndex {}），拒绝以避免改写系统路由",
-                            params.tun_name, hit.if_index
-                        ),
+                        format!("无法枚举网卡，拒绝启动以避免误配: {e}"),
                     );
                 }
             }
@@ -684,7 +720,7 @@ fn dispatch(
                     .map(|h| (h.name.clone(), h.value.clone()))
                     .collect(),
             };
-            match hypernet_downloader::http::probe(&params.url, &curl, &ctx.for_url(&params.url)) {
+            match hypernet_downloader::http::probe(&params.url, &curl, &ctx.for_url(&params.url), None) {
                 Ok(info) => {
                     // 重定向后必须重新校验：初始 URL 合法不代表最终 URL 合法。
                     if let Err(reason) = hypernet_downloader::policy::check_url(&info.final_url) {
@@ -880,6 +916,8 @@ fn dispatch(
                 } else {
                     Some(params.user_agent.clone())
                 },
+                // N-01：把调用者下载目录带给引擎，落盘前二次校验。
+                allowed_root: caller_downloads.map(|p| p.to_path_buf()),
             };
             match state.downloads.start_with_id(
                 request,

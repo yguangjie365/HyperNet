@@ -102,16 +102,24 @@ fn connect_egress<'a>(
     let mut last_err = None;
     // N-18：记录已失败出口并在重试时排除，避免高权重坏出口被反复命中。
     let mut tried: Vec<usize> = Vec::with_capacity(n);
+    let mut failed: Vec<usize> = Vec::with_capacity(n);
     for _ in 0..n {
         let (idx, adapter) = pool.pick_excluding(&tried);
         match pool.tcp_connect(idx, target, egress::CONNECT_TIMEOUT) {
-            Ok((s, guard)) => return Ok((idx, adapter.clone(), s, guard)),
+            Ok((s, guard)) => {
+                // N-18：其他出口成功时补计此前失败出口的链路健康失败。
+                for f in &failed {
+                    pool.scheduler().report_failure(*f);
+                }
+                return Ok((idx, adapter.clone(), s, guard));
+            }
             Err(e) => {
                 crate::log(format!(
                     "[{peer}] 出口 {} 连接 {target} 失败: {e:#}",
                     adapter.name
                 ));
                 tried.push(idx);
+                failed.push(idx);
                 last_err = Some(e);
             }
         }

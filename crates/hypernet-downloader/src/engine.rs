@@ -87,6 +87,9 @@ pub struct DownloadRequest {
     pub headers: Vec<(String, String)>,
     pub cookies: Vec<http::Cookie>,
     pub user_agent: Option<String>,
+    /// N-01：调用者下载目录（服务模式经 impersonation 解析）。下载线程在
+    /// 打开 `.part` 前会再校验一次，缩小 RPC 校验与落盘之间的 TOCTOU 窗口。
+    pub allowed_root: Option<PathBuf>,
 }
 
 impl Default for DownloadRequest {
@@ -101,6 +104,7 @@ impl Default for DownloadRequest {
             headers: Vec::new(),
             cookies: Vec::new(),
             user_agent: None,
+            allowed_root: None,
         }
     }
 }
@@ -324,10 +328,20 @@ impl DownloadManager {
             let mut m = self.by_request.lock().expect("by_request lock");
             m.insert(key.to_string(), Arc::clone(&task));
             if m.len() > MAX_IDEMPOTENCY_ENTRIES {
-                let mut entries: Vec<(String, Instant)> =
-                    m.iter().map(|(k, v)| (k.clone(), v.started)).collect();
+                // N-23：只淘汰**终态**任务。未完成的幂等项必须保留，否则同一
+                // request_id 重复提交会创建新任务，两个任务并发写同一文件。
+                let mut entries: Vec<(String, Instant)> = m
+                    .iter()
+                    .filter(|(_, v)| {
+                        matches!(
+                            v.status().state,
+                            TaskState::Completed | TaskState::Failed | TaskState::Canceled
+                        )
+                    })
+                    .map(|(k, v)| (k.clone(), v.started))
+                    .collect();
                 entries.sort_by_key(|(_, t)| *t);
-                let remove_n = m.len() - MAX_IDEMPOTENCY_ENTRIES;
+                let remove_n = m.len().saturating_sub(MAX_IDEMPOTENCY_ENTRIES);
                 for (k, _) in entries.into_iter().take(remove_n) {
                     m.remove(&k);
                 }
@@ -401,7 +415,12 @@ fn run_download(
         cookies: request.cookies.clone(),
         headers: request.headers.clone(),
     };
-    let head: HeadInfo = http::probe(&request.url, curl, &ctx.for_url(&request.url))?;
+    let head: HeadInfo = http::probe(
+        &request.url,
+        curl,
+        &ctx.for_url(&request.url),
+        Some(cancel.as_ref()),
+    )?;
     // N-07：**发生重定向时**必须重新过策略。初始 URL 合法不代表最终 URL
     // 合法——服务端可 302 到环回/内网地址，绕过入口校验（DNS rebind 同理）。
     // 未重定向（final == 原始）时入口已校验，不重复检查，避免误伤本地夹具。
@@ -449,7 +468,13 @@ fn run_download(
                     // 有强 ETag 时追加服务端验证：探测 206 才认可续传，
                     // 200（资源已变更）直接丢弃全部候选块。
                     let server_ok = match strong {
-                        Some(v) => http::if_range_matches(&head.final_url, curl, &dl_ctx, v)
+                        Some(v) => http::if_range_matches(
+                            &head.final_url,
+                            curl,
+                            &dl_ctx,
+                            v,
+                            Some(cancel.as_ref()),
+                        )
                             .unwrap_or(false),
                         None => true, // 仅 Last-Modified：客户端比对已足够。
                     };
@@ -463,6 +488,13 @@ fn run_download(
         }
     }
     let has_resume = !resume_set.is_empty();
+
+    // N-01：落盘前再校验一次目标目录。RPC 校验与真正 open 之间可能被替换
+    // 为 junction（TOCTOU），这里缩小窗口；canonicalize 会展开重解析点。
+    if let Some(root) = &request.allowed_root {
+        crate::policy::ensure_under(&request.target_dir, root)
+            .map_err(|e| anyhow::anyhow!("目标目录二次校验失败: {e}"))?;
+    }
 
     // 预分配 .hypernet.part：有续传进度时保留已落盘字节，否则清空重写。
     let mut file = OpenOptions::new()

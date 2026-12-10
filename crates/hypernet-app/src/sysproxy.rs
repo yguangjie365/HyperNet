@@ -272,13 +272,16 @@ pub fn enable(port: u16) -> Result<(), String> {
 
 /// 还原系统代理：有备份则恢复原值，否则关闭 ProxyEnable。
 pub fn disable() -> Result<(), String> {
-    // N-28：只有当前系统代理仍指向本应用（127.0.0.1）时才还原。
-    // 否则用户可能在运行期间手动改成了自己的代理，退出时不应覆盖。
+    // N-28：只有当前系统代理仍指向**本应用端口**时才还原。仅判断
+    // "包含 127.0.0.1" 会把用户自设的 127.0.0.1:7890 也误判为本应用，
+    // 退出时误关用户代理。
+    let port = hypernet_config::EngineConfig::load().proxy_port;
+    let needle = format!("127.0.0.1:{port}");
     if let Ok(st) = status() {
         let ours = st
             .server
             .as_deref()
-            .map(|s| s.contains("127.0.0.1"))
+            .map(|s| s.contains(&needle))
             .unwrap_or(false);
         if !st.enabled || !ours {
             // 已不是本应用设置的代理：只清理备份，不动用户设置。

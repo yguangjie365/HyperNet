@@ -390,9 +390,13 @@ class MockSource implements DataSource {
     const total = enabled.reduce((s, l) => s + l.speed, 0)
 
     this.tauri = tauri
+    // N-13：Tauri 模式下 Core 首探成功前不显示演示下载卡，否则 Core 离线时
+    // 会出现"active 的 ubuntu ISO + 可用暂停/取消按钮"，误导用户。
+    // 浏览器预览（tauri=false）保留演示行为。
+    if (tauri) this.liveDownloads = true
     this.state = {
       links,
-      tasks: [this.download, ...apps],
+      tasks: tauri ? [...apps] : [this.download, ...apps],
       rules: RULES.map((r) => ({ ...r })),
       totalSpeed: total,
       avgSpeed: 31.4,
@@ -563,16 +567,22 @@ class MockSource implements DataSource {
     for (const fn of this.listeners) fn(this.state)
     // 真正下发到 Core 停止 curl 下载；否则任务仍在跑、下一秒又被拉回。
     if (this.tauri) {
+      // N-10：RPC 失败**或**成功但返回 false（如 task_not_found、Core 返回
+      // 非 canceled）时都必须回滚，否则 UI 已消失而磁盘仍在写。
+      const rollback = (): void => {
+        if (!removed) return
+        this.cancelledIds.delete(id)
+        if (!this.state.tasks.some((x) => x.id === id)) {
+          this.state.tasks = [removed, ...this.state.tasks]
+        }
+        for (const fn of this.listeners) fn(this.state)
+      }
       void import('@tauri-apps/api/core')
-        .then(({ invoke }) => invoke('download_cancel', { taskId: id }))
-        .catch(() => {
-          // RPC 失败表示 Core 不可达或在飞上限占满，任务实际并未取消。
-          // 回滚乐观移除，避免「UI 已消失、磁盘仍在写」的误导（复审 N-10）。
-          if (!removed) return
-          this.cancelledIds.delete(id)
-          this.state.tasks = [removed, ...this.state.tasks.filter((x) => x.id !== id)]
-          for (const fn of this.listeners) fn(this.state)
+        .then(({ invoke }) => invoke<boolean>('download_cancel', { taskId: id }))
+        .then((ok) => {
+          if (!ok) rollback()
         })
+        .catch(rollback)
     }
   }
 

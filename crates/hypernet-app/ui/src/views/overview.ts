@@ -55,14 +55,18 @@ function taskRow(t: Task): HTMLElement {
   if (t.kind === 'download') {
     const ratio = pct(t.doneBytes, t.totalBytes)
     const isDone = t.status === 'complete'
-    const statusTag = isDone
-      ? h('span', { class: 'tag' }, '已完成')
-      : t.status === 'paused'
-        ? h('span', { class: 'tag' }, '已暂停')
-        : h('span', { class: 'tag a' }, '下载接管')
+    // N-20：失败是终态，不能继续按"下载接管 + 速率"渲染。
+    const isError = t.status === 'error'
+    const statusTag = isError
+      ? h('span', { class: 'tag' }, '失败')
+      : isDone
+        ? h('span', { class: 'tag' }, '已完成')
+        : t.status === 'paused'
+          ? h('span', { class: 'tag' }, '已暂停')
+          : h('span', { class: 'tag a' }, '下载接管')
     const row = h(
       'div',
-      { class: `task${t.status === 'paused' || isDone ? ' dim' : ''}` },
+      { class: `task${t.status === 'paused' || isDone || isError ? ' dim' : ''}` },
       h('div', { class: 'ic' }, t.status === 'paused' ? icon(IC_PAUSE, 14, 1.5) : icon(IC_DOWNLOAD, 14, 1.5)),
       h(
         'div',
@@ -72,12 +76,18 @@ function taskRow(t: Task): HTMLElement {
           'div',
           { class: 'sub' },
           `${fmtBytes(t.doneBytes)} / ${fmtBytes(t.totalBytes)} · ${ratio}%` +
-            (isDone ? ' · 已完成' : t.status === 'paused' ? ' · 已暂停' : ''),
+            (isError
+              ? ` · 失败${t.error ? `：${t.error}` : ''}`
+              : isDone
+                ? ' · 已完成'
+                : t.status === 'paused'
+                  ? ' · 已暂停'
+                  : ''),
         ),
       ),
       h('div', { class: 'val', style: { textAlign: 'left', fontFamily: 'var(--font-mono)' } }, `${ratio}%`),
       h('div', null, h('div', { class: 'bar' }, h('i', { style: { width: `${ratio}%` } }))),
-      h('div', { class: 'val' }, isDone || t.status === 'paused' ? '—' : fmtSpeed(t.speed)),
+      h('div', { class: 'val' }, isDone || isError || t.status === 'paused' ? '—' : fmtSpeed(t.speed)),
     )
     return row
   }

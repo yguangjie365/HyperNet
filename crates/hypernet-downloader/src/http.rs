@@ -227,7 +227,7 @@ const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 /// curl 的 `-I -L` 输出重定向链每一跳的响应头；取最后一块即最终响应。
 /// `-w` 追加最终 URL 与 HTTP 码，便于解析。
 pub fn probe_head(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadInfo, HttpError> {
-    probe_head_ctx(url, exe, &RequestContext::from_referrer(referrer))
+    probe_head_ctx(url, exe, &RequestContext::from_referrer(referrer), None)
 }
 
 /// 带完整浏览器上下文的 HEAD 探测（重试一次）。
@@ -235,11 +235,12 @@ pub fn probe_head_ctx(
     url: &str,
     exe: &str,
     ctx: &RequestContext,
+    cancel: Option<&AtomicBool>,
 ) -> Result<HeadInfo, HttpError> {
     // 国际站点直连存在瞬时抖动（实测 python.org 偶发连接超时），重试一次。
     let mut last_err = None;
     for attempt in 0..2 {
-        match probe_head_once(url, exe, ctx) {
+        match probe_head_once(url, exe, ctx, cancel) {
             Ok(info) => return Ok(info),
             Err(e) => {
                 last_err = Some(e);
@@ -252,7 +253,12 @@ pub fn probe_head_ctx(
     Err(last_err.expect("at least one attempt"))
 }
 
-fn probe_head_once(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInfo, HttpError> {
+fn probe_head_once(
+    url: &str,
+    exe: &str,
+    ctx: &RequestContext,
+    cancel: Option<&AtomicBool>,
+) -> Result<HeadInfo, HttpError> {
     let mut cmd = Command::new(exe);
     cmd.args(["-I", "-L"]);
     // 强制直连：忽略 HTTP_PROXY/HTTPS_PROXY 环境变量（交接踩坑 P0-3），
@@ -262,10 +268,11 @@ fn probe_head_once(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInf
     cmd.arg("-w")
         .arg(format!("{SEP}%{{url_effective}}{SEP}%{{http_code}}"))
         .arg(url);
-    let output = cmd.output().map_err(|e| HttpError::Spawn(e.to_string()))?;
+    // N-06：探测同样可取消，避免取消后还要等 30s。
+    let (_status_exit, stdout_bytes, stderr_bytes) = run_curl_capture(&mut cmd, cancel)?;
 
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let text = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    let text = String::from_utf8_lossy(&stdout_bytes);
     let (code_num, final_url, headers) = parse_writeout(&text, &stderr)?;
     if !(200..400).contains(&code_num) {
         return Err(HttpError::CurlFailed {
@@ -352,7 +359,7 @@ fn parse_probe_headers(raw: &str, from_range: bool) -> (Option<u64>, bool, Optio
 /// 相比 HEAD 的优势：HEAD 200 / GET 403 的 CDN 在接管前即可暴露；
 /// 部分服务器只在 GET 上返回 `Accept-Ranges`。失败时由 [`probe`] 回退 HEAD。
 pub fn probe_range(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInfo, HttpError> {
-    probe_range_with(url, exe, ctx, None).map(|(info, _)| info)
+    probe_range_with(url, exe, ctx, None, None).map(|(info, _)| info)
 }
 
 /// 带 `If-Range` 的 Range 探针。返回 `(HeadInfo, 最终 HTTP 状态码)`：
@@ -362,6 +369,7 @@ fn probe_range_with(
     exe: &str,
     ctx: &RequestContext,
     if_range: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(HeadInfo, u16), HttpError> {
     let (header_path, body_path) = temp_probe_paths();
     let mut cmd = Command::new(exe);
@@ -379,9 +387,9 @@ fn probe_range_with(
         .arg(format!("{SEP}%{{url_effective}}{SEP}%{{http_code}}"))
         .arg(url);
 
-    let output = cmd.output().map_err(|e| HttpError::Spawn(e.to_string()))?;
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let text = String::from_utf8_lossy(&output.stdout);
+    let (_status_exit, stdout_bytes, stderr_bytes) = run_curl_capture(&mut cmd, cancel)?;
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    let text = String::from_utf8_lossy(&stdout_bytes);
     let (code, final_url, _) = parse_writeout(&text, &stderr)?;
     let raw_headers = std::fs::read_to_string(&header_path).unwrap_or_default();
     let _ = std::fs::remove_file(&header_path);
@@ -419,17 +427,23 @@ pub fn if_range_matches(
     exe: &str,
     ctx: &RequestContext,
     validator: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Option<bool> {
-    probe_range_with(url, exe, ctx, Some(validator))
+    probe_range_with(url, exe, ctx, Some(validator), cancel)
         .ok()
         .map(|(_, code)| code == 206)
 }
 
 /// 统一探测入口：先 GET Range，失败回退 HEAD（Plexo `probe.ts` 的可复用结论）。
-pub fn probe(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInfo, HttpError> {
-    match probe_range(url, exe, ctx) {
-        Ok(info) if info.bytes.is_some() => Ok(info),
-        Ok(_) | Err(_) => probe_head_ctx(url, exe, ctx),
+pub fn probe(
+    url: &str,
+    exe: &str,
+    ctx: &RequestContext,
+    cancel: Option<&AtomicBool>,
+) -> Result<HeadInfo, HttpError> {
+    match probe_range_with(url, exe, ctx, None, cancel) {
+        Ok((info, _)) if info.bytes.is_some() => Ok(info),
+        Ok(_) | Err(_) => probe_head_ctx(url, exe, ctx, cancel),
     }
 }
 
@@ -508,6 +522,57 @@ fn run_curl(
                     .map(|r| r.join().unwrap_or_default())
                     .unwrap_or_default();
                 return Ok((status, err));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return Err(HttpError::Io(e.to_string())),
+        }
+    }
+}
+
+/// 运行 curl 并捕获 stdout + stderr，支持取消（N-06，探测用）。
+///
+/// 与 [`run_curl`] 的区别：探测需要读取 `-w` 输出的最终 URL 与状态码，
+/// 因此这里把 stdout 也接成管道并在后台读取，避免管道写满阻塞。
+fn run_curl_capture(
+    cmd: &mut Command,
+    cancel: Option<&AtomicBool>,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), HttpError> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| HttpError::Spawn(e.to_string()))?;
+    let out_reader = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    loop {
+        if let Some(c) = cancel {
+            if c.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpError::Cancelled);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = out_reader
+                    .map(|r| r.join().unwrap_or_default())
+                    .unwrap_or_default();
+                let err = err_reader
+                    .map(|r| r.join().unwrap_or_default())
+                    .unwrap_or_default();
+                return Ok((status, out, err));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(e) => return Err(HttpError::Io(e.to_string())),

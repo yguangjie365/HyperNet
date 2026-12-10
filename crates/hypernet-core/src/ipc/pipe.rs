@@ -340,22 +340,22 @@ impl PipeInstance {
                 // ERROR_BROKEN_PIPE(109) / ERROR_PIPE_NOT_CONNECTED(233)
                 if err == 109 || err == 233 {
                     if self.read_len > self.read_pos {
-                        let content_len = self.read_len - self.read_pos;
-                        // N-19：EOF 分支同样要执行帧上限校验，否则超长帧在
-                        // 连接关闭时会被当作合法请求放行。
-                        if content_len > max_line + 1 {
+                        // N-19：先剥离可选 CR 再按内容长度校验，与换行分支一致。
+                        // 否则 65537 字节且末字节非 CR 的帧会被放行。
+                        let mut end = self.read_len;
+                        if end > self.read_pos && self.read_buf[end - 1] == b'\r' {
+                            end -= 1;
+                        }
+                        let content_len = end - self.read_pos;
+                        if content_len > max_line {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!("单帧超过协议上限 {max_line} 字节"),
                             ));
                         }
-                        let mut line =
-                            String::from_utf8_lossy(&self.read_buf[self.read_pos..self.read_len])
-                                .into_owned();
+                        let line = String::from_utf8_lossy(&self.read_buf[self.read_pos..end])
+                            .into_owned();
                         self.read_pos = self.read_len;
-                        if line.ends_with('\r') {
-                            line.pop();
-                        }
                         return Ok(Some(line));
                     }
                     return Ok(None);

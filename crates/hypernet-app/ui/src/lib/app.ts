@@ -30,6 +30,8 @@ class AppState {
 
   private media: MediaQueryList = window.matchMedia('(prefers-color-scheme: dark)')
   private coreTimer = 0
+  /** N-14：连续探测失败计数，达到阈值才还原系统代理，避免单次抖动误关。 */
+  private proxyFailStreak = 0
 
   get source(): DataSource {
     if (!this._source) throw new Error('AppState 未初始化')
@@ -108,7 +110,14 @@ class AppState {
   private async guardSystemProxy(result: CoreStatusProbe): Promise<void> {
     if (localStorage.getItem('hypernet.sysproxy') !== '1') return
     const proxyAlive = !!(result.running && result.tunnel && result.tunnel.proxy_port)
-    if (proxyAlive) return
+    if (proxyAlive) {
+      this.proxyFailStreak = 0
+      return
+    }
+    // N-14：单次探测失败（Core 抖动、一次 RPC 超时）不足以判定代理已死。
+    // 连续 3 次（约 3 秒）才还原，避免误关用户正在使用的代理。
+    this.proxyFailStreak += 1
+    if (this.proxyFailStreak < 3) return
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('system_proxy_disable')
@@ -117,6 +126,7 @@ class AppState {
       /* 尽力还原；Core 不可达时 stop 会失败，忽略 */
     }
     localStorage.setItem('hypernet.sysproxy', '0')
+    this.proxyFailStreak = 0
   }
 
   stopCorePolling(): void {

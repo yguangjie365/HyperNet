@@ -626,3 +626,24 @@ P1 剩余核心项一次做完，单测 20→28：
 - **跨会话续传自动化验证**：`tests/engine_e2e.rs::cross_session_resume_reuses_completed_blocks` 构造上次会话的 `.part`（前 1 MiB）+ meta（强 ETag、完成第 0 块），用**全新** `DownloadManager` 续传；内联服务器记录每个 Range 请求，断言**第 0 块未被重新请求**、存在第 1 块起的请求、最终文件逐字节一致。
 - **实机验收清单**：新增 `Doc/实机验收清单_20261210.md`，把无法自动化的项固化为可执行步骤——Steam E1 聚合效率（≥70%）、E1/E2 互斥切换、稳定网络吞吐复测、多用户 DACL 与服务模式 impersonation。
 - **验证**：`cargo test --workspace` **141 passed / 0 failed**（新增 junction、跨会话续传两项）。
+
+## v4.33 响应《修复结果逐项核验》：补 N-04 绕过与 12 项缺口（2026-12-10 下午）
+
+- **N-04（安全绕过，最高优先）**：`TrustPolicy` 扩展为多映像白名单（`ExtraEntries` JSON），`--install-policy` 自动把 Bridge 同目录的 `hypernet-app.exe` 纳入；`verify` 遍历 Bridge + extra。授权分级：**变更方法只认 `trusted`**（策略/同目录/管理员/console 同用户），`is_install_user` 仅用于 `download.list/status` 只读探测。撤销了"安装用户任意进程可执行变更"的绕过。
+- **N-03（完整性级别）**：console 模式 `trusted` 改为 `same_user(pid) && (!core_elevated || is_elevated(pid))`——Core 以管理员启动时，同 SID 但中完整性的客户端不再被放行。
+- **N-13（离线假下载）**：Tauri 模式构造时不再预置演示下载卡（`liveDownloads=true`），Core 首探成功前下载区为空，不再出现"active 的 ubuntu ISO + 可用按钮"。
+- **N-14（误关系统代理）**：`guardSystemProxy` 连续 3 次探测失败才还原，单次抖动不再误关。
+- **N-19（帧上限边界）**：EOF 分支先剥离可选 `\r` 再按内容长度校验，65537 字节且末字节非 CR 的帧不再被放行。
+- **N-20（overview 错误态）**：总览任务卡把 `error` 视为终态——显示"失败：原因"、速率"—"，不再按"下载接管 + 速率"渲染。
+- **N-23（幂等表）**：淘汰时只筛终态任务，未完成的幂等项保留，避免重复 request_id 建新任务。
+- **N-25（UDP 会话）**：UDP 源 IP 必须与控制连接 `peer` IP 一致，防止本机其他进程先发包抢占。
+- **N-28（代理归属）**：`disable()` 校验 `ProxyServer` 含 `127.0.0.1:{EngineConfig.proxy_port}`，不再把用户自设的 127.0.0.1:7890 误判为本应用。
+- **N-06（探测取消）**：新增 `run_curl_capture`（stdout+stderr 双管道、轮询 `try_wait`），`probe_head_once`/`probe_range_with`/`probe`/`if_range_matches` 全部接受取消令牌；引擎探测与 If-Range 也可被取消。
+- **N-10（cancel 返回值）**：`invoke('download_cancel')` 返回 `false` 时同样回滚乐观移除，不再只处理异常。
+- **N-16（fail-open）**：`enumerate_adapters` 失败改为拒绝 `tunnel.start`，不再跳过同名物理网卡校验。
+- **N-01（TOCTOU）**：`DownloadRequest` 新增 `allowed_root`，引擎在打开 `.part` 前二次 `ensure_under`，缩小 RPC 校验与落盘之间的替换窗口。
+- **N-08（沙箱）**：`--no-sandbox` 条件化——`HYPERNET_WEBVIEW_SANDBOX=1` 时启用沙箱，默认保留以兼容本机 WebView2 158 白屏。**仍需实机验证后移除默认分支**。
+- **N-18（跨请求坏出口）**：重试时某出口失败而其他出口成功，补计该出口一次健康失败，避免其在后续请求中继续被优先选中。
+- **N-27（脚本）**：`p05-tun-safe-probe.ps1` 的 `$Root` 改为 `Split-Path -Parent $PSScriptRoot`。
+- **仍未处理/已知限制**：N-07 的 DNS rebind（需解析并 pin IP、逐跳校验，工程量大）；N-15 同端口重建时 `bind` 失败仍可能丢失旧代理（已把 `EgressPool::new` 提前覆盖主要失败源）；N-21 的 `totalBytes` 按真实速率积分（估算，非模拟）；N-02 旧服务升级需重新 `--install` 写 `install.sid`；N-27 回归脚本的新鲜度校验与 cancel 失败断言。
+- **验证**：`cargo test --workspace` **141 passed / 0 failed**；`tsc --noEmit` 通过；UI 回归 13+6+14=33 项全通过。
