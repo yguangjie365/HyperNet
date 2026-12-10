@@ -507,3 +507,12 @@ P1 剩余核心项一次做完，单测 20→28：
 - **④ P2 安全基线补齐**：新增 `hypernet_downloader::policy` 纯函数模块——`check_url()` 仅允许 http/https、拒绝 localhost/环回/私有/链路本地/文档/保留地址与异常端口、支持十进制整数 IP 写法拦截；`sanitize_relative_path()` 拒绝绝对路径、盘符、UNC、父目录穿越、NTFS ADS 与 Windows 保留名；`ensure_within()` 词法保证落盘在授权目录内。Core 的 `download.probe` 对初始 URL 与重定向最终 URL 双重校验，`download.start` 独立复检并把清洗后的相对路径传给引擎。旁车 meta 改为 temp + rename 原子写，避免半截 JSON 导致续传误判。7 项策略单测覆盖上述场景。
 - **验证**：`cargo test --workspace` 128 passed / 0 failed（本轮新增 12 项单测），`cargo check --workspace` 零警告；`tsc -p tsconfig.build.json` 与 `tsc --noEmit` 均通过。
 - **仍未完成**：P2-03 `If-Range` 请求头（当前以校验器比对判定续传一致性，语义等价但未发该头）、P2-08 客户端请求 ID 幂等去重、重解析点运行时检测；P3 产品化与 Steam 场景 E1 聚合效率实测仍未启动。
+
+## v4.21 P2-03 If-Range + P2-08 请求 ID 幂等 + 回退实测（2026-12-10 中午）
+
+- **① P2-03 `If-Range` 续传校验**（设计 §9.4）：`Validator::strong_etag()` 严格区分强/弱 ETag（弱 `W/` 前缀不得作续传校验器），`decide_resume()` 对弱 ETag 直接降级单流（不跨会话续传）。续传判定先用 `http::if_range_matches()` 发带 `If-Range` 的 Range 探针：206 才认可旧块，200（资源已变更）丢弃全部候选。`download_chunk_ctx()` 为续传块发 `If-Range` 并抓取最后一跳状态码，回 200 返回 `HttpError::ValidatorChanged`，worker 置全局标记停止，主线程重置 `.part`/进度并去掉校验器重下一次（有界，不无限循环）。
+- **② P2-08 客户端请求 ID 幂等**（设计 §3.0）：protocol `DownloadStartParams` 增可选 `request_id`；`DownloadManager` 增 `by_request` 映射与 `start_with_id()`/`get_by_request()`，同 ID 恒返回首次任务，空 ID 不参与幂等。Core `download.start` 在消费一次性 handoff token **之前**判定幂等命中——避免 reply 丢失重试因令牌已消费被误拒；Bridge `normalize_params` 增 `requestId → request_id`；扩展按下载项生成稳定 UUID（`crypto.randomUUID()`，带时间+随机兜底），跨 onCreated/onChanged 重入复用，onComplete/onErased 清理。
+- **③ P2-10 回退路径实测**（`scripts/verify-fallback.mjs`，加载真实 `extension/js/` 编译产物 + mock Chrome API）：probeSize 成功 → takeOver 被拒 → `chrome.downloads.download()` 回退一次且带 `uniquify`/原 URL，诊断记录 `FALLBACK`；同 URL 回退重入调用 `suggest()` 放行、不重复 takeOver 也不产生第二次回退下载（无死循环）。11 项断言全通过。另用 Bridge 诊断工具发无效令牌 takeOver，实机得到 `rejected / handoff_expired` 结构化回复（bridge.log 已落盘），确认扩展收到的回退触发条件真实成立。
+- **验证**：`cargo test --workspace` 130 passed / 0 failed（新增 2 项单测：弱 ETag 不续传、请求 ID 幂等；Bridge 既有测试内嵌字段归一断言），`cargo check --workspace` 零警告；`tsc --noEmit` 与 `tsc -p tsconfig.build.json` 均通过。
+- **边界说明**：P2-03 的 200-响应全量重下分支由单元测试与代码路径保证；本机 Wi-Fi/热点链路本轮无真实断点续传触发，未做跨会话实机续传复验。P2-08 幂等映射已在进程内单测验证，未重启 Core（避免中断当前代理）做跨进程实机复验。
+- **仍未完成**：重解析点运行时检测；P3 产品化与 Steam 场景 E1 聚合效率实测；稳定网络下吞吐复测。

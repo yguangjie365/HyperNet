@@ -28,6 +28,23 @@ impl Validator {
         self.etag.is_some() || self.last_modified.is_some()
     }
 
+    /// 强 ETag（RFC 9110 §8.8.3：不以 `W/` 开头）才可跨会话续传。
+    /// 弱 ETag 语义为"语义等价但字节可能不同"，不得作为 If-Range 校验器。
+    pub fn strong_etag(&self) -> Option<&str> {
+        self.etag.as_deref().map(str::trim).filter(|e| {
+            !e.as_bytes()
+                .get(..2)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"W/"))
+        })
+    }
+
+    /// 是否只携带弱 ETag（无强 ETag、无 Last-Modified 兜底）。
+    pub fn is_weak_only(&self) -> bool {
+        self.strong_etag().is_none()
+            && self.etag.is_some()
+            && self.last_modified.is_none()
+    }
+
     /// 两个校验器可比对时才判定；任一缺失视为"不可验证"。
     ///
     /// 对双方都存在的维度要求严格相等；若只有一方提供某维度，则该维度
@@ -67,6 +84,11 @@ pub fn decide_resume(
     supports_range: bool,
 ) -> IntegrityDecision {
     if !supports_range || !recorded.is_present() || !current.is_present() {
+        return IntegrityDecision::Downgrade;
+    }
+    // P2-03：弱 ETag 不跨会话续传。若只有弱 ETag（无 Last-Modified 兜底），
+    // 即使双方字符串相同也不可据此拼接磁盘字节，必须降级单流。
+    if recorded.is_weak_only() {
         return IntegrityDecision::Downgrade;
     }
     if recorded.matches(current) {
@@ -188,6 +210,27 @@ mod tests {
         let recorded = Validator::new(Some("\"v1\"".into()), None);
         let current = Validator::new(None, Some("Mon, 01 Jan 2024 00:00:00 GMT".into()));
         assert!(recorded.matches(&current));
+    }
+
+    #[test]
+    fn p2_03_strong_etag_only_and_weak_never_resumes() {
+        let strong = Validator::new(Some("\"abc\"".into()), None);
+        let weak = Validator::new(Some("W/\"abc\"".into()), None);
+        assert_eq!(strong.strong_etag(), Some("\"abc\""));
+        assert_eq!(weak.strong_etag(), None);
+        assert!(weak.is_weak_only());
+        assert!(!strong.is_weak_only());
+        // 弱 ETag 即使与记录一致，也不允许跨会话续传。
+        assert_eq!(
+            decide_resume(&weak, &weak, true),
+            IntegrityDecision::Downgrade
+        );
+        // 弱 ETag + Last-Modified 时按可比对维度降级判定（不阻断）。
+        let weak_with_date = Validator::new(
+            Some("W/\"abc\"".into()),
+            Some("Mon, 01 Jan 2024 00:00:00 GMT".into()),
+        );
+        assert!(!weak_with_date.is_weak_only());
     }
 
     #[test]

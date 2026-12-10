@@ -691,6 +691,22 @@ fn dispatch(
                     format!("目标路径被安全策略拒绝: {reason}"),
                 );
             }
+            // P2-08：幂等检查必须先于一次性令牌消费——扩展在 reply 丢失时
+            // 会用同一 request_id 重发，若先消费令牌会因 HANDOFF_EXPIRED 拒绝重试。
+            if let Some(existing) = state.downloads.get_by_request(params.request_id.as_deref()) {
+                logging::info(format!(
+                    "download.start 幂等命中 request_id={:?} → 既有任务 id={}",
+                    params.request_id,
+                    existing.id()
+                ));
+                let result = proto::DownloadStartResult {
+                    task_id: existing.id().to_string(),
+                };
+                return proto::Response::ok(
+                    req.id.clone(),
+                    serde_json::to_value(result).unwrap_or_default(),
+                );
+            }
             // 两阶段交接：令牌绑定 probe 时的 URL，15 秒内一次性消费。
             // 不带令牌的旧版扩展仍按兼容路径受理（additive 演进）。
             if let Some(token) = params
@@ -748,13 +764,18 @@ fn dispatch(
                     Some(params.user_agent.clone())
                 },
             };
-            match state.downloads.start(request, curl) {
+            match state.downloads.start_with_id(
+                request,
+                curl,
+                params.request_id.as_deref(),
+            ) {
                 Ok(task) => {
                     logging::info(format!(
-                        "下载任务已受理 id={} url={} bytes={:?}",
+                        "下载任务已受理 id={} url={} bytes={:?} request_id={:?}",
                         task.id(),
                         params.url,
-                        params.total_bytes
+                        params.total_bytes,
+                        params.request_id
                     ));
                     // 任务结果异步落定，起一个轻量观察线程记日志（诊断用，不影响状态）。
                     let observed = Arc::clone(&task);

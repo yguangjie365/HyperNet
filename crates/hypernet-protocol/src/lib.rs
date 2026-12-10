@@ -427,6 +427,10 @@ pub struct DownloadStartParams {
     /// 浏览器真实 UA；为空时下载器使用内置主流浏览器 UA。
     #[serde(default)]
     pub user_agent: String,
+    /// P2-08 客户端请求 ID：同一 ID 重复提交只创建一个任务，返回既有 task_id。
+    /// 扩展侧重试（如 onChanged 二次触发）必须携带相同 ID 才能幂等。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// `download.start` 结果（Bridge `accepted` 消息映射）。

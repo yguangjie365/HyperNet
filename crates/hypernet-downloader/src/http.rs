@@ -23,6 +23,9 @@ pub enum HttpError {
     CurlFailed { code: i32, stderr: String },
     Io(String),
     Parse(String),
+    /// P2-03：`If-Range` 校验器不匹配（服务端回 200 而非 206，
+    /// 响应体是完整文件），必须作废续传字节并从头重下。
+    ValidatorChanged,
 }
 
 impl std::fmt::Display for HttpError {
@@ -38,6 +41,7 @@ impl std::fmt::Display for HttpError {
             }
             Self::Io(s) => write!(f, "IO 错误: {s}"),
             Self::Parse(s) => write!(f, "解析失败: {s}"),
+            Self::ValidatorChanged => write!(f, "If-Range 校验器不匹配（服务端返回 200）"),
         }
     }
 }
@@ -344,11 +348,25 @@ fn parse_probe_headers(raw: &str, from_range: bool) -> (Option<u64>, bool, Optio
 /// 相比 HEAD 的优势：HEAD 200 / GET 403 的 CDN 在接管前即可暴露；
 /// 部分服务器只在 GET 上返回 `Accept-Ranges`。失败时由 [`probe`] 回退 HEAD。
 pub fn probe_range(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInfo, HttpError> {
+    probe_range_with(url, exe, ctx, None).map(|(info, _)| info)
+}
+
+/// 带 `If-Range` 的 Range 探针。返回 `(HeadInfo, 最终 HTTP 状态码)`：
+/// 校验器匹配服务端回 206，不匹配回 200（响应体为完整文件）。
+fn probe_range_with(
+    url: &str,
+    exe: &str,
+    ctx: &RequestContext,
+    if_range: Option<&str>,
+) -> Result<(HeadInfo, u16), HttpError> {
     let (header_path, body_path) = temp_probe_paths();
     let mut cmd = Command::new(exe);
     // 不加 --fail：403 的响应头仍要读出来供诊断。
     cmd.args(["-L", "-r", "0-1023"]);
     base_args(&mut cmd, ctx);
+    if let Some(validator) = if_range {
+        cmd.args(["-H", &format!("If-Range: {validator}")]);
+    }
     cmd.args(["--max-time", "30", "-D"])
         .arg(&header_path)
         .arg("-o")
@@ -372,18 +390,35 @@ pub fn probe_range(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInf
         });
     }
     let (bytes, supports_range, etag, last_modified) = parse_probe_headers(&raw_headers, true);
-    Ok(HeadInfo {
-        final_url: if final_url.is_empty() {
-            url.to_string()
-        } else {
-            final_url
+    Ok((
+        HeadInfo {
+            final_url: if final_url.is_empty() {
+                url.to_string()
+            } else {
+                final_url
+            },
+            bytes,
+            supports_range,
+            etag,
+            last_modified,
+            via_range: true,
         },
-        bytes,
-        supports_range,
-        etag,
-        last_modified,
-        via_range: true,
-    })
+        code,
+    ))
+}
+
+/// P2-03：用强校验器向服务端验证续传一致性。
+/// `Some(true)` = 206 校验器匹配；`Some(false)` = 200 资源已变更；
+/// `None` = 探测不可用（保守地不续传）。
+pub fn if_range_matches(
+    url: &str,
+    exe: &str,
+    ctx: &RequestContext,
+    validator: &str,
+) -> Option<bool> {
+    probe_range_with(url, exe, ctx, Some(validator))
+        .ok()
+        .map(|(_, code)| code == 206)
 }
 
 /// 统一探测入口：先 GET Range，失败回退 HEAD（Plexo `probe.ts` 的可复用结论）。
@@ -414,10 +449,25 @@ pub fn download_chunk(
         exe,
         interface_ip,
         &RequestContext::from_referrer(referrer),
+        None,
     )
 }
 
+/// 从 curl `-D` 抓取的响应头块中取最后一跳的 HTTP 状态码（跟随重定向链）。
+fn last_http_status(raw: &str) -> Option<u16> {
+    raw.lines()
+        .rev()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("HTTP/")?;
+            rest.split_whitespace().nth(1)?.parse::<u16>().ok()
+        })
+}
+
 /// 带完整浏览器上下文的 Range 块下载。
+///
+/// `if_range`: P2-03 续传校验器（强 ETag）。服务端回 206 才写入正确块；
+/// 回 200 意味着资源已变更、响应体是完整文件，返回 [`HttpError::ValidatorChanged`]
+/// 由引擎作废全部续传字节后重下。
 pub fn download_chunk_ctx(
     url: &str,
     chunk: &Chunk,
@@ -425,14 +475,22 @@ pub fn download_chunk_ctx(
     exe: &str,
     interface_ip: Option<&str>,
     ctx: &RequestContext,
+    if_range: Option<&str>,
 ) -> Result<(), HttpError> {
     let range = format!("{}-{}", chunk.start, chunk.end);
+    let header_path = if_range.map(|_| temp_probe_paths().0);
     let mut cmd = Command::new(exe);
     cmd.args(["--fail", "-L"]);
     base_args(&mut cmd, ctx);
+    if let Some(validator) = if_range {
+        cmd.args(["-H", &format!("If-Range: {validator}")]);
+    }
     // 单块 30s 超时：服务器对 Range 限速时可快速判定并降级单流，
     // 避免 300s 长等待拖死整个任务（voidtools 实测 14KB/s）。
     cmd.args(["--max-time", "30", "-r", &range]);
+    if let Some(path) = &header_path {
+        cmd.args(["-D"]).arg(path);
+    }
     if let Some(ip) = interface_ip {
         cmd.arg("--interface").arg(ip);
     }
@@ -447,7 +505,18 @@ pub fn download_chunk_ctx(
         .output()
         .map_err(|e| HttpError::Spawn(e.to_string()))?;
 
+    let status = header_path.as_ref().and_then(|path| {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        last_http_status(&raw)
+    });
+
     if output.status.success() {
+        // 200 表示 If-Range 不匹配：curl 已把完整文件写进当前块偏移，
+        // 这些字节必须作废（引擎收到此错误后重置 .part 重下）。
+        if if_range.is_some() && status == Some(200) {
+            return Err(HttpError::ValidatorChanged);
+        }
         Ok(())
     } else {
         Err(HttpError::CurlFailed {

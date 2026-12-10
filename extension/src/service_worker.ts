@@ -63,6 +63,23 @@ const inflight = new Set<number>();
 const hasDetermining = typeof chrome.downloads.onDeterminingFilename !== "undefined";
 
 /**
+ * P2-08 请求 ID：每个下载项在首次 capture 时生成一次，后续 onCreated/onChanged
+ * 重入或 reply 丢失重试都复用同一 ID，Core 据此保证只创建一个下载任务。
+ */
+const requestIds = new Map<number, string>();
+
+function requestIdFor(id: number): string {
+  const existing = requestIds.get(id);
+  if (existing) return existing;
+  const uuid =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `rq-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  requestIds.set(id, uuid);
+  return uuid;
+}
+
+/**
  * P2-10 回退标记：接管失败后由浏览器重新发起的下载，必须放行，
  * 否则会再次进入 capture → 再次失败 → 死循环。
  * 用 URL + 时间窗而非下载 id：download() 返回 id 前事件就可能到达。
@@ -302,6 +319,7 @@ async function capture(item: chrome.downloads.DownloadItem): Promise<boolean> {
         referrer: item.referrer ?? "",
         totalBytes: bytes,
         handoffToken,
+        requestId: requestIdFor(item.id),
         cookies: ctx.cookies,
         userAgent: ctx.userAgent,
       });
@@ -391,6 +409,7 @@ safeListen(
   chrome.downloads.onComplete,
   (item: chrome.downloads.DownloadItem) => {
     pending.delete(item.id);
+    requestIds.delete(item.id);
   },
   "downloads.onComplete",
 );
@@ -399,6 +418,7 @@ safeListen(
   chrome.downloads.onErased,
   (downloadId: number) => {
     pending.delete(downloadId);
+    requestIds.delete(downloadId);
   },
   "downloads.onErased",
 );

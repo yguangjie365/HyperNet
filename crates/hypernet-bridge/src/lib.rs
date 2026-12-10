@@ -247,6 +247,7 @@ fn normalize_params(params: &mut Value) {
         ("taskId", "task_id"),
         ("handoffToken", "handoff_token"),
         ("userAgent", "user_agent"),
+        ("requestId", "request_id"),
     ];
     for (from, to) in renames {
         if let Some(v) = obj.remove(from) {
@@ -449,6 +450,23 @@ mod tests {
         assert_eq!(client.last_method.as_deref(), Some("download.start"));
         assert_eq!(reply["type"], "accepted");
         assert_eq!(reply["taskId"], "t-1");
+
+        // P2-08：扩展 camelCase requestId 必须归一为 Core 的 request_id。
+        let mut client = MockCoreClient::ok(serde_json::json!({"task_id": "t-1"}));
+        let _ = route(
+            &mut client,
+            &serde_json::json!({
+                "type": "takeOver",
+                "url": "https://example.com",
+                "requestId": "rq-abc",
+                "handoffToken": "h-123",
+                "totalBytes": 4096,
+            }),
+        );
+        let sent = client.last_params.as_ref().expect("params");
+        assert_eq!(sent["request_id"], "rq-abc");
+        assert_eq!(sent["handoff_token"], "h-123");
+        assert_eq!(sent["total_bytes"], 4096);
 
         let mut client = MockCoreClient::ok(serde_json::json!({
             "task_id": "t-1",

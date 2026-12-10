@@ -140,6 +140,9 @@ impl DownloadTask {
 #[derive(Debug, Default)]
 pub struct DownloadManager {
     tasks: std::sync::Mutex<Vec<Arc<DownloadTask>>>,
+    /// P2-08：客户端请求 ID → 已创建任务。同一 ID 的重复 submit 直接复用，
+    /// 防止扩展侧 onCreated/onChanged 重入导致同一文件被两个任务并发落盘。
+    by_request: std::sync::Mutex<std::collections::HashMap<String, Arc<DownloadTask>>>,
     next_id: AtomicU64,
 }
 
@@ -148,8 +151,30 @@ impl DownloadManager {
         Self::default()
     }
 
-    /// 提交下载任务，立即返回（后台线程执行）。
+    /// 提交下载任务，立即返回（后台线程执行）。不带请求 ID（无幂等保证）。
     pub fn start(&self, request: DownloadRequest, curl: String) -> anyhow::Result<Arc<DownloadTask>> {
+        self.start_with_id(request, curl, None)
+    }
+
+    /// P2-08：带客户端请求 ID 的幂等提交。
+    /// 同一 `request_id` 无论状态如何都返回首次创建的任务，不重复启动下载。
+    pub fn start_with_id(
+        &self,
+        request: DownloadRequest,
+        curl: String,
+        request_id: Option<&str>,
+    ) -> anyhow::Result<Arc<DownloadTask>> {
+        if let Some(key) = request_id.filter(|s| !s.trim().is_empty()) {
+            if let Some(existing) = self
+                .by_request
+                .lock()
+                .expect("by_request lock")
+                .get(key)
+                .cloned()
+            {
+                return Ok(existing);
+            }
+        }
         let id = format!("dl-{}", self.next_id.fetch_add(1, Ordering::AcqRel));
         let state = Arc::new(std::sync::Mutex::new(TaskState::Pending));
         let downloaded = Arc::new(AtomicU64::new(0));
@@ -199,7 +224,26 @@ impl DownloadManager {
         // JoinHandle 被丢弃即detached，任务生命周期由 Core 进程统一管控。
         drop(handle);
         self.tasks.lock().expect("tasks lock").push(Arc::clone(&task_for_thread));
+        if let Some(key) = request_id.filter(|s| !s.trim().is_empty()) {
+            self.by_request
+                .lock()
+                .expect("by_request lock")
+                .insert(key.to_string(), Arc::clone(&task));
+        }
         Ok(task)
+    }
+
+    /// P2-08：查询请求 ID 对应的既有任务（供 Core 在消费一次性令牌前判定幂等）。
+    pub fn get_by_request(&self, request_id: Option<&str>) -> Option<Arc<DownloadTask>> {
+        request_id
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|key| {
+                self.by_request
+                    .lock()
+                    .expect("by_request lock")
+                    .get(key)
+                    .cloned()
+            })
     }
 
     pub fn status(&self, id: &str) -> Option<TaskStatus> {
@@ -262,15 +306,31 @@ fn run_download(
     let validator = Validator::new(head.etag.clone(), head.last_modified.clone());
     let mut resume_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut resume_progress: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    // P2-03：续传块携带的强校验器（If-Range）。弱 ETag `strong_etag()` 返回 None。
+    let mut if_range: Option<String> = None;
     if let ChunkPlan::Ranged { chunks, .. } = &plan {
         if let Ok(bytes) = std::fs::read(&meta_path) {
             if let Ok(old) = serde_json::from_slice::<PartMetadata>(&bytes) {
                 if old.total_bytes == total && old.final_url == head.final_url {
-                    resume_set = old
+                    // 先用客户端校验器比对筛出候选块；含弱 ETag 时 decide_resume
+                    // 直接降级，resumable_chunks 返回空，天然满足"弱 ETag 不跨会话"。
+                    let candidates: std::collections::HashSet<usize> = old
                         .resumable_chunks(&validator, head.supports_range, chunks.len())
                         .into_iter()
                         .collect();
-                    resume_progress = old.progress;
+                    let strong = old.validator.strong_etag();
+                    // 有强 ETag 时追加服务端验证：探测 206 才认可续传，
+                    // 200（资源已变更）直接丢弃全部候选块。
+                    let server_ok = match strong {
+                        Some(v) => http::if_range_matches(&head.final_url, curl, &dl_ctx, v)
+                            .unwrap_or(false),
+                        None => true, // 仅 Last-Modified：客户端比对已足够。
+                    };
+                    if !candidates.is_empty() && server_ok {
+                        resume_set = candidates;
+                        resume_progress = old.progress;
+                        if_range = strong.map(str::to_string);
+                    }
                 }
             }
         }
@@ -308,6 +368,7 @@ fn run_download(
 
     let ranged_ok = match plan {
         ChunkPlan::Ranged { chunks, .. } => {
+            let validator_changed = Arc::new(AtomicBool::new(false));
             let ranged = run_ranged(
                 &head.final_url,
                 curl,
@@ -321,10 +382,41 @@ fn run_download(
                 &dl_ctx,
                 &progress,
                 &resume_set,
+                if_range.as_deref(),
+                &validator_changed,
             );
             // 无论成败都落盘进度：取消/超时后下次只重下未完成块。
             write_progress_meta(&meta_path, &head.final_url, total, &validator, &progress);
-            let ok = ranged?;
+            let mut ok = ranged?;
+            if validator_changed.load(Ordering::Acquire) {
+                // P2-03：续传途中服务端校验器变更。探测阶段的 If-Range 已通过，
+                // 但下载期间资源被替换——重置 .part 与进度，去掉校验器后重下一次。
+                // 重下使用当前 validator（本次探测的 ETag），不再带 If-Range，
+                // 避免无限循环；若再次变更则走常规块失败降级单流。
+                downloaded.store(0, Ordering::Release);
+                *progress.lock().expect("progress lock") = BTreeMap::new();
+                if let Err(e) = file.set_len(0).and_then(|_| file.set_len(total)) {
+                    return Err(anyhow::anyhow!("校验器变更后重置文件失败: {e}"));
+                }
+                let retry = run_ranged(
+                    &head.final_url,
+                    curl,
+                    &chunks,
+                    &part_path,
+                    cancel,
+                    downloaded,
+                    total,
+                    &egress,
+                    total_connections,
+                    &dl_ctx,
+                    &progress,
+                    &std::collections::HashSet::new(),
+                    None,
+                    &Arc::new(AtomicBool::new(false)),
+                )?;
+                write_progress_meta(&meta_path, &head.final_url, total, &validator, &progress);
+                ok = retry;
+            }
             if !ok {
                 // 服务器对 Range 限速/封禁（如 voidtools 实测 14KB/s）：
                 // 如实降级单流，重置下载计数与文件偏移后重写。
@@ -523,6 +615,8 @@ fn run_ranged(
     ctx: &RequestContext,
     progress: &Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
     resume_set: &std::collections::HashSet<usize>,
+    if_range: Option<&str>,
+    validator_changed: &Arc<AtomicBool>,
 ) -> anyhow::Result<bool> {
     // 用通道分发块索引，工作线程竞争领取（工作窃取雏形）。
     let queue: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(
@@ -596,6 +690,8 @@ fn run_ranged(
         let avoid = Arc::clone(&avoid);
         let disk = Arc::clone(&disk);
         let progress = Arc::clone(progress);
+        let validator_changed = Arc::clone(validator_changed);
+        let if_range = if_range.map(str::to_string);
         // 关键：每个工作线程必须用【独立文件句柄】——try_clone/DuplicateHandle
         // 会共享文件偏移，多线程 seek 相互覆盖导致写错位置。
         let mut file = std::fs::OpenOptions::new()
@@ -612,6 +708,11 @@ fn run_ranged(
             loop {
                 if cancel.load(Ordering::Acquire) {
                     return Err(HttpError::Io("已取消".into()));
+                }
+                // If-Range 判定资源已变更：立即停止本 worker，主线程将重置
+                // .part 并从头重下，避免把"完整文件写进块偏移"的脏字节落盘。
+                if validator_changed.load(Ordering::Acquire) {
+                    return Err(HttpError::ValidatorChanged);
                 }
 
                 // 1) 取工作：优先队列中的未开始块；队列空则尝试尾块竞速。
@@ -725,9 +826,22 @@ fn run_ranged(
                 file.seek(SeekFrom::Start(chunk.start))
                     .map_err(|e| HttpError::Io(e.to_string()))?;
                 let t0 = Instant::now();
-                let result = http::download_chunk_ctx(&url, chunk, &file, &curl, bind, &ctx);
+                let result = http::download_chunk_ctx(
+                    &url,
+                    chunk,
+                    &file,
+                    &curl,
+                    bind,
+                    &ctx,
+                    if_range.as_deref(),
+                );
                 let elapsed = t0.elapsed();
 
+                // P2-03：任一块发现 If-Range 不匹配即置全局标记，所有 worker
+                // 在下一轮循环边界停止；主线程 join 后重置文件从头重下。
+                if matches!(result, Err(HttpError::ValidatorChanged)) {
+                    validator_changed.store(true, Ordering::Release);
+                }
                 // 窗口反馈：206 积累提升证据；429/503/403 回退并冷却。
                 let signal = match &result {
                     Ok(()) => FlowSignal::PartialContent,
@@ -785,6 +899,11 @@ fn run_ranged(
                         }
                     }
                     Err(e) => {
+                        // 校验器变更不属于可重试的块级失败：不换出口、不重试，
+                        // 立即退出交给主线程作废整个 .part。
+                        if matches!(e, HttpError::ValidatorChanged) {
+                            return Err(e);
+                        }
                         // 竞速副本失败不影响原始持有者；原始块已被竞速成功则视为完成。
                         if is_hedge || finished[idx].load(Ordering::Acquire) {
                             continue;
@@ -885,6 +1004,40 @@ mod tests {
             "bar_baz_.exe"
         );
         assert_eq!(sanitize_filename(""), "download.bin");
+    }
+
+    #[test]
+    fn p2_08_request_id_is_idempotent() {
+        let dir = std::env::temp_dir();
+        let mgr = DownloadManager::new();
+        let req = || DownloadRequest {
+            url: "http://127.0.0.1:1/x".into(),
+            filename: "x.bin".into(),
+            target_dir: dir.clone(),
+            total_bytes: Some(100),
+            ..Default::default()
+        };
+        let first = mgr
+            .start_with_id(req(), "curl.exe".into(), Some("rq-1"))
+            .expect("first");
+        let dup = mgr
+            .start_with_id(req(), "curl.exe".into(), Some("rq-1"))
+            .expect("duplicate");
+        let other = mgr
+            .start_with_id(req(), "curl.exe".into(), Some("rq-2"))
+            .expect("other");
+        assert_eq!(first.id(), dup.id(), "同一 request_id 必须返回同一任务");
+        assert_ne!(first.id(), other.id(), "不同 request_id 必须新建任务");
+        assert_eq!(
+            mgr.get_by_request(Some("rq-1")).map(|t| t.id().to_string()),
+            Some(first.id().to_string())
+        );
+        assert!(mgr.get_by_request(Some("missing")).is_none());
+        assert!(mgr.get_by_request(None).is_none());
+        // 空 ID 不参与幂等，两次调用应得到不同任务。
+        let a = mgr.start_with_id(req(), "curl.exe".into(), Some("  ")).expect("blank a");
+        let b = mgr.start_with_id(req(), "curl.exe".into(), Some("  ")).expect("blank b");
+        assert_ne!(a.id(), b.id());
     }
 
     #[test]
