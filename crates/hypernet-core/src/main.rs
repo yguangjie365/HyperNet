@@ -47,6 +47,19 @@ fn main() {
                 1
             }
         },
+        Some("--download-cancel") => match args.get(1).map(String::as_str) {
+            Some(id) => match ipc::client::download_cancel(proto::CORE_PIPE_PATH, id) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("download-cancel 失败: {e:#}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("用法: hypernet-core --download-cancel <task_id>");
+                2
+            }
+        },
         Some("--install") => run_install(),
         Some("--uninstall") => run_uninstall(),
         Some("--status") => run_status(),
@@ -85,6 +98,7 @@ fn print_help() {
            hypernet-core --proxy-stop   停止内置代理\n\
            hypernet-core --proxy-status 查询内置代理状态\n\
            hypernet-core --download-list 列出接管任务（含每出口字节贡献）\n\
+           hypernet-core --download-cancel <task_id> 取消指定接管任务\n\
            hypernet-core --install    安装服务（需管理员，走 Service API 不用 sc.exe）\n\
            hypernet-core --uninstall  卸载服务（需管理员）\n\
            hypernet-core --status     查询服务状态\n\

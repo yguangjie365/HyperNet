@@ -560,3 +560,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **验证**：新增 `scripts/verify-ui-handoff.ts`（10 项断言：复刻截图场景，链路 a/b 速率 15.78/11.42 MB/s，和=27.2 MB/s 与任务速率一致，总速率与 history 非零）与 `scripts/verify-ui-dom.ts` + `scripts/dom-shim.ts`（5 项断言：文件头隐藏/恢复、内容区空状态提示消失、真实任务信息可见），均通过 esbuild 打包后 Node 实跑全绿；`tsc --noEmit` 通过；`vite build` 通过；`cargo build -p hypernet-app --release` 通过（先终止占用 exe 的旧 UI 实例 PID 23416）。
 - **状态**：release 客户端已重建于 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target/release/hypernet-app.exe`；旧 UI 实例已关闭，需重新启动客户端观察。本轮未重启 Core，8080 代理/双出口配置未改动。
 - **仍未完成**：重解析点运行时检测；P2-03 跨会话断点续传实机复验；P3 产品化、Steam E1 聚合效率与稳定网络吞吐复测。
+
+## v4.27 修复完成后无法查看统计与取消后任务复活（2026-12-10 下午）
+
+- **问题**：用户实测两项缺陷——① 接管下载完成后，下载页显示"当前没有进行中的下载接管任务"，无法查看每出口字节/分块/链路贡献等聚合统计；② 取消接管下载后，任务又被重新添加、不断重试。
+- **根因一**：`views/downloads.ts` 与 `types.ts::findDownload` 用 `status !== 'complete'` 过滤任务，完成态一律不展示；且 `applyCoreStatus()` 在真实任务列表清空时退回 ubuntu ISO 演示卡，取消后表现为"任务又出现"。
+- **根因二**：UI 的取消按钮只调用 `MockSource.cancelDownload()` 本地数组过滤，从未下发 Core 的 `download.cancel` RPC。Core 任务仍在跑，下一秒 `core_probe` 从 `download.list` 拉回；Core 保留 canceled 记录，`stateToStatus` 又把它映射成 error 卡——两者叠加即"取消后复活、不断重试"。
+- **Tauri/Core**：`core_bridge.rs` 新增 `#[tauri::command] download_cancel(task_id)`，经命名管道 RPC 调用 `DOWNLOAD_CANCEL`，仅当返回 `state=canceled` 才确认成功；注册进 `generate_handler!`。Core CLI 新增 `--download-cancel <task_id>`（与 `--download-list` 对称，便于诊断回归）。
+- **UI**：`DataSource.cancelDownload()` 下发 Tauri `download_cancel` + 乐观本地移除；`MockSource` 维护 `cancelledIds` 集合，`applyCoreStatus()` 双过滤（集合命中 + `state === 'canceled'`），阻止 probe 复活；真实任务清空后不再退回演示卡。下载页改为"有进行中任务优先展示，否则展示最近完成任务"，完成态显示"已完成"标识、隐藏暂停/取消按钮、速率显示"—"；总览页任务卡同步标注"已完成"。
+- **验证**：新增 `scripts/verify-ui-lifecycle.ts`（14 项断言：完成后统计完整可见、取消后 4 阶段不复活、列表清空不回演示卡）；连同 v4.26 的 `verify-ui-handoff.ts`（10 项）与 `verify-ui-dom.ts`（6 项），共 30 项全通过。`tsc --noEmit`、`vite build`、`cargo build -p hypernet-app/core --release` 全通过。跨进程 RPC 通路用 `--download-cancel dl-nonexistent` 实测返回 `task_not_found`，证明 UI 最终走的 RPC 正确。
+- **状态**：release 客户端与 Core 均已重建；当前运行中的 Core（PID 2380）为旧二进制，未擅自重启以免打断用户下载。新客户端需在 UI 关闭后重新启动加载 v4.27。
+- **仍未完成**：重解析点运行时检测；P2-03 跨会话断点续传实机复验；P3 产品化、Steam E1 聚合效率与稳定网络吞吐复测。

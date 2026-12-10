@@ -116,7 +116,11 @@ export function createDownloads(): View {
   )
 
   function update(s: Snapshot): void {
-    const dl = s.tasks.find((t) => t.kind === 'download' && t.status !== 'complete') as DownloadTask | undefined
+    // 有进行中任务时优先展示；否则展示最近完成的任务，供用户回看聚合统计。
+    // 旧实现用 status !== 'complete' 过滤，任务一完成就显示空状态，无法查看
+    // 每出口字节/分块/链路贡献等聚合证据。
+    const downloads = s.tasks.filter((t) => t.kind === 'download') as DownloadTask[]
+    const dl = downloads.find((t) => t.status === 'active' || t.status === 'paused') ?? downloads[0]
 
     if (!dl) {
       current = null
@@ -133,15 +137,16 @@ export function createDownloads(): View {
     el.querySelector<HTMLElement>('.file-head')!.style.display = ''
     footbar.style.display = ''
 
+    const isDone = dl.status === 'complete'
     ext.textContent = dl.ext
     name.textContent = dl.name
     const ratio = pct(dl.doneBytes, dl.totalBytes)
     const remainSec = dl.speed > 0 ? (dl.totalBytes - dl.doneBytes) / (dl.speed * 1024 * 1024) : 0
     meta.textContent =
       `${fmtBytes(dl.doneBytes)} / ${fmtBytes(dl.totalBytes)} · ${ratio}%` +
-      (dl.status === 'paused' ? ' · 已暂停' : remainSec > 0 ? ` · 剩余 ${Math.ceil(remainSec / 60)}m` : '')
+      (isDone ? ' · 已完成' : dl.status === 'paused' ? ' · 已暂停' : remainSec > 0 ? ` · 剩余 ${Math.ceil(remainSec / 60)}m` : '')
 
-    const sp = splitSpeed(dl.status === 'paused' ? 0 : dl.speed)
+    const sp = splitSpeed(isDone || dl.status === 'paused' ? 0 : dl.speed)
     replace(bigSpeed, sp.v, h('small', null, sp.u))
 
     // 图例
@@ -229,7 +234,12 @@ export function createDownloads(): View {
       ),
     )
 
-    footHint.textContent = `保存到 ${dl.savePath}${dl.resumable ? ' · 可续传' : ''}`
+    footHint.textContent = isDone
+      ? `已完成 · 保存于 ${dl.savePath}`
+      : `保存到 ${dl.savePath}${dl.resumable ? ' · 可续传' : ''}`
+    // 已完成任务只供回看统计，暂停/取消对其无意义，隐藏避免误触下发 RPC。
+    pauseBtn.style.display = isDone ? 'none' : ''
+    cancelBtn.style.display = isDone ? 'none' : ''
     pauseBtn.textContent = dl.status === 'paused' ? '继续' : '暂停'
     pauseBtn.onclick = () => {
       if (dl.status === 'paused') app.source.resumeDownload(dl.id)

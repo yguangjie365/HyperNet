@@ -158,8 +158,9 @@ export interface Snapshot {
 }
 
 export function findDownload(s: Snapshot): DownloadTask | null {
-  const t = s.tasks.find((x) => x.kind === 'download' && x.status !== 'complete')
-  return (t as DownloadTask | undefined) ?? null
+  // 优先进行中任务；否则返回最近完成的任务（供下载页回看聚合统计）。
+  const downloads = s.tasks.filter((x) => x.kind === 'download') as DownloadTask[]
+  return downloads.find((t) => t.status === 'active' || t.status === 'paused') ?? downloads[0] ?? null
 }
 
 export function linkById(s: Snapshot, id: LinkId): Link | undefined {

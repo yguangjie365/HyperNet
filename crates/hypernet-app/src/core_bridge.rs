@@ -399,3 +399,26 @@ pub fn system_proxy_status() -> Result<crate::sysproxy::Status, String> {
 pub fn engine_config() -> hypernet_config::EngineConfig {
     hypernet_config::EngineConfig::load()
 }
+
+/// 取消接管下载任务。
+///
+/// UI 的取消按钮必须真正下发到 Core：仅本地移除任务卡无效，下一秒
+/// `core_probe` 会从 `download.list` 拉回仍在运行的任务，表现为"取消后
+/// 又被重新添加、不断重试"。返回 Core 是否确认取消。
+#[tauri::command]
+pub async fn download_cancel(task_id: String) -> bool {
+    let params = serde_json::json!({ "task_id": task_id });
+    let result = run_with_timeout(FAST_TIMEOUT, move || {
+        rpc_call(proto::methods::DOWNLOAD_CANCEL, params)
+    });
+    // rpc_call 已把 error 响应转为 Err；成功时 result 是 DownloadStatusResult。
+    // 确认 state=canceled 才算真正取消（防止 task_not_found 被误判为成功）。
+    match result {
+        Ok(v) => v
+            .get("state")
+            .and_then(|s| s.as_str())
+            .map(|s| s == "canceled")
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}

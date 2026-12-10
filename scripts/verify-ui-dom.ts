@@ -48,7 +48,11 @@ view.update(snapshot([dl('dl-old', 1000 * 1024 * 1024, 'active')]))
 ok('阶段1 文件头显示任务名', view.el.querySelector('.file-head')!.visibleText.includes('dl-old.exe'))
 
 view.update(snapshot([dl('dl-old', 1024 * 1024 * 1024, 'complete')]))
-ok('阶段2 任务完成后文件头隐藏', view.el.querySelector('.file-head')!.style.display === 'none')
+// v4.27：完成后不再隐藏，而是保留任务卡供回看聚合统计
+ok('阶段2 任务完成后仍显示统计卡', view.el.querySelector('.file-head')!.style.display !== 'none' && view.el.visibleText.includes('已完成'))
+// 真正无任务时才隐藏
+view.update(snapshot([]))
+ok('阶段2b 无任何下载任务时显示空状态', view.el.querySelector('.file-head')!.style.display === 'none' && view.el.visibleText.includes('当前没有进行中的下载接管任务'))
 
 view.update(snapshot([dl('dl-new', 300 * 1024 * 1024, 'active')]))
 const head = view.el.querySelector('.file-head')!

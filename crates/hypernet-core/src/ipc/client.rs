@@ -332,3 +332,11 @@ pub fn download_list(pipe_path: &str) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&r)?);
     Ok(())
 }
+
+/// `--download-cancel <task_id>`：取消接管任务（诊断/回归用，与 UI 取消按钮同 RPC）。
+pub fn download_cancel(pipe_path: &str, task_id: &str) -> Result<()> {
+    let params = serde_json::json!({ "task_id": task_id });
+    let r = rpc_call(pipe_path, proto::methods::DOWNLOAD_CANCEL, params)?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}

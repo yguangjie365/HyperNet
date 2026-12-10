@@ -318,6 +318,13 @@ class MockSource implements DataSource {
   private liveEgress = false
   /** 已用真实接管任务替换演示下载卡；此后 tick 不再推进演示进度 */
   private liveDownloads = false
+  /**
+   * 用户已主动取消的任务 ID。Core 的 download.list 会保留已取消任务
+   * （state=canceled），若不过滤，下一秒 core_probe 就会把它拉回并映射成
+   * error 卡——表现为"取消后又被重新添加、不断重试"。此集合与 Core 侧
+   * download.cancel RPC 双管齐下：RPC 真正停止下载，集合防止 UI 复活。
+   */
+  private cancelledIds = new Set<string>()
 
   constructor(links: Link[], coreAvailable: boolean, tauri = false) {
     const chunks = buildChunks(0.58, 14, ['a', 'b'])
@@ -532,15 +539,30 @@ class MockSource implements DataSource {
   }
 
   cancelDownload(id: string): void {
+    // 乐观移除：立即从 UI 消失，并记入集合阻止 core_probe 把它拉回。
+    this.cancelledIds.add(id)
     this.state.tasks = this.state.tasks.filter((x) => x.id !== id)
     for (const fn of this.listeners) fn(this.state)
+    // 真正下发到 Core 停止 curl 下载；否则任务仍在跑、下一秒又被拉回。
+    if (this.tauri) {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('download_cancel', { taskId: id }))
+        .catch(() => {
+          /* Core 不可达时不回滚乐观移除：用户明确要取消，宁可 UI 先消失 */
+        })
+    }
   }
 
   applyCoreStatus(probe: CoreStatusProbe): void {
     const c = this.state.core
     // 真实接管任务：用 download.list 替换演示下载卡。
     // 每出口字节贡献来自引擎分块进度，是聚合加速是否生效的直接证据。
-    const realTasks = probe.downloads ?? []
+    const realTasks = (probe.downloads ?? []).filter((t) => {
+      // 已主动取消的任务不再复活（Core 仍保留其 canceled 记录）。
+      if (this.cancelledIds.has(t.task_id)) return false
+      if (t.state === 'canceled') return false
+      return true
+    })
     /**
      * 接管下载按出口汇总的瞬时速率（MB/s）。
      * 接管走 curl --interface 直连，不经过 8080 代理，因此不会计入
@@ -564,9 +586,10 @@ class MockSource implements DataSource {
         }
       }
     } else if (this.liveDownloads) {
-      // Core 一度有任务、现在列表为空（全部 task 被清理）：退回演示卡。
-      this.liveDownloads = false
-      this.state.tasks = [this.download, ...this.state.tasks.filter((t) => t.kind === 'app')]
+      // 接入过真实任务后列表清空：保持空下载区，不再退回演示卡。
+      // 旧实现退回 ubuntu ISO 演示卡，用户取消任务后会看到"任务又出现了"。
+      // 演示卡只在从未接入真实任务时（liveDownloads=false）显示。
+      this.state.tasks = this.state.tasks.filter((t) => t.kind === 'app')
     }
     /**
      * 出口 IP 未匹配到链路的份额（shares.id === 'other'）按启用链路均摊。
