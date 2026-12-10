@@ -113,7 +113,9 @@ export function createSettings(): View {
   const coreTag = h('span', { class: 'tag a' }, '运行中')
   const tunnelTag = h('span', { class: 'tag' }, '已停止')
   const tunnelBtn = h('button', { class: 'btn small', onclick: () => void toggleTunnel() }, '启动')
+  const tunnelNote = h('div', { class: 'ds' }, '')
   let tunnelBusy = false
+  let tunnelError = ''
 
   // ---- E1 系统代理（HTTP/HTTPS，HKCU）----
   const SYS_PROXY_KEY = 'hypernet.sysproxy'
@@ -221,17 +223,35 @@ export function createSettings(): View {
     if (tunnelBusy) return
     tunnelBusy = true
     tunnelBtn.textContent = '…'
+    // TUN 启动失败最常见的原因是 Core 进程（不是 UI）没提权。旧实现把
+    // 错误静默吞掉，用户只看到"开关没反应"，无法自行排障。
+    tunnelError = ''
     try {
       const mod = await import('@tauri-apps/api/core')
       const running = app.snapshot.core.tunnel?.running === true
       const cmd = running ? 'tunnel_stop' : 'tunnel_start'
-      await mod.invoke(cmd)
+      const rpc: { ok?: boolean; error?: string } = await mod.invoke(cmd)
+      if (rpc && rpc.ok === false && rpc.error) tunnelError = rpc.error
     } catch (e) {
-      // 浏览器预览（无 Tauri）或 Core 未运行：静默，标签由状态轮询刷新
-      console.warn('tunnel 切换失败', e)
+      tunnelError = e instanceof Error ? e.message : String(e)
     }
     tunnelBusy = false
     tunnelBtn.textContent = app.snapshot.core.tunnel?.running === true ? '停止' : '启动'
+    paintTunnelError()
+  }
+
+  /** 把 TUN 启动失败原因直接显示在设置页（不 silent 吞错）。 */
+  function paintTunnelError(): void {
+    if (!tunnelError) {
+      tunnelNote.textContent = ''
+      tunnelNote.style.color = ''
+      return
+    }
+    tunnelTag.textContent = '启动失败'
+    tunnelTag.className = 'tag b'
+    tunnelTag.title = tunnelError
+    tunnelNote.textContent = tunnelError
+    tunnelNote.style.color = '#ff8a8a'
   }
   const pipeTag = h('span', { class: 'tag a' }, '已连接')
   // 出口池健康行（P1）：每出口 busy/冷却状态，由 tunnel.status 的 egress 快照驱动
@@ -367,6 +387,7 @@ export function createSettings(): View {
             h('div', { class: 'ds' }, 'tun2socks + Wintun + /1 路由 · 经 Core 托管'),
           ),
           h('div', { class: 'rt' }, tunnelTag, tunnelBtn),
+          tunnelNote,
         ),
         h(
           'div',
@@ -457,7 +478,7 @@ export function createSettings(): View {
         ? '错误'
         : '已停止'
     tunnelTag.className = 'tag ' + (tRunning ? 'a' : t?.error ? 'b' : '')
-    tunnelTag.title = tRunning === false && t?.error ? t.error : ''
+    tunnelTag.title = tRunning === false && t?.error ? t.error : tunnelError
     tunnelBtn.textContent = tRunning ? '停止' : '启动'
     pipeTag.textContent = s.core.running ? '已连接' : '断开'
     pipeTag.className = 'tag ' + (s.core.running ? 'a' : '')
