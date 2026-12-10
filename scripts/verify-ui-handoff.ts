@@ -118,6 +118,41 @@ const tNew = s2.tasks.find((t) => t.kind === 'download') as import('../crates/hy
 ok('新任务替换完成态任务', tNew?.id === 'dl-new' && tNew.status === 'active', `id=${tNew?.id} status=${tNew?.status}`)
 ok('新任务进度正确', Math.abs(tNew.doneBytes - 100 * MB) < 1, `done=${(tNew.doneBytes / MB).toFixed(0)}MB`)
 
+// ---- 场景 3：代理与接管双通路并存，速率必须相加（复审 N-12） ----
+// 系统代理（浏览器走 8080）与 curl --interface 直连接管可同时占用同一出口，
+// 字节不重叠。早期按「互斥」取 max() 会丢弃较小一路、低估聚合吞吐。
+console.log('\n[3] 双通路并存：代理 10+5 MB/s 与接管 3+2 MB/s 应累加')
+const src3 = createDataSource(demoLinks(), true, false)
+src3.applyCoreStatus({
+  ...probe,
+  tunnel: {
+    ...probe.tunnel!,
+    egress: [
+      { if_index: 11, name: 'WLAN', ipv4: '192.168.1.2', busy: 0, consec_fail: 0, cooling: false, cooldown_left_ms: 0, bytes_per_sec: 10 * MB },
+      { if_index: 14, name: 'USB', ipv4: '10.44.148.209', busy: 0, consec_fail: 0, cooling: false, cooldown_left_ms: 0, bytes_per_sec: 5 * MB },
+    ],
+  },
+  downloads: [
+    {
+      ...probe.downloads![0],
+      task_id: 'dl-dual',
+      downloaded: 100 * MB,
+      speed_bps: 5 * MB,
+      per_egress_bytes: [
+        ['192.168.1.2', 60 * MB],
+        ['10.44.148.209', 40 * MB],
+      ],
+    },
+  ],
+})
+const s3 = src3.snapshot()
+const a3 = s3.links.find((l) => l.id === 'a')!
+const b3 = s3.links.find((l) => l.id === 'b')!
+ok('链路 a = 代理 10 + 接管 3', Math.abs(a3.speed - 13) < 0.2, `a=${a3.speed.toFixed(2)}`)
+ok('链路 b = 代理 5 + 接管 2', Math.abs(b3.speed - 7) < 0.2, `b=${b3.speed.toFixed(2)}`)
+ok('总速率为累加 20（非 max 的 15）', Math.abs(a3.speed + b3.speed - 20) < 0.3, `sum=${(a3.speed + b3.speed).toFixed(2)}`)
+src3.dispose()
+
 src.dispose()
 src2.dispose()
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)

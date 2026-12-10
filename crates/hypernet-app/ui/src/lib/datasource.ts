@@ -267,6 +267,7 @@ function realDownloadTask(
     status: stateToStatus[t.state] ?? 'active',
     savePath,
     resumable: true,
+    fromCore: true,
     shares,
     chunks,
     streams,
@@ -323,8 +324,17 @@ class MockSource implements DataSource {
    * （state=canceled），若不过滤，下一秒 core_probe 就会把它拉回并映射成
    * error 卡——表现为"取消后又被重新添加、不断重试"。此集合与 Core 侧
    * download.cancel RPC 双管齐下：RPC 真正停止下载，集合防止 UI 复活。
+   *
+   * 两点防护（复审 N-10）：
+   * 1) 有界：按插入顺序淘汰，最多保留 `CANCELLED_ID_CAP` 条，避免长会话内存增长；
+   * 2) 代次：Core 重启后任务 ID 会从 `dl-1` 重新分配，若沿用旧集合会永久误过滤
+   *    新任务。`lastCoreUptime` 记录上次观测的 uptime，发现变小即判定重启并清空。
    */
   private cancelledIds = new Set<string>()
+  /** 上一次 core_probe 观测到的 Core 运行秒数，用于检测重启（uptime 回退）。 */
+  private lastCoreUptime = -1
+  /** 取消集合上限：仅用于防止本会话内已取消任务复活，无需无限增长。 */
+  private static readonly CANCELLED_ID_CAP = 200
 
   constructor(links: Link[], coreAvailable: boolean, tauri = false) {
     const chunks = buildChunks(0.58, 14, ['a', 'b'])
@@ -528,19 +538,25 @@ class MockSource implements DataSource {
 
   pauseDownload(id: string): void {
     const t = this.state.tasks.find((x) => x.id === id)
+    // 真实接管任务的暂停必须由 Core 停止 curl 才有效；协议尚未提供
+    // `download.pause`，此处直接返回，避免「本地显示已暂停、下一秒被
+    // core_probe 覆盖为 running」的假操作。
+    if (t && t.kind === 'download' && t.fromCore) return
     if (t && t.kind === 'download') t.status = 'paused'
     for (const fn of this.listeners) fn(this.state)
   }
 
   resumeDownload(id: string): void {
     const t = this.state.tasks.find((x) => x.id === id)
+    if (t && t.kind === 'download' && t.fromCore) return
     if (t && t.kind === 'download') t.status = 'active'
     for (const fn of this.listeners) fn(this.state)
   }
 
   cancelDownload(id: string): void {
     // 乐观移除：立即从 UI 消失，并记入集合阻止 core_probe 把它拉回。
-    this.cancelledIds.add(id)
+    const removed = this.state.tasks.find((x) => x.id === id)
+    this.rememberCancelled(id)
     this.state.tasks = this.state.tasks.filter((x) => x.id !== id)
     for (const fn of this.listeners) fn(this.state)
     // 真正下发到 Core 停止 curl 下载；否则任务仍在跑、下一秒又被拉回。
@@ -548,13 +564,37 @@ class MockSource implements DataSource {
       void import('@tauri-apps/api/core')
         .then(({ invoke }) => invoke('download_cancel', { taskId: id }))
         .catch(() => {
-          /* Core 不可达时不回滚乐观移除：用户明确要取消，宁可 UI 先消失 */
+          // RPC 失败表示 Core 不可达或在飞上限占满，任务实际并未取消。
+          // 回滚乐观移除，避免「UI 已消失、磁盘仍在写」的误导（复审 N-10）。
+          if (!removed) return
+          this.cancelledIds.delete(id)
+          this.state.tasks = [removed, ...this.state.tasks.filter((x) => x.id !== id)]
+          for (const fn of this.listeners) fn(this.state)
         })
+    }
+  }
+
+  /** 记录已取消 ID，并按上限 FIFO 淘汰最旧项（复审 N-10）。 */
+  private rememberCancelled(id: string): void {
+    this.cancelledIds.add(id)
+    while (this.cancelledIds.size > MockSource.CANCELLED_ID_CAP) {
+      const oldest = this.cancelledIds.values().next().value
+      if (oldest === undefined) break
+      this.cancelledIds.delete(oldest)
     }
   }
 
   applyCoreStatus(probe: CoreStatusProbe): void {
     const c = this.state.core
+    // Core 重启检测：uptime 回退说明进程已重启，任务 ID 从 dl-1 重新分配，
+    // 旧的取消集合会永久误过滤同名新任务，必须清空（复审 N-10）。
+    const uptime = probe.status?.uptime_seconds
+    if (typeof uptime === 'number') {
+      if (this.lastCoreUptime >= 0 && uptime < this.lastCoreUptime) {
+        this.cancelledIds.clear()
+      }
+      this.lastCoreUptime = uptime
+    }
     // 真实接管任务：用 download.list 替换演示下载卡。
     // 每出口字节贡献来自引擎分块进度，是聚合加速是否生效的直接证据。
     const realTasks = (probe.downloads ?? []).filter((t) => {
@@ -606,9 +646,11 @@ class MockSource implements DataSource {
         for (const l of enabled) handoffByLink.set(l.id, (handoffByLink.get(l.id) ?? 0) + per)
       }
     }
-    // 真实链路速率 = max(代理出口吞吐, 接管下载在该出口的贡献)。
-    // 两条通路互斥（代理走 tun2socks，接管走 curl 直连），取较大值避免重复记账；
-    // 任一通路有真实数据即切换到真实模式，tick 不再模拟速率。
+    // 真实链路速率 = 代理出口吞吐 + 接管下载在该出口的贡献。
+    // 两者是**可并存的两条通路**：系统代理（浏览器/Steam 走 8080）与
+    // curl --interface 直连（接管下载）可同时占用同一物理出口，字节并不重叠，
+    // 因此必须相加。早期实现按「互斥」取 max()，在代理浏览与接管下载并发时
+    // 会丢弃较小一路、低估真实聚合吞吐。
     const egress = probe.tunnel?.egress ?? null
     const proxyByLink = new Map<LinkId, number>()
     if (egress && egress.length > 0) {
@@ -622,7 +664,7 @@ class MockSource implements DataSource {
       for (const l of this.state.links) {
         const proxy = proxyByLink.get(l.id) ?? 0
         const handoff = handoffByLink.get(l.id) ?? 0
-        l.speed = clamp(Math.max(proxy, handoff), 0, 1000)
+        l.speed = clamp(proxy + handoff, 0, 1000)
       }
     } else {
       this.liveEgress = false

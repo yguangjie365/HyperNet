@@ -571,3 +571,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **验证**：新增 `scripts/verify-ui-lifecycle.ts`（14 项断言：完成后统计完整可见、取消后 4 阶段不复活、列表清空不回演示卡）；连同 v4.26 的 `verify-ui-handoff.ts`（10 项）与 `verify-ui-dom.ts`（6 项），共 30 项全通过。`tsc --noEmit`、`vite build`、`cargo build -p hypernet-app/core --release` 全通过。跨进程 RPC 通路用 `--download-cancel dl-nonexistent` 实测返回 `task_not_found`，证明 UI 最终走的 RPC 正确。
 - **状态**：release 客户端与 Core 均已重建；当前运行中的 Core（PID 2380）为旧二进制，未擅自重启以免打断用户下载。新客户端需在 UI 关闭后重新启动加载 v4.27。
 - **仍未完成**：重解析点运行时检测；P2-03 跨会话断点续传实机复验；P3 产品化、Steam E1 聚合效率与稳定网络吞吐复测。
+
+## v4.28 复审报告首批修复：下载引擎死锁与 UI 状态机闭环（2026-12-10 下午）
+
+- **背景**：独立 Agent 按 `Doc/审查提示词_全面深入审查.md` 完成全面深度复审，产出 `Doc/代码审查报告_深度复审_20261210.md`（28 项：3 Critical / 15 Major / 10 Minor，另 8 项待实机验证）。本轮先处置其中 5 项纯代码级、低风险、可立即验证的问题；权限架构类（N-01~N-04）需设计决策，单列后续批次。
+- **N-05（Major，下载引擎死锁）**：`engine.rs` 的 `gate_stop.store(true); ticker.join();` 位于 worker `handles` join **之前**，与该处注释「必须在 join 之后」自相矛盾。冷却中的 worker 阻塞在 `DownloadGate::admit()`，唯一唤醒来源是 ticker 推进冷却；ticker 提前停止后 join 永久挂起，任务卡死、线程与句柄泄漏。修复：将停 ticker 移到所有 worker join 之后，并在注释中固化顺序约束。
+- **N-12（Major，双通路速率低估）**：v4.26 的速率回填按「代理与接管互斥」取 `max(proxy, handoff)`，但系统代理（8080）与 curl `--interface` 直连接管可同时占用同一出口、字节不重叠。修复：改为 `proxy + handoff` 累加。新增 `verify-ui-handoff.ts` 场景 3 断言：代理 10+5 MB/s 与接管 3+2 MB/s 得到链路 13/7、总 20（旧实现 max 仅得 10/5、总 15）。
+- **N-11（Major，假暂停）**：`pauseDownload/resumeDownload` 只改本地 `status`，协议无 `download.pause/resume`，1 秒后被 `core_probe` 覆盖，下载从未停止。修复：`DownloadTask` 新增 `fromCore` 标记；对真实任务暂停/继续直接返回，下载页对真实任务隐藏暂停按钮（保留已真实生效的取消）。
+- **N-10（Major，取消失败静默与 ID 复用）**：`cancelDownload` 乐观移除后 catch 明确不回滚，`cancelledIds` 无上限，且 Core 重启后任务 ID 从 `dl-1` 重新分配会永久误过滤新任务。修复：① RPC 失败时回滚乐观移除并把任务放回列表；② 集合按 `CANCELLED_ID_CAP=200` FIFO 淘汰；③ 用 `status.uptime_seconds` 回退检测 Core 重启并清空集合。
+- **N-09（Major，CSP 残留开发源）**：`devUrl` 已移除、生产包统一加载内嵌资源，但 `tauri.conf.json` 的 CSP `connect-src` 仍放行 `ws/http://127.0.0.1:1420`。修复：生产 `csp` 移除 1420 源，另设 `devCsp` 保留 Vite HMR 源供 `tauri dev` 使用。
+- **验证**：`cargo test --workspace` 131 passed / 0 failed / 3 ignored（与基线一致）；`tsc --noEmit` 与 `vite build` 通过；`cargo build -p hypernet-app --release` 通过（确认 Tauri 2 接受 `devCsp`）；UI 回归 13（handoff，含新增 3）+ 6（dom）+ 14（lifecycle）= 33 项全通过。
+- **未处置（需设计决策）**：N-01 任意目录写盘（需 `ImpersonateNamedPipeClient` 身份模拟 + 按调用者身份推导下载目录）；N-02/N-03 IPC DACL 与 console 模式授权边界；N-04 策略多映像白名单。已核实 Core 当前仅有 `GetNamedPipeClientProcessId`/`GetTokenInformation`，无 impersonation，根治属中等规模工程。其余 Major/Minor 与 8 项实机待验证项列入后续批次。

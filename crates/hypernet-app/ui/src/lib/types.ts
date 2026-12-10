@@ -59,6 +59,12 @@ export interface DownloadTask {
   status: DownloadStatus
   savePath: string
   resumable: boolean
+  /**
+   * 任务来自 Core 的真实接管（download.list），而非演示数据。
+   * 真实任务的暂停/继续必须下发 Core 才生效；在补齐 `download.pause/resume`
+   * RPC 之前，UI 对其不提供暂停操作，避免「点了没反应、1 秒后复活」的假操作。
+   */
+  fromCore?: boolean
   /** 各链路字节/速率/流数 */
   shares: LinkShare[]
   chunks: Chunk[]

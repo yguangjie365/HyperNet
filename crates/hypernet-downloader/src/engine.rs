@@ -1010,13 +1010,12 @@ fn run_ranged(
         }));
     }
 
-    // worker 全部退出后停 ticker；注意必须在 join 之后，否则冷却期 worker
-    // 会永久阻塞在 admit()。若 worker 因限流冷却卡住，ticker 仍在推进保证可恢复。
-    gate_stop.store(true, Ordering::Release);
-    let _ = ticker.join();
-
     // 收集结果：块失败不直接报错，而是标记需降级单流（设计 §3.4
     // 「一致性/Range 不可靠即降级」）。其余线程继续跑完再统一判断。
+    //
+    // 关键顺序：join 期间 ticker 必须仍在运行。冷却中的 worker 正阻塞在
+    // gate.admit()，而 admit() 只靠 ticker 推进冷却才能被唤醒；若先停 ticker
+    // 再 join，任务会永久挂起（曾因顺序颠倒引入死锁）。
     let mut had_failure = false;
     for h in handles {
         match h.join() {
@@ -1029,6 +1028,10 @@ fn run_ranged(
             Err(_) => had_failure = true,
         }
     }
+
+    // worker 全部退出后才停 ticker（顺序不可颠倒，见上）。
+    gate_stop.store(true, Ordering::Release);
+    let _ = ticker.join();
 
     if cancel.load(Ordering::Acquire) {
         return Err(anyhow::anyhow!("下载已取消"));
