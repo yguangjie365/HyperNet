@@ -1,12 +1,12 @@
 /**
- * MV3 Service Worker：下载捕获与分流决策。
+ * MV3 Service Worker：两阶段下载接管（借鉴 Plexo `background.ts`）。
  *
- * 主路径：onCreated → HEAD 预检（Content-Length）→ 按配置阈值决定取消/放行。
- * 降级路径：HEAD 不可用（无 host 权限 / CORS / 无长度）→ onChanged 等待
- *           totalBytes > 0 后再决策。
+ * 主路径：onDeterminingFilename 挂起另存为 → Core Range 探测并签发一次性令牌
+ *         → 阈值判定 → 取消浏览器副本并确认未完成 → erase → 带令牌 takeOver。
+ * 关键纪律：**先确认 Core 能接住，再取消浏览器副本**，避免"取消后没人接"。
  *
- * 边界：扩展只做"是否接管"的判断，不做下载；接管后由 Native Messaging
- *       转交 Bridge → Core 的 Range 分块引擎。
+ * 降级路径：无 onDeterminingFilename（Firefox）走 onCreated；Core 探测不可用
+ *           时用浏览器 fetch HEAD；两者都拿不到大小时交给 onChanged 再试。
  */
 import { Msg, NATIVE_HOST, diag, loadSettings, shouldTakeOver } from "./shared.js";
 function safeListen(registration, callback, label) {
@@ -18,12 +18,42 @@ function safeListen(registration, callback, label) {
 }
 const pending = new Map();
 const decided = new Set();
-/**
- * 扩展侧 HEAD 预检。MV3 授予 host 权限后，Service Worker 的 fetch 不受
- * CORS 限制；未授权时 fetch 会抛错，返回 null 触发降级路径。
- * cookies 本骨架不读取（需单独授权），以 credentials: "omit" 明确表达。
- */
-async function probeHead(url) {
+const inflight = new Set();
+const hasDetermining = typeof chrome.downloads.onDeterminingFilename !== "undefined";
+/** 从 URL 推导文件名：仅作 Core 兜底前的二次保险，Bridge 侧另有同款清洗。 */
+function filenameFromUrl(url) {
+    try {
+        const path = new URL(url).pathname;
+        const tail = decodeURIComponent(path.split("/").pop() ?? "");
+        return tail.replace(/[<>:"|?*\\/\u0000-\u001f]/g, "_").trim().slice(0, 180);
+    }
+    catch {
+        return "";
+    }
+}
+/** 认证上下文：只采当前下载 URL 的 Cookie，跨 host 过滤在下载器侧再做一次。 */
+async function browserContext(url) {
+    const userAgent = navigator.userAgent || "";
+    try {
+        const cookies = await chrome.cookies.getAll({ url });
+        return {
+            cookies: cookies.map((c) => ({
+                name: c.name,
+                value: c.value,
+                domain: c.domain,
+                path: c.path,
+                secure: c.secure,
+                hostOnly: c.hostOnly,
+            })),
+            userAgent,
+        };
+    }
+    catch {
+        return { cookies: [], userAgent };
+    }
+}
+/** 浏览器侧 HEAD 兜底：Core/Bridge 不可用或探测失败时使用。 */
+async function probeHeadBrowser(url) {
     try {
         const response = await fetch(url, {
             method: "HEAD",
@@ -32,27 +62,51 @@ async function probeHead(url) {
             cache: "no-store",
         });
         if (!response.ok) {
-            await diag("HEAD", `HTTP ${response.status} ${response.statusText} — ${url}`);
+            await diag("HEAD", `HTTP ${response.status} — ${url}`);
             return null;
         }
-        const rawLength = response.headers.get("content-length");
-        const parsed = rawLength === null ? Number.NaN : Number(rawLength);
-        const acceptRanges = (response.headers.get("accept-ranges") ?? "").toLowerCase();
-        const result = {
+        const raw = response.headers.get("content-length");
+        const parsed = raw === null ? Number.NaN : Number(raw);
+        return {
             bytes: Number.isFinite(parsed) && parsed > 0 ? parsed : null,
-            supportsRange: acceptRanges.includes("bytes"),
-            // 重定向链末端的 URL 才是分块判定的依据；此处如实透出，供后续协议使用。
             finalUrl: response.url || url,
         };
-        await diag("HEAD", `bytes=${result.bytes ?? "null"} range=${result.supportsRange} final=${result.finalUrl}`);
-        return result;
     }
     catch (error) {
         await diag("HEAD", `异常 ${String(error)} — ${url}`);
         return null;
     }
 }
-/** 每次连接 Native Host 都是短生命周期：发一条消息即断开。 */
+/** Core 探测：GET Range 优先，同时拿到两阶段交接令牌。 */
+async function probeByCore(url, referrer, ctx) {
+    try {
+        const reply = await sendToBridge({
+            type: Msg.ProbeSize,
+            url,
+            referrer,
+            cookies: ctx.cookies,
+            userAgent: ctx.userAgent,
+        });
+        if (reply["type"] !== Msg.Size) {
+            await diag("PROBE", `Core 拒绝：${String(reply["reason"] ?? "未知原因")}`);
+            return null;
+        }
+        const rawBytes = reply["bytes"];
+        const rawFinal = reply["finalUrl"];
+        const rawToken = reply["handoffToken"];
+        return {
+            bytes: typeof rawBytes === "number" && rawBytes > 0 ? rawBytes : null,
+            supportsRange: reply["supportsRange"] === true,
+            finalUrl: typeof rawFinal === "string" && rawFinal ? rawFinal : url,
+            handoffToken: typeof rawToken === "string" ? rawToken : "",
+        };
+    }
+    catch (error) {
+        await diag("PROBE", `Core 不可用，降级浏览器 HEAD：${String(error)}`);
+        return null;
+    }
+}
+/** 每次 Native Host 连接都是短生命周期：发一条消息即断开。 */
 function sendToBridge(message) {
     return new Promise((resolve, reject) => {
         const port = chrome.runtime.connectNative(NATIVE_HOST);
@@ -74,109 +128,142 @@ function sendToBridge(message) {
     });
 }
 /**
- * 决策：去重后按配置阈值判断。低于阈值直接放行浏览器原生下载，
- * 不做任何"并行下载是否生效"的断言；达到阈值才取消并转交 Bridge。
+ * 接管全流程。返回 true 表示浏览器副本已被取消且 Core 已受理；
+ * 返回 false 表示放行浏览器原生下载（调用方据此调用 suggest()）。
  */
-async function decide(downloadId, totalBytes) {
-    if (decided.has(downloadId))
-        return;
-    decided.add(downloadId);
-    const cached = pending.get(downloadId);
-    if (!cached) {
-        await diag("DECIDE", `id=${downloadId} 跳过：pending 已清空`);
-        return;
-    }
-    let item = cached;
-    // QiYouInstaller 实测：onCreated 的 filename 为空字符串，但 URL 与大小有效。
-    // 决策前再查一次下载项，尽量拿到浏览器已确定的文件名；Bridge 侧另有 URL 兜底。
-    if (!item.filename) {
+async function capture(item) {
+    if (inflight.has(item.id) || decided.has(item.id))
+        return false;
+    inflight.add(item.id);
+    try {
+        const url = item.finalUrl || item.url;
+        if (!/^https?:\/\//i.test(url)) {
+            await diag("CAPTURE", `id=${item.id} 非 HTTP(S)，放行`);
+            return false;
+        }
+        let filename = item.filename || "";
+        if (!filename) {
+            const [latest] = await chrome.downloads.search({ id: item.id }).catch(() => []);
+            filename = latest?.filename || filenameFromUrl(url);
+        }
+        const ctx = await browserContext(url);
+        const core = await probeByCore(url, item.referrer ?? "", ctx);
+        let bytes = core?.bytes ?? null;
+        let handoffToken = core?.handoffToken ?? "";
+        let finalUrl = core?.finalUrl ?? url;
+        if (bytes === null) {
+            const head = await probeHeadBrowser(url);
+            bytes = head?.bytes ?? (item.totalBytes && item.totalBytes > 0 ? item.totalBytes : null);
+            finalUrl = head?.finalUrl ?? finalUrl;
+        }
+        if (bytes === null) {
+            await diag("CAPTURE", `id=${item.id} 无法确定大小，放行`);
+            return false;
+        }
+        if (decided.has(item.id))
+            return false;
+        decided.add(item.id);
+        const settings = await loadSettings();
+        const takeOver = settings.enabled && shouldTakeOver(bytes, settings.thresholdBytes);
+        await diag("DECIDE", `id=${item.id} bytes=${bytes} threshold=${settings.thresholdBytes} token=${handoffToken ? "yes" : "no"} → ${takeOver ? "接管" : "放行"}`);
+        if (!takeOver)
+            return false;
+        // 两阶段交接：Core 已探测成功（令牌存在）才先取消浏览器副本。
         try {
-            const [latest] = await chrome.downloads.search({ id: downloadId });
-            if (latest) {
-                item = {
-                    ...item,
-                    url: latest.url || item.url,
-                    filename: latest.filename || item.filename,
-                    referrer: latest.referrer ?? item.referrer,
-                };
-                await diag("DECIDE", `id=${downloadId} 补全 filename=${item.filename || "<empty>"}`);
-            }
+            await chrome.downloads.cancel(item.id);
+            await diag("CANCEL", `id=${item.id} 原生下载已取消`);
         }
         catch (error) {
-            await diag("DECIDE", `id=${downloadId} search 补全失败：${String(error)}`);
+            await diag("CANCEL", `id=${item.id} 取消失败：${String(error)}`);
+            return false;
+        }
+        const [after] = await chrome.downloads.search({ id: item.id }).catch(() => []);
+        if (after?.state === "complete") {
+            await diag("CANCEL", `id=${item.id} 浏览器已完成，放弃接管以免重复落盘`);
+            return false;
+        }
+        try {
+            await chrome.downloads.erase({ id: item.id });
+        }
+        catch (error) {
+            await diag("ERASE", `id=${item.id} 清理记录失败（不阻断）：${String(error)}`);
+        }
+        try {
+            const reply = await sendToBridge({
+                type: Msg.TakeOver,
+                url,
+                finalUrl,
+                filename,
+                referrer: item.referrer ?? "",
+                totalBytes: bytes,
+                handoffToken,
+                cookies: ctx.cookies,
+                userAgent: ctx.userAgent,
+            });
+            if (reply["type"] === Msg.Accepted && typeof reply["taskId"] === "string") {
+                await chrome.storage.local.set({
+                    activeTask: {
+                        taskId: reply["taskId"],
+                        filename,
+                        url,
+                        startedAt: new Date().toISOString(),
+                    },
+                });
+                await diag("BRIDGE", `id=${item.id} 接管成功 task=${reply["taskId"]}`);
+                return true;
+            }
+            await diag("BRIDGE", `id=${item.id} 被拒绝：${String(reply["reason"] ?? "未知原因")}`);
+            return false;
+        }
+        catch (error) {
+            await diag("BRIDGE", `id=${item.id} 发送失败：${String(error)}`);
+            console.warn("[HyPerNet] native host unavailable:", error);
+            return false;
         }
     }
-    pending.delete(downloadId);
-    const settings = await loadSettings();
-    const takeOver = settings.enabled && shouldTakeOver(totalBytes, settings.thresholdBytes);
-    await diag("DECIDE", `id=${downloadId} bytes=${totalBytes} threshold=${settings.thresholdBytes} enabled=${settings.enabled} → ${takeOver ? "接管" : "放行"}`);
-    if (!takeOver)
-        return;
-    try {
-        await chrome.downloads.cancel(downloadId);
-        await diag("CANCEL", `id=${downloadId} 原生下载已取消`);
-    }
-    catch (error) {
-        await diag("CANCEL", `id=${downloadId} 取消失败：${String(error)}`);
-        return;
-    }
-    try {
-        const reply = await sendToBridge({
-            type: Msg.TakeOver,
-            url: item.url,
-            filename: item.filename,
-            referrer: item.referrer,
-            totalBytes,
-            // headers/cookies 需额外授权，骨架阶段不采集；由后续步骤按信任边界补齐。
-        });
-        if (reply["type"] === Msg.Accepted && typeof reply["taskId"] === "string") {
-            const task = {
-                taskId: reply["taskId"],
-                filename: item.filename,
-                url: item.url,
-                startedAt: new Date().toISOString(),
-            };
-            await chrome.storage.local.set({ activeTask: task });
-            await diag("BRIDGE", `id=${downloadId} 接管成功 task=${task.taskId}`);
-        }
-        else if (reply["type"] === Msg.Rejected) {
-            await diag("BRIDGE", `id=${downloadId} 被拒绝：${String(reply["reason"] ?? "未知原因")}`);
-        }
-        else {
-            await diag("BRIDGE", `id=${downloadId} takeOver 已发送`);
-        }
-    }
-    catch (error) {
-        await diag("BRIDGE", `id=${downloadId} 发送失败：${String(error)}`);
-        console.warn("[HyPerNet] native host unavailable:", error);
+    finally {
+        inflight.delete(item.id);
     }
 }
-safeListen(chrome.downloads.onCreated, (item) => {
-    void diag("CREATED", `id=${item.id} url=${item.url} total=${item.totalBytes ?? "unknown"}`);
-    pending.set(item.id, {
+function toPending(item) {
+    return {
         url: item.url,
         filename: item.filename,
         referrer: item.referrer ?? "",
+    };
+}
+// Chromium：挂起另存为对话框，直到 Core 探测+阈值判定完成。
+safeListen(chrome.downloads.onDeterminingFilename, (item, suggest) => {
+    void diag("CREATED", `id=${item.id} url=${item.finalUrl || item.url} total=${item.totalBytes ?? "unknown"}`);
+    void capture(item).then((taken) => {
+        if (!taken)
+            suggest();
     });
-    void (async () => {
-        const probe = await probeHead(item.url);
-        if (probe !== null && probe.bytes !== null) {
-            await decide(item.id, probe.bytes);
-        }
-        else {
-            // HEAD 不可用：保留 pending，交给 onChanged 降级路径。
-            await diag("FALLBACK", `id=${item.id} HEAD 无长度，等待 onChanged`);
-        }
-    })();
+    return true;
+}, "downloads.onDeterminingFilename");
+// Firefox / 旧版 Chromium 降级路径。
+safeListen(chrome.downloads.onCreated, (item) => {
+    if (hasDetermining)
+        return;
+    void diag("CREATED", `id=${item.id} url=${item.url} total=${item.totalBytes ?? "unknown"}`);
+    pending.set(item.id, toPending(item));
+    void capture(item);
 }, "downloads.onCreated");
 safeListen(chrome.downloads.onChanged, (delta) => {
     const current = delta.totalBytes?.current;
     if (current === undefined || current <= 0)
         return;
-    if (!pending.has(delta.id))
+    const cached = pending.get(delta.id);
+    if (!cached)
         return;
     void diag("CHANGED", `id=${delta.id} totalBytes=${current}`);
-    void decide(delta.id, current);
+    void capture({
+        id: delta.id,
+        url: cached.url,
+        filename: cached.filename,
+        referrer: cached.referrer,
+        totalBytes: current,
+    });
 }, "downloads.onChanged");
 safeListen(chrome.downloads.onComplete, (item) => {
     pending.delete(item.id);

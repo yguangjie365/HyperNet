@@ -154,6 +154,7 @@ fn full_download_writes_exact_bytes() {
                 total_bytes: None,
                 egress: None,
                 referrer: None,
+                ..Default::default()
             },
             curl,
         )
@@ -210,6 +211,7 @@ fn download_with_egress_binding_writes_exact_bytes() {
                 total_bytes: None,
                 egress: Some(vec![host.split(':').next().unwrap_or("127.0.0.1").to_string()]),
                 referrer: None,
+                ..Default::default()
             },
             curl,
         )

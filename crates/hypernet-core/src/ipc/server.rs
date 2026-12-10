@@ -567,15 +567,39 @@ fn dispatch(
                 }
             };
             let curl = hypernet_downloader::http::find_curl().unwrap_or_else(|| "curl.exe".into());
-            let referrer = Some(params.referrer.trim()).filter(|s| !s.is_empty());
-            match hypernet_downloader::http::probe_head(&params.url, &curl, referrer) {
+            let ctx = hypernet_downloader::http::RequestContext {
+                referrer: Some(params.referrer.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                user_agent: Some(params.user_agent.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                cookies: params
+                    .cookies
+                    .iter()
+                    .map(|h| hypernet_downloader::http::Cookie {
+                        name: h.name.clone(),
+                        value: h.value.clone(),
+                        domain: h.domain.clone().unwrap_or_default(),
+                    })
+                    .collect(),
+                headers: params
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect(),
+            };
+            match hypernet_downloader::http::probe(&params.url, &curl, &ctx.for_url(&params.url)) {
                 Ok(info) => {
+                    // 两阶段交接：先确认能接住并登记一次性令牌，扩展才取消浏览器副本。
+                    let token = state.issue_handoff(&params.url);
                     let result = proto::DownloadProbeResult {
                         final_url: info.final_url,
                         bytes: info.bytes,
                         supports_range: info.supports_range,
                         etag: info.etag,
                         last_modified: info.last_modified,
+                        handoff_token: Some(token),
                     };
                     proto::Response::ok(
                         req.id.clone(),
@@ -585,7 +609,7 @@ fn dispatch(
                 Err(e) => proto::Response::err(
                     req.id.clone(),
                     proto::errors::INVALID_PARAMS,
-                    format!("HEAD 探测失败: {e}"),
+                    format!("Range/HEAD 探测失败: {e}"),
                 ),
             }
         }
@@ -613,6 +637,25 @@ fn dispatch(
                     "target_dir 与 filename 不得为空",
                 );
             }
+            // 两阶段交接：令牌绑定 probe 时的 URL，15 秒内一次性消费。
+            // 不带令牌的旧版扩展仍按兼容路径受理（additive 演进）。
+            if let Some(token) = params
+                .handoff_token
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                if !state.consume_handoff(token, &params.url) {
+                    logging::warn(format!(
+                        "download.start 拒绝: 交接令牌缺失/过期/URL 不匹配 url={}",
+                        params.url
+                    ));
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::HANDOFF_EXPIRED,
+                        "接管令牌已过期或与 URL 不匹配，请重新探测",
+                    );
+                }
+            }
             let curl = hypernet_downloader::http::find_curl().unwrap_or_else(|| "curl.exe".into());
             // 出口绑定：代理池在运行时取健康出口源 IP（多网卡聚合），
             // 未运行返回 None → 引擎回退直连。
@@ -630,6 +673,25 @@ fn dispatch(
                     None
                 } else {
                     Some(params.referrer.clone())
+                },
+                headers: params
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect(),
+                cookies: params
+                    .cookies
+                    .iter()
+                    .map(|h| hypernet_downloader::http::Cookie {
+                        name: h.name.clone(),
+                        value: h.value.clone(),
+                        domain: h.domain.clone().unwrap_or_default(),
+                    })
+                    .collect(),
+                user_agent: if params.user_agent.trim().is_empty() {
+                    None
+                } else {
+                    Some(params.user_agent.clone())
                 },
             };
             match state.downloads.start(request, curl) {

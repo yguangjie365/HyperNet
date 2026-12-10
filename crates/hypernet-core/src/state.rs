@@ -1,7 +1,19 @@
 //! 共享状态与生命周期标志。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// 两阶段交接令牌的存活时间（与 Plexo 一致：15 秒）。
+pub const HANDOFF_TTL: Duration = Duration::from_secs(15);
+
+/// probe 成功后登记的一次性交接意图；start 时按令牌+URL 校验并消费。
+#[derive(Debug, Clone)]
+pub struct Handoff {
+    pub url: String,
+    pub created: Instant,
+}
 
 pub struct CoreState {
     pub started_at: Instant,
@@ -9,6 +21,8 @@ pub struct CoreState {
     pub tunnel: crate::tunnel::TunnelManager,
     /// P2 下载接管任务管理器（Range 分块直连版本）。
     pub downloads: hypernet_downloader::engine::DownloadManager,
+    /// 两阶段交接：`download.probe` 登记，`download.start` 一次性消费。
+    pub handoffs: Mutex<HashMap<String, Handoff>>,
     /// "service"（由 SCM 启动）或 "console"（前台调试）
     pub mode: &'static str,
     pub sessions: AtomicUsize,
@@ -26,6 +40,7 @@ impl CoreState {
             started_at: Instant::now(),
             tunnel: crate::tunnel::TunnelManager::new(),
             downloads: hypernet_downloader::engine::DownloadManager::new(),
+            handoffs: Mutex::new(HashMap::new()),
             mode,
             sessions: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
@@ -45,6 +60,35 @@ impl CoreState {
 
     pub fn uptime_seconds(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    /// 生成并登记一次性交接令牌；顺带清理过期项。
+    pub fn issue_handoff(&self, url: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let token = format!("h-{nanos}-{}", self.requests.fetch_add(1, Ordering::AcqRel));
+        if let Ok(mut map) = self.handoffs.lock() {
+            map.retain(|_, h| h.created.elapsed() < HANDOFF_TTL);
+            map.insert(
+                token.clone(),
+                Handoff {
+                    url: url.to_string(),
+                    created: Instant::now(),
+                },
+            );
+        }
+        token
+    }
+
+    /// 校验并消费令牌；URL 不一致或过期一律拒绝。
+    pub fn consume_handoff(&self, token: &str, url: &str) -> bool {
+        let Ok(mut map) = self.handoffs.lock() else {
+            return false;
+        };
+        map.retain(|_, h| h.created.elapsed() < HANDOFF_TTL);
+        map.remove(token).is_some_and(|h| h.url == url)
     }
 }
 

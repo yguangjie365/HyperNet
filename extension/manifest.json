@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "大文件下载分流决策；接管由本地 HyPerNet Core 完成。",
   "minimum_chrome_version": "114",
-  "permissions": ["downloads", "nativeMessaging", "storage"],
+  "permissions": ["downloads", "nativeMessaging", "storage", "cookies"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "js/service_worker.js",

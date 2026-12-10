@@ -183,6 +183,8 @@ pub mod errors {
     pub const TASK_NOT_FOUND: &str = "task_not_found";
     /// 安全策略拒绝（路径越界、校验器不一致、未授权等）。
     pub const SECURITY_POLICY_REJECTED: &str = "security_policy_rejected";
+    /// 两阶段交接令牌缺失、过期或与 URL 不匹配。
+    pub const HANDOFF_EXPIRED: &str = "handoff_expired";
 }
 
 /// 客户端请求帧。
@@ -348,10 +350,15 @@ pub struct StatusResult {
 // ---------------------------------------------------------------------------
 
 /// 单个 HTTP 头（大小写保留，便于原样转发给源站）。
+///
+/// Cookie 复用同一结构：`domain` 非空时由下载器按最终 URL 主机名过滤，
+/// 避免重定向把登录态带到第三方域名。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     pub name: String,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 /// `download.probe` 参数（扩展 `probeSize` 消息映射）。
@@ -361,9 +368,15 @@ pub struct DownloadProbeParams {
     pub url: String,
     #[serde(default)]
     pub headers: Vec<Header>,
+    /// 仅当前下载 URL 的 Cookie；认证下载探测必需。
+    #[serde(default)]
+    pub cookies: Vec<Header>,
     /// 浏览器下载来源页；非空时以 `-e` 附加为 Referer（部分 CDN 校验）。
     #[serde(default)]
     pub referrer: String,
+    /// 浏览器真实 UA；为空时下载器使用内置主流浏览器 UA。
+    #[serde(default)]
+    pub user_agent: String,
 }
 
 /// `download.probe` 结果（Bridge `size` 消息映射）。
@@ -381,6 +394,10 @@ pub struct DownloadProbeResult {
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,
+    /// 两阶段交接令牌：扩展必须先确认 Core 能接住，才取消浏览器副本。
+    /// 旧版扩展不带该字段时，`download.start` 仍按兼容路径受理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_token: Option<String>,
 }
 
 /// `download.start` 参数（扩展 `takeOver` 消息映射）。
@@ -401,9 +418,15 @@ pub struct DownloadStartParams {
     /// 缺失则 Range GET 403。
     #[serde(default)]
     pub referrer: String,
-    /// 接管判定时的资源大小（来自 HEAD 或 onChanged）。
+    /// 接管判定时的资源大小（来自 Range 探针、HEAD 或 onChanged）。
     #[serde(default)]
     pub total_bytes: Option<u64>,
+    /// `download.probe` 返回的一次性令牌；15 秒内有效，与 URL 绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_token: Option<String>,
+    /// 浏览器真实 UA；为空时下载器使用内置主流浏览器 UA。
+    #[serde(default)]
+    pub user_agent: String,
 }
 
 /// `download.start` 结果（Bridge `accepted` 消息映射）。
@@ -505,6 +528,7 @@ mod tests {
             supports_range: false,
             etag: None,
             last_modified: None,
+            handoff_token: None,
         };
         let json = serde_json::to_string(&result).expect("serialize");
         assert!(!json.contains("bytes"), "missing length must be omitted: {json}");

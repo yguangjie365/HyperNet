@@ -1,13 +1,18 @@
-//! HTTP 传输层：通过本机 `curl.exe` 发起 HEAD / Range 请求。
+//! HTTP 传输层：通过本机 `curl.exe` 发起 GET Range / HEAD 请求。
 //!
 //! 选型理由：curl 是 Windows 10/11 内置组件，原生支持 HTTPS(Schannel)、
 //! 重定向、Range，避免为 P2 引入 reqwest + TLS 后端的新依赖（本机
 //! reqwest 在 lock 中但无 TLS，且 crates.io 镜像不可用）。
 //!
-//! 所有请求直连（本步不接 Core 的 EgressBinder 出口绑定）。
+//! 探测策略（借鉴 Plexo `probe.ts`）：先发 `GET Range 0-1023`，以真实的
+//! 206 响应验证分块能力；HEAD 200 但 GET 403 的站点（实测 NVIDIA CDN）
+//! 因此能在接管前暴露。Range 探测失败才回退 HEAD。
+//!
+//! 所有请求直连，出口绑定由调用方通过 `--interface` 注入。
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chunks::Chunk;
 
@@ -39,7 +44,7 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-/// HEAD 探测结果：最终 URL、Content-Length、Range 支持与校验器。
+/// 探测结果：最终 URL、Content-Length、Range 支持与校验器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadInfo {
     pub final_url: String,
@@ -47,6 +52,150 @@ pub struct HeadInfo {
     pub supports_range: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// 是否由真实 `GET Range` 206 验证得出（false = HEAD 兜底）。
+    pub via_range: bool,
+}
+
+/// 浏览器请求上下文：认证 Cookie、来源页、真实 UA 与额外请求头。
+///
+/// 传输层只按最终 URL 的主机名筛选 Cookie，避免把登录态发给重定向后的
+/// 第三方域名（Plexo `requestHeaders()` 的 RFC 6265 简化版）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestContext {
+    pub referrer: Option<String>,
+    pub user_agent: Option<String>,
+    /// 来自 `chrome.cookies.getAll({ url })`；domain 用于跨 host 过滤。
+    pub cookies: Vec<Cookie>,
+    /// 扩展透传的额外请求头；hop-by-hop 头由传输层过滤。
+    pub headers: Vec<(String, String)>,
+}
+
+impl RequestContext {
+    /// 仅带 Referer 的上下文，保持旧调用点可用。
+    pub fn from_referrer(referrer: Option<&str>) -> Self {
+        Self {
+            referrer: referrer
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// 按最终 URL 的主机过滤 Cookie；`domain` 为空时视为当前主机专用。
+    pub fn for_url(&self, url: &str) -> Self {
+        let host = host_of(url).unwrap_or("");
+        let mut out = self.clone();
+        out.cookies.retain(|cookie| {
+            if cookie.domain.trim().is_empty() {
+                return true;
+            }
+            let d = cookie
+                .domain
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            !d.is_empty() && (host == d || host.ends_with(&format!(".{d}")))
+        });
+        out
+    }
+
+    fn cookie_header(&self) -> Option<String> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        let joined = self
+            .cookies
+            .iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(joined)
+    }
+}
+
+/// 单个浏览器 Cookie（domain 用于最终 URL 的跨 host 过滤）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+}
+
+/// 从 URL 提取小写主机名；不引入 url crate，只取 authority 中的 host 部分。
+fn host_of(url: &str) -> Option<&str> {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let without_user = authority.rsplit('@').next().unwrap_or(authority);
+    let host = without_user
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(without_user);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// 这些头由 curl 自己管理或属于 hop-by-hop，扩展传入时一律忽略。
+fn is_hop_by_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "range"
+            | "cookie"
+            | "proxy-authorization"
+            | "expect"
+            | "upgrade"
+    )
+}
+
+/// 组装公共参数（直连/UA/Referer/Cookie/额外头）。
+fn base_args(cmd: &mut Command, ctx: &RequestContext) {
+    let ua = ctx
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(BROWSER_UA);
+    cmd.args([
+        "-s",
+        "-S",
+        "--noproxy",
+        "*",
+        "--ssl-no-revoke",
+        "--connect-timeout",
+        "10",
+        "-A",
+        ua,
+    ]);
+    if let Some(r) = ctx.referrer.as_deref().filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-e").arg(r);
+    }
+    if let Some(cookie) = ctx.cookie_header() {
+        cmd.args(["-H", &format!("Cookie: {cookie}")]);
+    }
+    for (name, value) in &ctx.headers {
+        if name.trim().is_empty() || is_hop_by_header(name) {
+            continue;
+        }
+        cmd.args(["-H", &format!("{}: {}", name.trim(), value)]);
+    }
+}
+
+/// 探测用临时文件名：进程 ID + 纳秒时间戳，避免并发任务互相覆盖。
+fn temp_probe_paths() -> (std::path::PathBuf, std::path::PathBuf) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = format!("hypernet-probe-{}-{nanos}", std::process::id());
+    let dir = std::env::temp_dir();
+    (dir.join(format!("{stem}.hdr")), dir.join(format!("{stem}.body")))
 }
 
 /// curl `-w` 输出分隔符（ASCII Unit Separator，避免与响应头混淆）。
@@ -57,33 +206,24 @@ const SEP: &str = "\x1f";
 /// 站点特定的 Referer 由调用方按 `referrer` 参数另行附加。
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// 组装公共参数（直连/UA/超时），`referrer` 非空时附加 `-e`。
-fn base_args(cmd: &mut Command, referrer: Option<&str>) {
-    cmd.args([
-        "-s",
-        "-S",
-        "--noproxy",
-        "*",
-        "--ssl-no-revoke",
-        "--connect-timeout",
-        "10",
-        "-A",
-        BROWSER_UA,
-    ]);
-    if let Some(r) = referrer.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("-e").arg(r);
-    }
-}
-
 /// HEAD 探测：`curl -I -L`，解析最后一跳响应头。
 ///
 /// curl 的 `-I -L` 输出重定向链每一跳的响应头；取最后一块即最终响应。
 /// `-w` 追加最终 URL 与 HTTP 码，便于解析。
 pub fn probe_head(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadInfo, HttpError> {
+    probe_head_ctx(url, exe, &RequestContext::from_referrer(referrer))
+}
+
+/// 带完整浏览器上下文的 HEAD 探测（重试一次）。
+pub fn probe_head_ctx(
+    url: &str,
+    exe: &str,
+    ctx: &RequestContext,
+) -> Result<HeadInfo, HttpError> {
     // 国际站点直连存在瞬时抖动（实测 python.org 偶发连接超时），重试一次。
     let mut last_err = None;
     for attempt in 0..2 {
-        match probe_head_once(url, exe, referrer) {
+        match probe_head_once(url, exe, ctx) {
             Ok(info) => return Ok(info),
             Err(e) => {
                 last_err = Some(e);
@@ -96,12 +236,12 @@ pub fn probe_head(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadIn
     Err(last_err.expect("at least one attempt"))
 }
 
-fn probe_head_once(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadInfo, HttpError> {
+fn probe_head_once(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInfo, HttpError> {
     let mut cmd = Command::new(exe);
     cmd.args(["-I", "-L"]);
     // 强制直连：忽略 HTTP_PROXY/HTTPS_PROXY 环境变量（交接踩坑 P0-3），
     // 下载接管是独立通道，不能走系统代理。
-    base_args(&mut cmd, referrer);
+    base_args(&mut cmd, ctx);
     cmd.args(["--max-time", "30"]);
     cmd.arg("-w")
         .arg(format!("{SEP}%{{url_effective}}{SEP}%{{http_code}}"))
@@ -109,49 +249,16 @@ fn probe_head_once(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadI
     let output = cmd.output().map_err(|e| HttpError::Spawn(e.to_string()))?;
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut parts = text.rsplitn(3, SEP);
-    let http_code = parts.next().unwrap_or("").trim().to_string();
-    let final_url = parts.next().unwrap_or("").trim().to_string();
-    let headers = parts.next().unwrap_or("").to_string();
-
-    let code_num: u16 = http_code.parse().map_err(|e| {
-        HttpError::Parse(format!("http_code 解析失败 '{http_code}': {e}; stderr={stderr}"))
-    })?;
+    let (code_num, final_url, headers) = parse_writeout(&text, &stderr)?;
     if !(200..400).contains(&code_num) {
-        // code=000 表示连接层失败（DNS/超时/拒绝），带上 stderr 便于诊断。
         return Err(HttpError::CurlFailed {
             code: code_num as i32,
             stderr,
         });
     }
 
-    // 按空行分块，取最后一块（最终响应的头）。
-    // Split 不是 DoubleEndedIterator，改用 rfind 定位最后一块的起点。
-    let last_block = headers
-        .split("\r\n\r\n")
-        .filter(|b| !b.trim().is_empty())
-        .last()
-        .unwrap_or("");
-
-    let mut bytes = None;
-    let mut supports_range = false;
-    let mut etag = None;
-    let mut last_modified = None;
-    for line in last_block.lines() {
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            bytes = v.trim().parse::<u64>().ok();
-        } else if let Some(v) = lower.strip_prefix("accept-ranges:") {
-            supports_range = v.trim().eq_ignore_ascii_case("bytes");
-        } else if let Some(v) = lower.strip_prefix("etag:") {
-            etag = Some(v.trim().to_string());
-        } else if let Some(v) = lower.strip_prefix("last-modified:") {
-            last_modified = Some(v.trim().to_string());
-        }
-    }
-
+    let (bytes, supports_range, etag, last_modified) = parse_probe_headers(&headers, false);
     Ok(HeadInfo {
         final_url: if final_url.is_empty() {
             url.to_string()
@@ -162,7 +269,121 @@ fn probe_head_once(url: &str, exe: &str, referrer: Option<&str>) -> Result<HeadI
         supports_range,
         etag,
         last_modified,
+        via_range: false,
     })
+}
+
+/// 解析 `curl -w` 追加在 stdout 末尾的元数据。
+fn parse_writeout(text: &str, stderr: &str) -> Result<(u16, String, String), HttpError> {
+    let mut parts = text.rsplitn(3, SEP);
+    let http_code = parts.next().unwrap_or("").trim().to_string();
+    let final_url = parts.next().unwrap_or("").trim().to_string();
+    let headers = parts.next().unwrap_or("").to_string();
+    let code = http_code.parse::<u16>().map_err(|e| {
+        HttpError::Parse(format!("http_code 解析失败 '{http_code}': {e}; stderr={stderr}"))
+    })?;
+    Ok((code, final_url, headers))
+}
+
+/// 从响应头块解析大小、Range 支持与校验器。
+///
+/// `from_range=true` 时优先使用 `Content-Range: bytes a-b/total` 的 total，
+/// 因为 206 响应的 `Content-Length` 只是所请求区间的长度。
+fn parse_probe_headers(raw: &str, from_range: bool) -> (Option<u64>, bool, Option<String>, Option<String>) {
+    let last_block = raw
+        .split("\r\n\r\n")
+        .filter(|b| !b.trim().is_empty())
+        .last()
+        .unwrap_or("");
+
+    let mut bytes = None;
+    let mut content_range_total = None;
+    let mut supports_range = false;
+    let mut etag = None;
+    let mut last_modified = None;
+    for line in last_block.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-range:") {
+            if let Some(total) = v.trim().rsplit('/').next() {
+                if total != "*" {
+                    content_range_total = total.trim().parse::<u64>().ok();
+                }
+            }
+        } else if let Some(v) = lower.strip_prefix("content-length:") {
+            bytes = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = lower.strip_prefix("accept-ranges:") {
+            supports_range = v.trim().eq_ignore_ascii_case("bytes");
+        } else if let Some(v) = lower.strip_prefix("etag:") {
+            etag = Some(v.trim().to_string());
+        } else if let Some(v) = lower.strip_prefix("last-modified:") {
+            last_modified = Some(v.trim().to_string());
+        }
+    }
+
+    if from_range {
+        if content_range_total.is_some() {
+            bytes = content_range_total;
+            supports_range = true;
+        }
+    } else if supports_range && bytes.is_none() {
+        bytes = content_range_total;
+    }
+    (bytes, supports_range, etag, last_modified)
+}
+
+/// GET Range 探针：`curl -r 0-1023`，以真实 206 验证 Range 能力。
+///
+/// 相比 HEAD 的优势：HEAD 200 / GET 403 的 CDN 在接管前即可暴露；
+/// 部分服务器只在 GET 上返回 `Accept-Ranges`。失败时由 [`probe`] 回退 HEAD。
+pub fn probe_range(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInfo, HttpError> {
+    let (header_path, body_path) = temp_probe_paths();
+    let mut cmd = Command::new(exe);
+    // 不加 --fail：403 的响应头仍要读出来供诊断。
+    cmd.args(["-L", "-r", "0-1023"]);
+    base_args(&mut cmd, ctx);
+    cmd.args(["--max-time", "30", "-D"])
+        .arg(&header_path)
+        .arg("-o")
+        .arg(&body_path);
+    cmd.arg("-w")
+        .arg(format!("{SEP}%{{url_effective}}{SEP}%{{http_code}}"))
+        .arg(url);
+
+    let output = cmd.output().map_err(|e| HttpError::Spawn(e.to_string()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (code, final_url, _) = parse_writeout(&text, &stderr)?;
+    let raw_headers = std::fs::read_to_string(&header_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&header_path);
+    let _ = std::fs::remove_file(&body_path);
+
+    if !(200..300).contains(&code) {
+        return Err(HttpError::CurlFailed {
+            code: code as i32,
+            stderr,
+        });
+    }
+    let (bytes, supports_range, etag, last_modified) = parse_probe_headers(&raw_headers, true);
+    Ok(HeadInfo {
+        final_url: if final_url.is_empty() {
+            url.to_string()
+        } else {
+            final_url
+        },
+        bytes,
+        supports_range,
+        etag,
+        last_modified,
+        via_range: true,
+    })
+}
+
+/// 统一探测入口：先 GET Range，失败回退 HEAD（Plexo `probe.ts` 的可复用结论）。
+pub fn probe(url: &str, exe: &str, ctx: &RequestContext) -> Result<HeadInfo, HttpError> {
+    match probe_range(url, exe, ctx) {
+        Ok(info) if info.bytes.is_some() => Ok(info),
+        Ok(_) | Err(_) => probe_head_ctx(url, exe, ctx),
+    }
 }
 
 /// 下载单个 Range 块。curl 的 stdout 直接写到传入的文件句柄
@@ -178,10 +399,29 @@ pub fn download_chunk(
     interface_ip: Option<&str>,
     referrer: Option<&str>,
 ) -> Result<(), HttpError> {
+    download_chunk_ctx(
+        url,
+        chunk,
+        out,
+        exe,
+        interface_ip,
+        &RequestContext::from_referrer(referrer),
+    )
+}
+
+/// 带完整浏览器上下文的 Range 块下载。
+pub fn download_chunk_ctx(
+    url: &str,
+    chunk: &Chunk,
+    out: &std::fs::File,
+    exe: &str,
+    interface_ip: Option<&str>,
+    ctx: &RequestContext,
+) -> Result<(), HttpError> {
     let range = format!("{}-{}", chunk.start, chunk.end);
     let mut cmd = Command::new(exe);
     cmd.args(["--fail", "-L"]);
-    base_args(&mut cmd, referrer);
+    base_args(&mut cmd, ctx);
     // 单块 30s 超时：服务器对 Range 限速时可快速判定并降级单流，
     // 避免 300s 长等待拖死整个任务（voidtools 实测 14KB/s）。
     cmd.args(["--max-time", "30", "-r", &range]);
@@ -220,10 +460,27 @@ pub fn download_whole(
     interface_ip: Option<&str>,
     referrer: Option<&str>,
 ) -> Result<(), HttpError> {
+    download_whole_ctx(
+        url,
+        out,
+        exe,
+        interface_ip,
+        &RequestContext::from_referrer(referrer),
+    )
+}
+
+/// 带完整浏览器上下文的单流下载。
+pub fn download_whole_ctx(
+    url: &str,
+    out: &std::fs::File,
+    exe: &str,
+    interface_ip: Option<&str>,
+    ctx: &RequestContext,
+) -> Result<(), HttpError> {
     let attempt = |ip: Option<&str>| -> Result<(), HttpError> {
         let mut cmd = Command::new(exe);
         cmd.arg("--fail").arg("-L");
-        base_args(&mut cmd, referrer);
+        base_args(&mut cmd, ctx);
         cmd.arg("--max-time").arg("3600");
         if let Some(ip) = ip {
             cmd.arg("--interface").arg(ip);
@@ -282,4 +539,60 @@ pub fn find_curl() -> Option<String> {
         return Some(candidate.to_string_lossy().to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_probe_headers_prefers_content_range_total() {
+        let raw = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/110614056\r\nContent-Length: 1024\r\nAccept-Ranges: bytes\r\nETag: \"abc\"\r\n\r\n";
+        let (bytes, range, etag, _) = parse_probe_headers(raw, true);
+        assert_eq!(bytes, Some(110614056));
+        assert!(range);
+        assert_eq!(etag.as_deref(), Some("\"abc\""));
+    }
+
+    #[test]
+    fn parse_probe_headers_head_uses_content_length() {
+        let raw = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n";
+        let (bytes, range, _, _) = parse_probe_headers(raw, false);
+        assert_eq!(bytes, Some(4096));
+        assert!(!range);
+    }
+
+    #[test]
+    fn parse_writeout_reads_final_url_and_code() {
+        let text = format!("body{SEP}https://final.example/f{SEP}206");
+        let (code, url, _) = parse_writeout(&text, "").expect("parse");
+        assert_eq!(code, 206);
+        assert_eq!(url, "https://final.example/f");
+    }
+
+    #[test]
+    fn request_context_filters_cross_host_cookies() {
+        let ctx = RequestContext {
+            cookies: vec![
+                Cookie {
+                    name: "a".into(),
+                    value: "1".into(),
+                    domain: "example.com".into(),
+                },
+                Cookie {
+                    name: "b".into(),
+                    value: "2".into(),
+                    domain: "evil.com".into(),
+                },
+                Cookie {
+                    name: "c".into(),
+                    value: "3".into(),
+                    domain: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let filtered = ctx.for_url("https://www.example.com/file.exe");
+        assert_eq!(filtered.cookie_header().as_deref(), Some("a=1; c=3"));
+    }
 }

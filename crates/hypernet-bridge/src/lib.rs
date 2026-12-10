@@ -133,6 +133,7 @@ fn downstream(msg_type: &str, result: &Value) -> Value {
             "bytes": field("bytes"),
             "supportsRange": field("supports_range"),
             "finalUrl": field("final_url"),
+            "handoffToken": field("handoff_token"),
         }),
         native_messages::TAKE_OVER => serde_json::json!({
             "type": native_messages::ACCEPTED,
@@ -244,6 +245,8 @@ fn normalize_params(params: &mut Value) {
         ("totalBytes", "total_bytes"),
         ("targetDir", "target_dir"),
         ("taskId", "task_id"),
+        ("handoffToken", "handoff_token"),
+        ("userAgent", "user_agent"),
     ];
     for (from, to) in renames {
         if let Some(v) = obj.remove(from) {

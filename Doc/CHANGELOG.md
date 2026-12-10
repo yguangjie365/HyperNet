@@ -472,3 +472,16 @@ P1 剩余核心项一次做完，单测 20→28：
 - **实测速度**：峰值约 37 MB/s（双出口 Range 分块聚合生效）。
 - **验证**：`cargo test --workspace` 97 passed / 0 failed（3 ignored），`cargo check --workspace` 零警告，`tsc --noEmit` 与 `tsc -p tsconfig.build.json` 均通过。
 - **注意**：`cargo test --workspace 2>&1 | tail -25` 在 Bash 中曾挂住——测试启动的子进程继承 stdout 导致管道收不到 EOF；改为重定向到文件后正常退出。调试同类问题时优先用文件重定向而非管道。
+
+## v4.18 Plexo 五项「直接可复用」落地（2026-12-10 中午）
+
+> 来源：SourceCode 三项目比对后，把 Plexo 中可直接落地的五项设计逐条移植到 HyPerNet。
+
+- **① GET Range 探测**：新增 `http::probe()`，先发 `GET Range 0-1023`，以真实 206 + `Content-Range` 解析总长度与 Range 支持；失败才回退 HEAD。`HeadInfo.via_range` 标明探测来源。从源头消除「HEAD 200 / GET 403」误判。
+- **② 浏览器上下文透传**：manifest 增 `cookies` 权限；扩展以 `chrome.cookies.getAll({url})` 收集 Cookie、真实 `navigator.userAgent` 与 referrer；protocol `Header.domain` + 下载器 `RequestContext::for_url()` 按最终 URL 主机名过滤，避免重定向把登录态带到第三方域名；curl 以 `-A`/`-e`/`-H Cookie: …`/`-H name: value` 注入。
+- **③ 两阶段交接**：扩展改用 `downloads.onDeterminingFilename` 挂起另存为对话框（`filename` 在源头即确定）；Core `download.probe` 成功后签发 15 秒一次性令牌（绑定 URL），扩展先 `cancel` → `search` 确认未 complete → `erase`，最后才带令牌 `takeOver`；Core `consume_handoff()` 一次性校验，旧版扩展不带令牌仍按兼容路径受理。
+- **④ 原子发布与恢复意图**：下载前写 `.hypernet.intent.json`；发布时先校验 `.part` 字节数，再尝试 `name (1..10000).ext` 候选名（不删除已有文件），`rename` 遇 AlreadyExists 换下一个；发布后清理 intent。meta 旁车改为替换整段后缀，消除双重后缀。
+- **⑤ 相对速度爬行检测**：按出口记录已完成块速度；块耗时 ≥15s（Plexo warmup 5s + 持续 10s）且速度低于同出口中位速 10% 时判定爬行，下一块换出口；每块最多 3 次尝试（首次 + 2 次换出口重试），不再一失败就整体降级单流。
+- **验证**：`cargo test --workspace` 全过（新增 10 项单测覆盖 Content-Range 解析、Cookie 跨 host 过滤、候选名/发布失败保留、相对速度判定），`cargo check --workspace` 零警告，`tsc -p tsconfig.build.json` 与 `tsc --noEmit` 均通过。
+- **实机闭环**：重建并重启 Core 后恢复双出口代理（8080，if 11/14）；`probeSize` 返回 `handoffToken=h-…` → `takeOver` 返回 `accepted dl-0/dl-1` → Core 日志 `state=Completed bytes=110614056/110614056`，落盘 `QiYouInstaller_7.4.1_337_channel10 (1).exe` 与 `(2).exe`，原文件未被覆盖，intent 已清理。
+- **速度观察**：本轮两次实机峰值仅约 2.5–4 MB/s，显著低于 v4.17.3 的 ~37 MB/s；每出口并发数、出口绑定与 UA 均未变，怀疑为当前 WLAN 手机热点链路质量或分块超时降级所致。需在稳定网络下复测后再判断是否调优重试/降级策略，暂不作为功能回归结论。

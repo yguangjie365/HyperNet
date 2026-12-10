@@ -9,6 +9,7 @@ declare namespace chrome {
     interface DownloadItem {
       id: number;
       url: string;
+      finalUrl?: string;
       filename: string;
       referrer?: string;
       totalBytes?: number;
@@ -25,12 +26,40 @@ declare namespace chrome {
     function cancel(downloadId: number): Promise<boolean>;
     /** 按 id 查询下载项；onCreated 阶段 filename 可能尚未确定，用于二次补全。 */
     function search(query: { id: number }): Promise<DownloadItem[]>;
+    /** 取消后清理浏览器下载记录，避免"浏览器副本还在"的误判。 */
+    function erase(query: { id: number }): Promise<void>;
+
+    /** Chromium 专有：返回 true 并暂不调用 suggest 可挂起另存为对话框。 */
+    const onDeterminingFilename:
+      | {
+          addListener(
+            callback: (
+              item: DownloadItem,
+              suggest: (suggestion?: { filename?: string; conflictAction?: string }) => void,
+            ) => boolean,
+          ): void;
+        }
+      | undefined;
 
     const onCreated: { addListener(callback: (item: DownloadItem) => void): void };
     const onChanged: { addListener(callback: (delta: DownloadDelta) => void): void };
     /** Chrome 官方事件名是 onComplete（无 -d），写错会导致 SW 启动时抛 TypeError。 */
     const onComplete: { addListener(callback: (item: DownloadItem) => void): void };
     const onErased: { addListener(callback: (downloadId: number) => void): void };
+  }
+
+  namespace cookies {
+    interface Cookie {
+      name: string;
+      value: string;
+      domain: string;
+      path: string;
+      secure: boolean;
+      httpOnly: boolean;
+      hostOnly: boolean;
+    }
+
+    function getAll(details: { url: string; storeId?: string }): Promise<Cookie[]>;
   }
 
   namespace runtime {
