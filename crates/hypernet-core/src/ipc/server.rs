@@ -613,11 +613,18 @@ fn dispatch(
                 );
             }
             let curl = hypernet_downloader::http::find_curl().unwrap_or_else(|| "curl.exe".into());
+            // 出口绑定：代理池在运行时取健康出口源 IP（多网卡聚合），
+            // 未运行返回 None → 引擎回退直连。
+            let egress = state.tunnel.egress_source_ips();
+            if let Some(ips) = &egress {
+                logging::info(format!("下载任务出口绑定: {ips:?}"));
+            }
             let request = hypernet_downloader::engine::DownloadRequest {
                 url: params.url.clone(),
                 filename: params.filename.clone(),
                 target_dir: std::path::PathBuf::from(&params.target_dir),
                 total_bytes: params.total_bytes,
+                egress,
             };
             match state.downloads.start(request, curl) {
                 Ok(task) => {

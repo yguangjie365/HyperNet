@@ -156,17 +156,19 @@ fn probe_head_once(url: &str, exe: &str) -> Result<HeadInfo, HttpError> {
 
 /// 下载单个 Range 块。curl 的 stdout 直接写到传入的文件句柄
 /// （调用方已按偏移定位文件指针），避免整块读入内存。
+///
+/// `interface_ip`: Some(ip) 时用 `--interface` 绑定源地址（出口绑定，
+/// 实测语义见 CHANGELOG v4.16/§绑定验证）；None = 直连。
 pub fn download_chunk(
     url: &str,
     chunk: &Chunk,
     out: &std::fs::File,
     exe: &str,
+    interface_ip: Option<&str>,
 ) -> Result<(), HttpError> {
     let range = format!("{}-{}", chunk.start, chunk.end);
-    // stdout 重定向到文件句柄；stderr 用 piped 收集诊断信息。
-    // wait_with_output 只捕获 piped 的 stderr，不干扰已重定向的 stdout。
-    let output = Command::new(exe)
-        .args([
+    let mut cmd = Command::new(exe);
+    cmd.args([
             "-s",
             "-S",
             "--fail",
@@ -182,8 +184,14 @@ pub fn download_chunk(
             "30",
             "-r",
             &range,
-            url,
-        ])
+        ]);
+    if let Some(ip) = interface_ip {
+        cmd.arg("--interface").arg(ip);
+    }
+    cmd.arg(url);
+    // stdout 重定向到文件句柄；stderr 用 piped 收集诊断信息。
+    // wait_with_output 只捕获 piped 的 stderr，不干扰已重定向的 stdout。
+    let output = cmd
         .stdout(Stdio::from(
             out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
         ))
@@ -202,9 +210,13 @@ pub fn download_chunk(
 }
 
 /// 单流下载（不支持 Range / 无 Content-Length 时的降级路径）。
-pub fn download_whole(url: &str, out: &std::fs::File, exe: &str) -> Result<(), HttpError> {
-    let output = Command::new(exe)
-        .args([
+/// 单流下载（不支持 Range / 无 Content-Length 时的降级路径）。
+///
+/// 两级回退：绑定出口失败（curl 45，本地绑定错误）→ 直连重试一次。
+pub fn download_whole(url: &str, out: &std::fs::File, exe: &str, interface_ip: Option<&str>) -> Result<(), HttpError> {
+    let attempt = |ip: Option<&str>| -> Result<(), HttpError> {
+        let mut cmd = Command::new(exe);
+        cmd.args([
             "-s",
             "-S",
             "--fail",
@@ -216,22 +228,45 @@ pub fn download_whole(url: &str, out: &std::fs::File, exe: &str) -> Result<(), H
             "10",
             "--max-time",
             "3600",
-            url,
-        ])
-        .stdout(Stdio::from(
-            out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
-        ))
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| HttpError::Spawn(e.to_string()))?;
+        ]);
+        if let Some(ip) = ip {
+            cmd.arg("--interface").arg(ip);
+        }
+        cmd.arg(url);
+        let output = cmd
+            .stdout(Stdio::from(
+                out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
+            ))
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| HttpError::Spawn(e.to_string()))?;
 
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(HttpError::CurlFailed {
-            code: output.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        })
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(HttpError::CurlFailed {
+                code: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            })
+        }
+    };
+
+    match attempt(interface_ip) {
+        Ok(()) => Ok(()),
+        Err(HttpError::CurlFailed { code: 45, stderr }) => {
+            // 本地绑定失败（源 IP 不存在/接口不可用）→ 直连重试。
+            attempt(None).map_err(|e| match e {
+                HttpError::CurlFailed { code, stderr: s2 } => HttpError::CurlFailed {
+                    code,
+                    stderr: format!(
+                        "绑定 {} 失败: {stderr}; 直连重试: {s2}",
+                        interface_ip.unwrap_or("?")
+                    ),
+                },
+                other => other,
+            })
+        }
+        Err(other) => Err(other),
     }
 }
 

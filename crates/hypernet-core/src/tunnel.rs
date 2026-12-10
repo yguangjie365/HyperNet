@@ -503,6 +503,32 @@ impl TunnelManager {
         Ok(self.proxy_status())
     }
 
+    /// 下载引擎可用的出口源 IP 列表（curl `--interface` 绑定用）。
+    ///
+    /// 仅在代理/数据面运行且有健康出口时返回 Some；排除处于冷却退避
+    /// 的出口（连续失败健康归因），避免把分块绑到坏链路上。
+    /// 空池或代理未启动返回 None——引擎回退直连（默认路由）。
+    pub fn egress_source_ips(&self) -> Option<Vec<String>> {
+        let g = self.inner.state.lock().unwrap();
+        let proxy = g.proxy.as_ref()?;
+        let health = proxy.pool.scheduler().health_snapshot();
+        let ips: Vec<String> = proxy
+            .pool
+            .adapters()
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| {
+                a.ipv4.is_some() && !health.get(*i).map(|h| h.cooling).unwrap_or(false)
+            })
+            .filter_map(|(_, a)| a.ipv4.map(|v| v.to_string()))
+            .collect();
+        if ips.is_empty() {
+            None
+        } else {
+            Some(ips)
+        }
+    }
+
     /// 查询内置代理状态（代理独立模式与隧道模式共用）。
     pub fn proxy_status(&self) -> ProxyStatus {
         let g = self.inner.state.lock().unwrap();

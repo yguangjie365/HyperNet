@@ -152,6 +152,7 @@ fn full_download_writes_exact_bytes() {
                 filename: "fixture.bin".into(),
                 target_dir: dir.clone(),
                 total_bytes: None,
+                egress: None,
             },
             curl,
         )

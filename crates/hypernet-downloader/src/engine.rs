@@ -47,6 +47,9 @@ pub struct DownloadRequest {
     pub target_dir: PathBuf,
     /// 扩展侧 HEAD 预检的结果（可选）；None 时由引擎自行探测。
     pub total_bytes: Option<u64>,
+    /// 出口源 IP 列表（Core 从 EgressPool 提供）。None/空 = 直连（默认路由）。
+    /// 分块下载按块索引轮转绑定，实现多网卡并行聚合。
+    pub egress: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +220,8 @@ fn run_download(
 
     let validator = Validator::new(head.etag, head.last_modified);
 
+    let egress = request.egress.clone().unwrap_or_default();
+
     let ranged_ok = match plan {
         ChunkPlan::Ranged { chunks, .. } => {
             let ok = run_ranged(
@@ -227,6 +232,7 @@ fn run_download(
                 cancel,
                 downloaded,
                 total,
+                &egress,
             )?;
             if !ok {
                 // 服务器对 Range 限速/封禁（如 voidtools 实测 14KB/s）：
@@ -245,7 +251,8 @@ fn run_download(
         // 必须重新 seek 到开头（分块下载移动了文件指针）。
         file.seek(SeekFrom::Start(0))
             .map_err(|e| anyhow::anyhow!("降级单流 seek 失败: {e}"))?;
-        http::download_whole(&head.final_url, &file, curl)?;
+        let bind = pick_egress(&egress, 0);
+        http::download_whole(&head.final_url, &file, curl, bind)?;
         downloaded.store(total, Ordering::Release);
     }
 
@@ -295,6 +302,7 @@ fn run_ranged(
     cancel: &Arc<AtomicBool>,
     downloaded: &Arc<AtomicU64>,
     total: u64,
+    egress: &[String],
 ) -> anyhow::Result<bool> {
     // 用通道分发块索引，工作线程竞争领取（工作窃取雏形）。
     let queue: Arc<std::sync::Mutex<Vec<usize>>> =
@@ -309,6 +317,7 @@ fn run_ranged(
         let url = url.to_string();
         let curl = curl.to_string();
         let part_path = part_path.to_path_buf();
+        let egress = egress.to_vec();
         // 关键：每个工作线程必须用【独立文件句柄】——try_clone/DuplicateHandle
         // 会共享文件偏移，多线程 seek 相互覆盖导致写错位置。
         let mut file = std::fs::OpenOptions::new()
@@ -329,9 +338,11 @@ fn run_ranged(
                     q.remove(0)
                 };
                 let chunk = &chunks[idx];
+                // 按块索引轮转出口：多网卡时各块走不同物理链路并行聚合。
+                let bind = pick_egress(&egress, idx);
                 file.seek(SeekFrom::Start(chunk.start))
                     .map_err(|e| HttpError::Io(e.to_string()))?;
-                http::download_chunk(&url, chunk, &file, &curl)?;
+                http::download_chunk(&url, chunk, &file, &curl, bind)?;
                 downloaded.fetch_add(chunk.len(), Ordering::AcqRel);
             }
             Ok(())
@@ -362,6 +373,17 @@ fn run_ranged(
     Ok(ok)
 }
 
+/// 按块索引轮转选择出口（多网卡聚合的核心分配逻辑）。
+///
+/// 纯函数便于单测；SWRR 权重语义由 Core 侧出口列表的排列顺序体现，
+/// 引擎侧只做确定性轮转。块粒度的轮转让单块失败天然切换出口重试。
+pub fn pick_egress<'a>(egress: &'a [String], index: usize) -> Option<&'a str> {
+    if egress.is_empty() {
+        return None;
+    }
+    Some(egress[index % egress.len()].as_str())
+}
+
 /// 清洗文件名：去除路径分隔符与 Windows 非法字符。
 fn sanitize_filename(name: &str) -> String {
     let base = Path::new(name)
@@ -379,6 +401,16 @@ fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_rotation_is_deterministic_round_robin() {
+        let egress = vec!["192.168.1.2".to_string(), "10.0.0.5".to_string()];
+        assert_eq!(pick_egress(&egress, 0), Some("192.168.1.2"));
+        assert_eq!(pick_egress(&egress, 1), Some("10.0.0.5"));
+        assert_eq!(pick_egress(&egress, 2), Some("192.168.1.2"));
+        // 空列表 = 直连。
+        assert_eq!(pick_egress(&[], 0), None);
+    }
 
     #[test]
     fn sanitize_removes_path_and_illegal_chars() {
@@ -400,6 +432,7 @@ mod tests {
                     filename: "x.bin".into(),
                     target_dir: dir,
                     total_bytes: Some(100),
+                    egress: None,
                 },
                 "curl.exe".into(),
             )
