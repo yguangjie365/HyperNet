@@ -169,24 +169,19 @@ fn do_connect(
     let mut last_err = None;
     let mut connected = None;
     let mut tried: Vec<usize> = Vec::with_capacity(n);
-    let mut failed: Vec<usize> = Vec::with_capacity(n);
     for _ in 0..n {
         let (idx, adapter) = pool.pick_excluding(&tried);
         match pool.tcp_connect(idx, target, egress::CONNECT_TIMEOUT) {
             Ok((s, guard)) => {
-                // N-18：其他出口成功而此前出口失败，说明失败更可能是链路问题
-                // 而非目标问题，补计一次健康失败，避免该出口在后续请求中继续
-                // 被高权重优先选中（refused/reset 本身不计冷却）。
-                for f in &failed {
-                    pool.scheduler().report_failure(*f);
-                }
+                // T-24：健康归因统一由 `tcp_connect` 完成——只有超时/网络不可达
+                // 等链路级错误才计入冷却，refused/reset 属目标侧问题不计数。
+                // 这里不再对所有失败出口补报，否则会把 refused/reset 误伤为坏链路。
                 connected = Some((idx, adapter, s, guard));
                 break;
             }
             Err(e) => {
                 crate::log(format!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name));
                 tried.push(idx);
-                failed.push(idx);
                 last_err = Some(e);
             }
         }
@@ -230,12 +225,19 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
     let peer_ip = peer
         .rsplit_once(':')
         .and_then(|(ip, _)| ip.parse::<std::net::IpAddr>().ok());
-    // 客户端发来的 UDP 入口。绑回环即可——客户端就在本机（tun2socks）。
+    // T-25：UDP 入口绑定到控制连接对端 IP。N-25 要求 UDP 包源 IP 必须等于
+    // peer_ip；若入口固定绑回环，客户端经非回环地址连代理时源 IP 恒为
+    // 127.0.0.1，与 peer_ip 不等会导致全量丢包。代理监听 0.0.0.0，对端 IP
+    // 即客户端实际连接的本地地址，入口绑到它即可正确收发。
+    let bind_ip = match peer_ip {
+        Some(std::net::IpAddr::V4(v4)) => v4,
+        _ => Ipv4Addr::LOCALHOST,
+    };
     let front = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .context("创建 UDP 入口 socket 失败")?;
     front
-        .bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-        .context("UDP 入口 bind 失败")?;
+        .bind(&SockAddr::from(SocketAddrV4::new(bind_ip, 0)))
+        .with_context(|| format!("UDP 入口 bind {bind_ip} 失败"))?;
     front.set_read_timeout(Some(Duration::from_millis(500)))?;
     // CR-1：控制连接必须有读超时。UDP 会话期间客户端通常不再发数据，
     // 空闲检测用的 client_is_closed→peek 若在阻塞 socket 上执行会永久挂起，
@@ -245,9 +247,9 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
     client.set_read_timeout(Some(Duration::from_millis(500)))?;
     let front_port = egress::local_port(&front)?;
 
-    reply_with_bnd(client, REP_SUCCESS, Ipv4Addr::LOCALHOST, front_port)?;
+    reply_with_bnd(client, REP_SUCCESS, bind_ip, front_port)?;
     crate::log(format!(
-        "[{peer}] SOCKS5 UDP ASSOCIATE -> 入口 127.0.0.1:{front_port}（{} 个出口）",
+        "[{peer}] SOCKS5 UDP ASSOCIATE -> 入口 {bind_ip}:{front_port}（{} 个出口）",
         pool.adapters().len()
     ));
 

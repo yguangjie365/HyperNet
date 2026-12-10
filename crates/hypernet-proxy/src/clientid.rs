@@ -8,10 +8,14 @@
 use std::net::SocketAddr;
 
 /// 由客户端地址查进程 PID；查不到返回 None（记账跳过，不影响转发）。
+///
+/// T-26：同时匹配本地 IP 与端口。本机可能存在多个本地地址（物理网卡、
+/// TUN、回环），不同地址上出现相同临时端口时，只按端口会把字节记到错误
+/// 的 PID 上。
 pub fn pid_of_peer(peer: SocketAddr) -> Option<u32> {
     #[cfg(windows)]
     {
-        win::pid_of_local_port(peer.port())
+        win::pid_of_local_endpoint(peer.ip(), peer.port())
     }
     #[cfg(not(windows))]
     {
@@ -70,8 +74,8 @@ mod win {
         ) -> u32;
     }
 
-    /// 快照一次 TCP 连接表；返回 (本地端口, PID) 列表（仅 ESTABLISHED）。
-    fn snapshot() -> Vec<(u16, u32)> {
+    /// 快照一次 TCP 连接表；返回 (本地地址, 本地端口, PID) 列表（仅 ESTABLISHED）。
+    fn snapshot() -> Vec<(std::net::IpAddr, u16, u32)> {
         let mut size: u32 = 0;
         // 第一次调用只为拿所需缓冲区大小（必然返回 INSUFFICIENT_BUFFER）。
         let rc = unsafe {
@@ -122,16 +126,19 @@ mod win {
             }
             // 端口在 MIB 结构里是「网络字节序」存在低 16 位，需转换。
             let port = u16::from_be((row.local_port & 0xFFFF) as u16);
-            out.push((port, row.owning_pid));
+            // local_addr 同样是网络字节序的 IPv4 地址，按本机字节序读回。
+            let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(row.local_addr)));
+            out.push((addr, port, row.owning_pid));
         }
         out
     }
 
-    pub fn pid_of_local_port(port: u16) -> Option<u32> {
+    /// T-26：按本地 IP + 端口精确匹配 PID，避免跨 IP 同号端口错归属。
+    pub fn pid_of_local_endpoint(ip: std::net::IpAddr, port: u16) -> Option<u32> {
         snapshot()
             .into_iter()
-            .find(|(p, _)| *p == port)
-            .map(|(_, pid)| pid)
+            .find(|(a, p, _)| *a == ip && *p == port)
+            .map(|(_, _, pid)| pid)
     }
 
     #[repr(C)]

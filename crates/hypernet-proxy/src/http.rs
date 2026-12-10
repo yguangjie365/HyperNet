@@ -102,15 +102,12 @@ fn connect_egress<'a>(
     let mut last_err = None;
     // N-18：记录已失败出口并在重试时排除，避免高权重坏出口被反复命中。
     let mut tried: Vec<usize> = Vec::with_capacity(n);
-    let mut failed: Vec<usize> = Vec::with_capacity(n);
     for _ in 0..n {
         let (idx, adapter) = pool.pick_excluding(&tried);
         match pool.tcp_connect(idx, target, egress::CONNECT_TIMEOUT) {
             Ok((s, guard)) => {
-                // N-18：其他出口成功时补计此前失败出口的链路健康失败。
-                for f in &failed {
-                    pool.scheduler().report_failure(*f);
-                }
+                // T-24：健康归因统一由 `tcp_connect` 完成，只有链路级错误
+                // 计入冷却；refused/reset 属目标侧问题，不在这里补报误伤。
                 return Ok((idx, adapter.clone(), s, guard));
             }
             Err(e) => {
@@ -119,7 +116,6 @@ fn connect_egress<'a>(
                     adapter.name
                 ));
                 tried.push(idx);
-                failed.push(idx);
                 last_err = Some(e);
             }
         }

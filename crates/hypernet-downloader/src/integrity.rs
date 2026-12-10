@@ -45,25 +45,39 @@ impl Validator {
             && self.last_modified.is_none()
     }
 
+    /// T-27：两个校验器是否至少有一个双方均存在的可比对维度。
+    pub fn can_compare(&self, other: &Validator) -> bool {
+        (self.etag.is_some() && other.etag.is_some())
+            || (self.last_modified.is_some() && other.last_modified.is_some())
+    }
+
     /// 两个校验器可比对时才判定；任一缺失视为"不可验证"。
     ///
     /// 对双方都存在的维度要求严格相等；若只有一方提供某维度，则该维度
     /// 不参与判定（例如服务端首轮返回 ETag、续传只回 Last-Modified）。
+    ///
+    /// T-27：必须至少有**一个双方均存在的维度**参与比较。若两个维度都
+    /// 只有单侧存在（如旧 meta 仅有强 ETag、新探测仅有 Last-Modified），
+    /// 则没有任何可比对的依据，返回 false，由 `decide_resume` 降级单流，
+    /// 避免拼接不兼容的磁盘字节。
     pub fn matches(&self, other: &Validator) -> bool {
         if !self.is_present() || !other.is_present() {
             return false;
         }
+        let mut compared = false;
         if let (Some(a), Some(b)) = (&self.etag, &other.etag) {
+            compared = true;
             if a != b {
                 return false;
             }
         }
         if let (Some(a), Some(b)) = (&self.last_modified, &other.last_modified) {
+            compared = true;
             if a != b {
                 return false;
             }
         }
-        true
+        compared
     }
 }
 
@@ -83,7 +97,13 @@ pub fn decide_resume(
     current: &Validator,
     supports_range: bool,
 ) -> IntegrityDecision {
-    if !supports_range || !recorded.is_present() || !current.is_present() {
+    // T-27：没有公共可比对维度属「无法验证」，降级单流；与「校验器已变更」
+    // （Discard 全量重下）语义不同，必须在 matches 之前单独判定。
+    if !supports_range
+        || !recorded.is_present()
+        || !current.is_present()
+        || !recorded.can_compare(current)
+    {
         return IntegrityDecision::Downgrade;
     }
     // P2-03：弱 ETag 不跨会话续传。若只有弱 ETag（无 Last-Modified 兜底），
@@ -206,10 +226,28 @@ mod tests {
     }
 
     #[test]
-    fn partial_validator_dimensions_are_ignored() {
+    fn t27_no_common_validator_dimension_downgrades() {
+        // T-27：旧 meta 只有强 ETag、新探测只有 Last-Modified 时没有任何
+        // 可比对维度，必须视为不可验证，降级单流而非误判可续传。
         let recorded = Validator::new(Some("\"v1\"".into()), None);
         let current = Validator::new(None, Some("Mon, 01 Jan 2024 00:00:00 GMT".into()));
-        assert!(recorded.matches(&current));
+        assert!(!recorded.matches(&current));
+        assert_eq!(
+            decide_resume(&recorded, &current, true),
+            IntegrityDecision::Downgrade
+        );
+    }
+
+    #[test]
+    fn shared_dimension_still_matches() {
+        // 有一个公共维度时仍可正常判定，不受 T-27 收紧影响。
+        let with_date = Validator::new(Some("\"v1\"".into()), Some("date-a".into()));
+        let etag_only = Validator::new(Some("\"v1\"".into()), None);
+        assert!(with_date.matches(&etag_only));
+        assert_eq!(
+            decide_resume(&with_date, &etag_only, true),
+            IntegrityDecision::Accept
+        );
     }
 
     #[test]

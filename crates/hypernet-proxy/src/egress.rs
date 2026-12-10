@@ -31,6 +31,16 @@ const APP_ACCOUNT_TTL: Duration = Duration::from_secs(30 * 60);
 /// 握手，失败后立即切换下一条链路，避免客户端超时。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// T-24：连接错误是否属于「出口链路故障」，决定是否计入出口冷却。
+///
+/// 超时、网络不可达(10051)、主机不可达(10065)、地址不可用(10049) 是链路
+/// 问题；ConnectionRefused / ConnectionReset 多为目标服务器问题，不能让
+/// 出口背锅。提取为纯函数以便单元测试，tcp_connect 与重试路径共用同一判据。
+pub(crate) fn is_link_failure(e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::TimedOut
+        || matches!(e.raw_os_error(), Some(10051) | Some(10065) | Some(10049))
+}
+
 pub struct EgressPool {
     adapters: Vec<Adapter>,
     scheduler: Scheduler,
@@ -184,9 +194,7 @@ impl EgressPool {
             // 超时、网络不可达(10051)、主机不可达(10065)、地址不可用(10049)
             // 说明出口链路本身有问题；ConnectionRefused/Reset 多为目标端口
             // 或服务器问题，不应让整条链路背锅。
-            let link_failure = e.kind() == ErrorKind::TimedOut
-                || matches!(e.raw_os_error(), Some(10051) | Some(10065) | Some(10049));
-            if link_failure {
+            if is_link_failure(&e) {
                 self.scheduler.report_failure(idx);
             }
             return Err(e).with_context(|| format!("连接 {target} 失败"));
@@ -298,6 +306,27 @@ mod prober_tests {
         // 短冷却托底：剩 0.4s → 间隔至少 3s
         assert!(!should_probe(Duration::from_secs(2), Duration::from_millis(400)));
         assert!(should_probe(Duration::from_secs(3), Duration::from_millis(400)));
+    }
+}
+
+#[cfg(test)]
+mod link_failure_tests {
+    use super::*;
+    use std::io::Error;
+
+    #[test]
+    fn t24_refused_and_reset_are_not_link_failures() {
+        // T-24：refused/reset 属目标侧问题，不能计入出口冷却误伤好链路。
+        assert!(!is_link_failure(&Error::from_raw_os_error(10061))); // ConnectionRefused
+        assert!(!is_link_failure(&Error::from_raw_os_error(10054))); // ConnectionReset
+    }
+
+    #[test]
+    fn t24_timeout_and_unreachable_are_link_failures() {
+        assert!(is_link_failure(&Error::new(ErrorKind::TimedOut, "timeout")));
+        assert!(is_link_failure(&Error::from_raw_os_error(10051))); // NetworkUnreachable
+        assert!(is_link_failure(&Error::from_raw_os_error(10065))); // HostUnreachable
+        assert!(is_link_failure(&Error::from_raw_os_error(10049))); // AddrNotAvailable
     }
 }
 
