@@ -434,6 +434,61 @@ pub fn if_range_matches(
         .map(|(_, code)| code == 206)
 }
 
+/// 出口可达性预检（坏出口剔除的前置步骤）。
+///
+/// 用短超时的 HEAD 请求绑定指定出口探测目标主机：
+/// - `Some(false)`：**确定不可达**（curl 6=域名解析失败 / 7=连接失败 /
+///   28=超时）。这类出口若参与分块，每块都要等 30s 超时才失败。
+/// - `Some(true)`：拿到 HTTP 响应（含 4xx/5xx），链路本身通。
+/// - `None`：无法判定（curl 被异常终止、输出无法解析）。调用方必须保留，
+///   避免把「服务端不喜欢 HEAD」误判成链路故障。
+///
+/// 预检只求快：`--connect-timeout 2 --max-time 3`，最坏给任务增加 3s 启动
+/// 延迟，远小于一个块的 30s 超时。
+pub fn egress_probe(
+    url: &str,
+    exe: &str,
+    interface_ip: &str,
+    ctx: &RequestContext,
+    cancel: Option<&AtomicBool>,
+) -> Option<bool> {
+    let mut cmd = Command::new(exe);
+    // -I：HEAD，不下载正文；-L：跟随重定向（与真实下载一致）。
+    cmd.args(["-I", "-L"]);
+    base_args(&mut cmd, ctx);
+    cmd.args(["--interface", interface_ip]);
+    cmd.args(["--connect-timeout", "2", "--max-time", "3"]);
+    cmd.args(["-o"]).arg(if cfg!(windows) { "NUL" } else { "/dev/null" });
+    cmd.arg("-w").arg("%{http_code}");
+    cmd.arg(url);
+
+    match run_curl_capture(&mut cmd, cancel) {
+        Ok((status, stdout, stderr)) => {
+            let exit = status.code().unwrap_or(-1);
+            let err_text = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+            if matches!(exit, 6 | 7) {
+                return Some(false);
+            }
+            // 超时要区分「连不上」与「服务端慢」：后者 stderr 会带 bytes
+            // received（已收到部分响应），链路是通的，不能判死。
+            if exit == 28 {
+                let connect_failed = err_text.contains("failed to connect")
+                    || err_text.contains("connection timed out")
+                    || err_text.contains("could not resolve");
+                return if connect_failed { Some(false) } else { None };
+            }
+            let code = String::from_utf8_lossy(&stdout).trim().parse::<u16>().ok();
+            match code {
+                // 拿到任意 HTTP 状态码即证明链路可达（403/405 也不代表链路坏）。
+                Some(c) if c >= 100 => Some(true),
+                _ => None,
+            }
+        }
+        Err(HttpError::Cancelled) => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// 统一探测入口：先 GET Range，失败回退 HEAD（Plexo `probe.ts` 的可复用结论）。
 pub fn probe(
     url: &str,

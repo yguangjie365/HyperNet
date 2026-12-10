@@ -669,3 +669,16 @@ P1 剩余核心项一次做完，单测 20→28：
 - **修复（UI）**：`realDownloadTask` 对 `state=completed` 的任务：`doneBytes` 取 `total`、所有分块一律 `done`。完成态不再出现"灰块 + 0%"的误导。
 - **未修（引擎限制，已记录）**：降级单流期间 `downloaded` 无中间进度（.part 已预分配、无法用文件大小监控，curl 进度需解析 stderr）；WLAN 不可达时引擎未在任务开始前剔除坏出口，导致降级单流。后续应：任务开始时快速探测各出口并剔除不可达项，或块失败时移除坏出口而非整体降级。
 - **验证**：`tsc --noEmit`、`vite build`、UI 回归 33 项全通过；App 已重建重启。
+
+## v4.34 坏出口剔除与单流进度上报（2026-12-10 下午）
+
+- **问题**：用户实测 NVIDIA_app（176MB）完成时 WLAN 全程 0 贡献，且 `download.list` 显示 `chunks_done=39/49`（文件已完整但分块停在 39）。定位为两个引擎缺陷叠加：① 不可达出口（WLAN 实测 `curl --interface` 3s 超时、LAN 正常）上的每个块都要等 curl 30s 超时才失败；② **失败块被直接丢弃、从未回队**——注释写「立即用新连接重试该块」，实现却是继续取下一块。缺块使 `downloaded < total`，收尾即整体降级单流，176MB 退化为 LAN 单连接。
+- **坏出口剔除（预检）**：`run_download` 在分块前用 `http::egress_probe`（HEAD + `--connect-timeout 2 --max-time 3`）逐条探测出口，只剔除**确定不可达**的链路；HEAD 被 CDN 拒绝等无法判定的情况一律保留。全部不可达时保留原列表（不清空，避免退化成默认路由）。剔除后的列表回写任务，UI 只展示真正参与的链路。
+- **坏出口剔除（运行时）**：`run_ranged` 新增 `dead`/`link_fails` 共享状态，某出口连接级失败达 `EGRESS_DEAD_AFTER=3` 即判死，后续块不再分配（`pick_live_slot`）；全部判死时回退全部出口交给块级重试。
+- **失败块回队**：块失败后 `queue.push(idx)` 放回队列（此前直接丢弃），由换到的存活出口重试；`MAX_CHUNK_ATTEMPTS` 仍为 3，超限才降级。这是「39/49 块」的直接修复。
+- **链路判据收紧**：`is_link_failure` 只认 6/7 与**连接阶段**超时（stderr 含 `failed to connect`/`connection timed out`/`could not resolve`）；传输阶段超时（stderr 带 `bytes received`，即服务端慢）不判死——否则 python.org 这类慢站点会把健康链路误杀。`egress_probe` 用同一判据。
+- **单流进度上报**：降级单流时 `.part` 原先预分配为 total，文件大小恒等于总量，`downloaded` 全程为 0、完成瞬间才跳 100%。改为先截断为 0 让 curl 顺序追加，另起线程按实际文件大小（上限 total）上报进度；结束后按实际字节校验，不符即失败（不再用 `set_len` 补零骗过 publish）。单流同样按出口顺序尝试、失败换下一条、最后直连兜底，每次尝试前截断重来。
+- **验证**：
+  - `cargo test --workspace` **145 passed / 0 failed**（新增 2 单测：`pick_live_slot` 跳过死出口、`is_link_failure` 区分连接/传输超时；新增 2 e2e：`failed_chunk_is_requeued_instead_of_degrading`（每个 Range 首次请求断开，断言全部块完成且内容一致）、`single_stream_reports_intermediate_progress`（慢速单流，断言可观测到 0 < downloaded < total））。
+  - 实机：新增 `scripts/verify-egress-eviction.mjs`，在 WLAN 真实断开的双出口环境接管 NVIDIA_app（184,718,176 B）：预检后 `egress` 由 `["192.168.1.2","10.44.148.209"]` 收敛为 `["192.168.1.2"]`，**25/25 块全部完成、未降级**，`per_egress_bytes` 之和等于 total，**约 10 秒完成**（旧版同文件 64 秒且 39/49 块后降级单流）。
+- **行为变化**：不可达链路不再参与分块（原先会让每块白等 30s 超时）；降级单流期间 UI 能看到真实进度。

@@ -48,7 +48,12 @@ fn serve_one(stream: &mut TcpStream, data: &[u8]) {
     if n == 0 {
         return;
     }
-    let request = String::from_utf8_lossy(&buf[..n]);
+    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+    respond(stream, data, &request);
+}
+
+/// 按已读到的请求文本回写响应（供需要「先看请求再决定」的夹具复用）。
+fn respond(stream: &mut TcpStream, data: &[u8], request: &str) {
     let first_line = request.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -442,6 +447,194 @@ fn cross_session_resume_reuses_completed_blocks() {
         rs.iter().any(|&(s, _)| s >= chunk as usize),
         "应存在从第 1 块起的请求，实际: {rs:?}"
     );
+
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server.join();
+}
+
+/// 复刻「某出口断链导致部分块失败」：每个 Range 的**首次**请求直接断开
+/// 连接（curl 得到空响应），重试才正常返回。
+///
+/// 旧实现失败后直接丢弃该块、不再入队，收尾时 `downloaded < total` 即整体
+/// 降级单流——实测 49 块只完成 39 块、176MB 退化成单连接。修复后失败块回队
+/// 由存活出口重试，全部块应在分块阶段完成，不应降级。
+#[test]
+fn failed_chunk_is_requeued_instead_of_degrading() {
+    let data = Arc::new(payload());
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/file.bin");
+
+    let d = Arc::clone(&data);
+    let s = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        // 每个 range 只允许失败一次。
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for stream in listener.incoming() {
+            if s.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("").to_string();
+            let range = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                .and_then(|l| l.split_once('='))
+                .map(|(_, v)| v.trim().to_string());
+
+            if let (true, Some(r)) = (first.starts_with("GET"), range.clone()) {
+                if seen.insert(r.clone()) {
+                    // 首次：不写任何响应直接断开（curl 空响应）。
+                    drop(stream);
+                    continue;
+                }
+            }
+            respond(&mut stream, &d, &req);
+        }
+    });
+
+    let curl = http::find_curl().expect("curl.exe required");
+    let mgr = DownloadManager::new();
+    let task = mgr
+        .start(
+            DownloadRequest {
+                url,
+                filename: "requeue.bin".into(),
+                target_dir: temp_dir("requeue"),
+                ..Default::default()
+            },
+            curl,
+        )
+        .expect("start");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let st = task.status();
+        match st.state {
+            TaskState::Completed => break,
+            TaskState::Failed | TaskState::Canceled => panic!("任务失败: {:?}", st.error),
+            _ => {}
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("任务超时");
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let st = task.status();
+    assert!(
+        st.chunks_total > 1,
+        "夹具应触发分块，实际 chunks_total={}",
+        st.chunks_total
+    );
+    assert_eq!(
+        st.chunks_done, st.chunks_total,
+        "失败块必须回队重试并全部完成（旧实现丢块后整体降级单流）"
+    );
+    let out = std::fs::read(st.path.clone().unwrap_or_default()).expect("read output");
+    assert_eq!(out, *data, "重试后内容必须与源逐字节一致");
+
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server.join();
+}
+
+/// 单流降级期间必须上报中间进度。
+///
+/// 旧实现把 `.part` 预分配为 total，文件大小恒等于总量，`downloaded` 在
+/// 整个单流期间为 0，完成瞬间才跳 100%（用户看到「已完成却 0%」）。
+/// 修复后截断文件让 curl 顺序追加，监控线程按实际大小上报。
+#[test]
+fn single_stream_reports_intermediate_progress() {
+    // 服务器不声明 Accept-Ranges、忽略 Range 并返回 200 全量：走单流路径。
+    let data = Arc::new((0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/whole.bin");
+
+    let d = Arc::clone(&data);
+    let s = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if s.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let is_head = req.lines().next().unwrap_or("").starts_with("HEAD");
+            let head = format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                d.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            if is_head {
+                continue;
+            }
+            // 慢速分片写，制造可观测的中间进度。
+            for piece in d.chunks(64 * 1024) {
+                if stream.write_all(piece).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    });
+
+    let curl = http::find_curl().expect("curl.exe required");
+    let mgr = DownloadManager::new();
+    let task = mgr
+        .start(
+            DownloadRequest {
+                url,
+                filename: "whole.bin".into(),
+                target_dir: temp_dir("single-progress"),
+                ..Default::default()
+            },
+            curl,
+        )
+        .expect("start");
+
+    let total = data.len() as u64;
+    let mut seen_intermediate = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let st = task.status();
+        if st.downloaded > 0 && st.downloaded < total {
+            seen_intermediate = true;
+        }
+        match st.state {
+            TaskState::Completed => break,
+            TaskState::Failed | TaskState::Canceled => panic!("任务失败: {:?}", st.error),
+            _ => {}
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("任务超时");
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    assert!(
+        seen_intermediate,
+        "单流下载期间应能观察到 0 < downloaded < total 的中间进度"
+    );
+    let out = std::fs::read(task.status().path.clone().unwrap_or_default()).expect("read output");
+    assert_eq!(out.len(), data.len(), "单流输出长度应与源一致");
+    assert_eq!(out, *data, "单流内容必须与源逐字节一致");
 
     stop.store(true, Ordering::Release);
     let _ = TcpStream::connect(addr);

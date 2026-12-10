@@ -31,6 +31,12 @@ const DEFAULT_CONCURRENCY: usize = 8;
 const SLOW_BLOCK_MS: u64 = 15_000;
 /// 每块最多 3 次尝试（首次 + 2 次换出口重试），与 Plexo 的 2 次刷新对齐。
 const MAX_CHUNK_ATTEMPTS: usize = 3;
+/// 出口被判定「死亡」前允许的连接级失败次数（坏出口剔除）。
+///
+/// 一条链路不可达时，每个块都要等 curl 的 30s 超时才失败；若不剔除，
+/// 十几个块会白等数分钟，最后还因块缺失整体降级单流（实测 WLAN 断开
+/// 导致 49 块中 10 块失败、176MB 全部退化为 LAN 单连接）。
+const EGRESS_DEAD_AFTER: u32 = 3;
 /// 动态并发窗口起步值（设计 §3.4：2~4 起步）。
 const WINDOW_INITIAL: usize = 3;
 /// 窗口 tick 间隔：500ms × 6 = 3s 冷却，与 §3.4 限流冷却量级一致。
@@ -122,7 +128,9 @@ pub struct DownloadTask {
     /// 任务元信息（UI 任务卡展示）。
     filename: String,
     url: String,
-    egress: Vec<String>,
+    /// 实际参与下载的出口源 IP。预检/运行时剔除坏出口后会更新，因此用
+    /// 共享锁而非创建时的快照——UI 据此只展示真正参与的链路。
+    egress: Arc<std::sync::Mutex<Vec<String>>>,
     /// 每出口 + 每块已交付字节。由 run_download 的后台线程实时写入，
     /// status() 读取聚合值作为聚合加速证据。
     progress: Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
@@ -160,6 +168,7 @@ impl DownloadTask {
             .count();
         drop(progress_guard);
         let chunks_total = *self.chunks_total.lock().expect("chunks_total lock");
+        let egress = self.egress.lock().map(|g| g.clone()).unwrap_or_default();
         TaskStatus {
             task_id: self.id.clone(),
             state,
@@ -170,7 +179,7 @@ impl DownloadTask {
             error,
             filename: self.filename.clone(),
             url: self.url.clone(),
-            egress: self.egress.clone(),
+            egress,
             per_egress_bytes,
             chunks_total,
             chunks_done,
@@ -245,7 +254,9 @@ impl DownloadManager {
         // 元信息在 move request 进后台线程前先提取，供 UI 查询。
         let filename = request.filename.clone();
         let url = request.url.clone();
-        let egress = request.egress.clone().unwrap_or_default();
+        // 出口列表用共享锁：预检剔除坏出口后由下载线程回写，UI 只看到参与的链路。
+        let egress: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(request.egress.clone().unwrap_or_default()));
 
         let task = Arc::new(DownloadTask {
             id: id.clone(),
@@ -258,7 +269,7 @@ impl DownloadManager {
             started: Instant::now(),
             filename,
             url,
-            egress,
+            egress: Arc::clone(&egress),
             progress: Arc::clone(&progress),
             chunks_total: Arc::clone(&chunks_total),
         });
@@ -278,6 +289,7 @@ impl DownloadManager {
                 &total,
                 &progress,
                 &chunks_total,
+                &egress,
             );
             match result {
                 Ok(final_path) => {
@@ -410,6 +422,7 @@ fn run_download(
     total_out: &Arc<std::sync::Mutex<Option<u64>>>,
     progress: &Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
     chunks_total_out: &Arc<std::sync::Mutex<usize>>,
+    egress_out: &Arc<std::sync::Mutex<Vec<String>>>,
 ) -> anyhow::Result<PathBuf> {
     // 1) 探测（GET Range 优先，HEAD 兜底），得到最终 URL 与元信息。
     //    Cookie 按「原始 URL → 最终 URL」两次过滤，重定向不泄漏登录态。
@@ -442,9 +455,33 @@ fn run_download(
     *total_out.lock().expect("total lock") = Some(total);
     let dl_ctx = ctx.for_url(&head.final_url);
 
+    // 1.5) 坏出口剔除（预检）：一条链路不可达时，每个块都要等 curl 的 30s
+    //      超时才失败，十几个块白等数分钟，最终还因块缺失整体降级单流。
+    //      先用短超时 HEAD 快速探测，只剔除**确定不可达**（连接失败/超时）
+    //      的出口；HEAD 被 CDN 拒绝等无法判定的情况一律保留，避免误杀。
+    let mut egress = request.egress.clone().unwrap_or_default();
+    if egress.len() > 1 {
+        let mut alive: Vec<String> = Vec::with_capacity(egress.len());
+        for ip in &egress {
+            if cancel.load(Ordering::Acquire) {
+                return Err(anyhow::anyhow!("下载已取消"));
+            }
+            match http::egress_probe(&head.final_url, curl, ip, &dl_ctx, Some(cancel.as_ref())) {
+                Some(false) => {}
+                _ => alive.push(ip.clone()),
+            }
+        }
+        // 全部不可达时保留原列表：宁可让块级重试去判定，也不要把出口清空
+        // （空列表意味着默认路由直连，行为会突然改变）。
+        if !alive.is_empty() && alive.len() < egress.len() {
+            egress = alive;
+        }
+    }
+    *egress_out.lock().expect("egress lock") = egress.clone();
+
     // 2) 分块计划。并发连接数按【每出口 8】计算：
     //    双出口 16 连接，各链路独立打满（单链路单连接实测仅 ~3MB/s）。
-    let egress_count = request.egress.as_ref().map(|e| e.len().max(1)).unwrap_or(1);
+    let egress_count = egress.len().max(1);
     let total_connections = DEFAULT_CONCURRENCY * egress_count;
     let plan = plan_chunks(Some(total), head.supports_range, total_connections);
     let safe_name = sanitize_filename(&request.filename);
@@ -527,7 +564,6 @@ fn run_download(
     // 进度表由 DownloadTask 持有，UI 通过 download.list 读取以展示每出口贡献。
     *progress.lock().expect("progress lock") = resume_progress;
     *chunks_total_out.lock().expect("chunks_total lock") = plan.chunk_count();
-    let egress = request.egress.clone().unwrap_or_default();
     let total_connections = DEFAULT_CONCURRENCY * egress.len().max(1);
 
     let ranged_ok = match plan {
@@ -595,11 +631,92 @@ fn run_download(
     };
 
     if !ranged_ok {
-        // 必须重新 seek 到开头（分块下载移动了文件指针）。
+        // 单流进度：`.part` 此前被预分配为 total，文件大小恒等于总量，
+        // 无法据此反映进度（旧实现在降级期间 `downloaded` 全程为 0，完成
+        // 瞬间才跳到 100%）。这里截断为 0 让 curl 顺序追加，另起线程按
+        // 实际文件大小上报进度。
+        file.set_len(0)
+            .map_err(|e| anyhow::anyhow!("降级单流时截断文件失败: {e}"))?;
+        // 必须重新 seek 到开头（分块下载移动了文件指针，set_len 不改位置）。
         file.seek(SeekFrom::Start(0))
             .map_err(|e| anyhow::anyhow!("降级单流 seek 失败: {e}"))?;
-        let bind = pick_egress(&egress, 0);
-        http::download_whole_ctx(&head.final_url, &file, curl, bind, &dl_ctx, Some(cancel.as_ref()))?;
+        downloaded.store(0, Ordering::Release);
+
+        let mon_stop = Arc::new(AtomicBool::new(false));
+        let monitor = {
+            let path = part_path.clone();
+            let dl = Arc::clone(downloaded);
+            let stop = Arc::clone(&mon_stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        // 不越过 total：服务端多给字节时不让 UI 超过 100%。
+                        dl.store(meta.len().min(total), Ordering::Release);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+
+        // 单流也要避开死出口：按出口顺序逐个尝试，全部失败后直连兜底。
+        // 一次失败可能已写入部分字节，故每次尝试前都截断重来。
+        let mut candidates: Vec<Option<String>> = egress.iter().cloned().map(Some).collect();
+        candidates.push(None);
+        let mut last_err: Option<HttpError> = None;
+        for bind in candidates {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            file.set_len(0)
+                .map_err(|e| anyhow::anyhow!("单流重试前截断失败: {e}"))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| anyhow::anyhow!("单流重试前 seek 失败: {e}"))?;
+            downloaded.store(0, Ordering::Release);
+            match http::download_whole_ctx(
+                &head.final_url,
+                &file,
+                curl,
+                bind.as_deref(),
+                &dl_ctx,
+                Some(cancel.as_ref()),
+            ) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(HttpError::Cancelled) => {
+                    last_err = Some(HttpError::Cancelled);
+                    break;
+                }
+                Err(e) => {
+                    // 只有链路级失败才值得换下一条出口；HTTP 错误换链路也没用。
+                    let retryable = is_link_failure(&e)
+                        || matches!(&e, HttpError::CurlFailed { code: 45, .. });
+                    last_err = Some(e);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+        mon_stop.store(true, Ordering::Release);
+        let _ = monitor.join();
+        if let Some(e) = last_err {
+            return Err(match e {
+                HttpError::Cancelled => anyhow::anyhow!("下载已取消"),
+                other => anyhow::anyhow!("单流下载失败: {other}"),
+            });
+        }
+
+        // 单流成功后按实际落盘字节校验：curl `--fail` 已保证完整响应，
+        // 若仍与 Content-Length 不符说明服务端给了不完整内容，必须失败
+        // 而不是用 set_len 补零骗过 publish 的大小校验。
+        let written = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if written != total {
+            return Err(anyhow::anyhow!(
+                "单流下载字节数不符: {written}/{total}（服务端响应不完整）"
+            ));
+        }
         downloaded.store(total, Ordering::Release);
     }
 
@@ -810,6 +927,12 @@ fn run_ranged(
         Arc::new(std::sync::Mutex::new(vec![0; chunks.len()]));
     let avoid: Arc<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    // 坏出口剔除（运行时）：某出口连续连接级失败达阈值后标记死亡，
+    // 后续块不再分配给该链路，避免每块都白等 curl 的 30s 超时。
+    let dead: Arc<std::sync::Mutex<Vec<bool>>> =
+        Arc::new(std::sync::Mutex::new(vec![false; egress.len().max(1)]));
+    let link_fails: Arc<std::sync::Mutex<Vec<u32>>> =
+        Arc::new(std::sync::Mutex::new(vec![0; egress.len().max(1)]));
     let disk: Arc<std::sync::Mutex<DiskWatch>> =
         Arc::new(std::sync::Mutex::new(DiskWatch::new()));
     let policy = TailPolicy::default();
@@ -852,6 +975,8 @@ fn run_ranged(
         let finished = Arc::clone(&finished);
         let hedges_used = Arc::clone(&hedges_used);
         let avoid = Arc::clone(&avoid);
+        let dead = Arc::clone(&dead);
+        let link_fails = Arc::clone(&link_fails);
         let disk = Arc::clone(&disk);
         let progress = Arc::clone(progress);
         let validator_changed = Arc::clone(validator_changed);
@@ -930,7 +1055,12 @@ fn run_ranged(
                                 )
                             };
                             // 竞速出口换一条链路：避免与持有者走同一物理网卡。
-                            let requester_slot = (rotation + 1) % n_egress;
+                            // 只在存活出口中挑，避免竞速也落到已判死的链路上。
+                            let live = {
+                                let d = dead.lock().expect("dead lock");
+                                (0..n_egress).filter(|&i| !d[i]).collect::<Vec<usize>>()
+                            };
+                            let requester_slot = pick_live_slot(&live, n_egress, rotation + 1);
                             if let Some(t) = hedge_target(
                                 now_ms,
                                 &fl,
@@ -967,12 +1097,23 @@ fn run_ranged(
                 };
 
                 let chunk = &chunks[idx];
-                let slot = if is_hedge {
-                    (rotation + 1) % n_egress
+                // 出口选择：在存活出口中轮转。已判死的链路不再分配块，
+                // 否则每块都要白等 curl 的 30s 超时（WLAN 断开的实测场景）。
+                let (slot, bind_owned) = if egress.is_empty() {
+                    (0usize, None)
                 } else {
-                    (idx + rotation) % n_egress
+                    let live = {
+                        let d = dead.lock().expect("dead lock");
+                        (0..n_egress).filter(|&i| !d[i]).collect::<Vec<usize>>()
+                    };
+                    let s = pick_live_slot(
+                        &live,
+                        n_egress,
+                        if is_hedge { rotation + 1 } else { idx + rotation },
+                    );
+                    (s, Some(egress[s].clone()))
                 };
-                let bind = pick_egress(&egress, if is_hedge { rotation + 1 } else { idx + rotation });
+                let bind = bind_owned.as_deref();
                 // 准入：窗口 current 是软上限，冷却期间 available()=0 会阻塞在此，
                 // 由 ticker 推进冷却后唤醒；取消时立即退出。
                 if !gate.admit(&cancel) {
@@ -1076,6 +1217,22 @@ fn run_ranged(
                             continue;
                         }
                         avoid.lock().expect("avoid lock").insert(idx, slot);
+                        // 连接级失败（超时/连不上/域名解析失败）说明该出口
+                        // 链路有问题：累计到阈值即判死，后续块不再分配给
+                        // 它。HTTP 层错误（4xx/5xx）不计——那是资源的问题，
+                        // 换出口也没用，不该把链路判死。
+                        if is_link_failure(&e) && !egress.is_empty() {
+                            let mut fc = link_fails.lock().expect("link_fails lock");
+                            if slot < fc.len() {
+                                fc[slot] = fc[slot].saturating_add(1);
+                                if fc[slot] >= EGRESS_DEAD_AFTER {
+                                    let mut d = dead.lock().expect("dead lock");
+                                    if slot < d.len() {
+                                        d[slot] = true;
+                                    }
+                                }
+                            }
+                        }
                         let tries = {
                             let mut map = attempts.lock().expect("attempts lock");
                             let n = map.entry(idx).or_insert(0);
@@ -1086,8 +1243,11 @@ fn run_ranged(
                         if tries >= MAX_CHUNK_ATTEMPTS {
                             return Err(e);
                         }
-                        // 同一 worker 立即用新连接（换出口）重试该块；
-                        // 重新入队可能遇到所有 worker 已退出的尾部竞态。
+                        // 关键：把失败的块放回队列，交给（已换到的）存活出口
+                        // 重试。旧实现失败后直接丢弃该块——队列里再没有它，
+                        // 收尾时 downloaded < total 即整体降级单流，这正是
+                        // 「49 块只完成 39 块、176MB 退化为单连接」的根因。
+                        queue.lock().expect("queue lock").push(idx);
                         thread::sleep(std::time::Duration::from_millis(50));
                     }
                 }
@@ -1128,6 +1288,38 @@ fn run_ranged(
     Ok(ok)
 }
 
+/// 在存活出口集合中按轮转索引选择；集合为空（全部判死）时退回全部出口，
+/// 让块级重试去判定，而不是直接失败。
+fn pick_live_slot(live: &[usize], n_egress: usize, index: usize) -> usize {
+    let n = n_egress.max(1);
+    if live.is_empty() {
+        return index % n;
+    }
+    live[index % live.len()]
+}
+
+/// 是否属于「出口链路」级失败（用于坏出口剔除）。
+///
+/// 只有连接层面不可达才算链路问题：6=域名解析失败、7=连接失败、以及
+/// **连接阶段**超时（28 且 stderr 表明没连上）。传输过程中因服务端慢而
+/// 超时（stderr 带 `bytes received`）不算——那是资源的问题，换链路也一样，
+/// 把出口判死反而会误杀健康链路（python.org 这类慢站点实测会触发）。
+fn is_link_failure(e: &HttpError) -> bool {
+    match e {
+        HttpError::CurlFailed { code, stderr } => match code {
+            6 | 7 => true,
+            28 => {
+                let s = stderr.to_ascii_lowercase();
+                s.contains("failed to connect")
+                    || s.contains("connection timed out")
+                    || s.contains("could not resolve")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// 按块索引轮转选择出口（多网卡聚合的核心分配逻辑）。
 ///
 /// 纯函数便于单测；SWRR 权重语义由 Core 侧出口列表的排列顺序体现，
@@ -1156,6 +1348,52 @@ fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 坏出口剔除：死出口被跳过，剩余链路按轮转分担。
+    #[test]
+    fn live_slot_skips_dead_egress() {
+        // 两个出口都活：与旧行为一致（0/1 交替）。
+        assert_eq!(pick_live_slot(&[0, 1], 2, 0), 0);
+        assert_eq!(pick_live_slot(&[0, 1], 2, 1), 1);
+        // 出口 1 判死：所有索引都落到出口 0，不再白等超时。
+        assert_eq!(pick_live_slot(&[0], 2, 0), 0);
+        assert_eq!(pick_live_slot(&[0], 2, 1), 0);
+        assert_eq!(pick_live_slot(&[0], 2, 7), 0);
+        // 全部判死：退回全部出口（交给块级重试判定，而不是直接失败）。
+        assert_eq!(pick_live_slot(&[], 2, 3), 1);
+        // 无出口配置（直连）：恒为 0。
+        assert_eq!(pick_live_slot(&[], 0, 5), 0);
+    }
+
+    /// 只有连接级失败才算链路故障；HTTP 层错误与「服务端慢导致的超时」
+    /// 都不得把出口判死（否则慢站点会误杀健康链路）。
+    #[test]
+    fn link_failure_only_counts_connection_errors() {
+        let e = |code: i32, stderr: &str| HttpError::CurlFailed {
+            code,
+            stderr: stderr.to_string(),
+        };
+        for code in [6, 7] {
+            assert!(is_link_failure(&e(code, "")), "curl {code} 应视为链路失败");
+        }
+        // 连接阶段超时（curl 的典型措辞）。
+        assert!(is_link_failure(&e(
+            28,
+            "curl: (28) Failed to connect to host port 443 after 3001 ms: Timeout was reached"
+        )));
+        assert!(is_link_failure(&e(28, "curl: (28) Connection timed out after 3001 ms")));
+        // 传输阶段超时：服务端慢，链路是通的。
+        assert!(!is_link_failure(&e(
+            28,
+            "curl: (28) Operation timed out after 30001 milliseconds with 1048576 bytes received"
+        )));
+        assert!(!is_link_failure(&e(28, "")));
+        for code in [0, 22, 45, 52, 56] {
+            assert!(!is_link_failure(&e(code, "")), "curl {code} 不应把出口判死");
+        }
+        assert!(!is_link_failure(&HttpError::Cancelled));
+        assert!(!is_link_failure(&HttpError::ValidatorChanged));
+    }
 
     #[test]
     fn egress_rotation_is_deterministic_round_robin() {
