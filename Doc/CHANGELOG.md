@@ -524,3 +524,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **Core 日志证据**：同一 `requestId=rq-crossproc-1796875654947` 仅出现一次 `下载任务已受理 id=dl-0`，第二次为 `download.start 幂等命中 ... → 既有任务 id=dl-0`，`dl-0` 完成 537/537 字节；不同 `requestId=rq-crossproc-other-1796875654947` 另建 `dl-1`。
 - **状态恢复**：验证后 127.0.0.1:8080 仍由新 Core（PID 23360）监听，出口 [11,14] 不变；系统代理设置未改动。
 - **仍未完成**：重解析点运行时检测；P2-03 跨会话断点续传实机复验；P3 产品化、Steam E1 聚合效率与稳定网络吞吐复测。
+
+## v4.23 UI 接入真实出口吞吐（2026-12-10 中午）
+
+- **问题**：桌面 UI 的链路速率/聚合曲线原为 `MockSource` 模拟值，无法用于观察真实聚合加速；Core 虽有每出口 10s 滑动窗口吞吐（`ThroughputMeter`），但未透出。
+- **协议/Core**：`EgressHealthResult` 增 `bytes_per_sec`（`#[serde(default)]`，旧客户端兼容），`tunnel.status` 与 `proxy.status` 两处快照均用 `pool.throughput(i)` 填充；协议单测覆盖缺字段旧响应按 0 解析。
+- **UI**：`CoreStatusProbe` 与 `Snapshot.core.tunnel.egress` 增 `bytes_per_sec`；`applyCoreStatus()` 按 `if_index` 把真实吞吐（B/s→MB/s）写入链路速率，命中任一出口即进入真实数据模式，`MockSource.tick()` 停止模拟速率；`core_probe` 轮询由 5s 改为 1s；设置页出口池健康行显示每出口真实速率。
+- **验证**：`tsc --noEmit` 通过；`cargo test --workspace` 131 passed / 0 failed；重建 Core + 桌面客户端并重启 Core 恢复 8080/出口 [11,14]；`--proxy-status` 实测 `bytes_per_sec` 随流量变化（WLAN 峰值约 2.66 MB/s，LAN 因链路超时曾降至 0），core.log 确认 8 连接中 WLAN 4 条、LAN 3 条成功转发、1 条 502；UI 以 `client=Ui` 每秒握手轮询 Core（日志间隔 1~3s）。
+- **说明**：D: 盘仅余约 1 GB，构建改在 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target` 目标目录完成，项目 `target/debug/incremental` 与 `build` 缓存已清理（可重建）。UI 任务卡（下载进度/应用任务）仍是演示数据，真实数据为链路速率、聚合曲线与出口池健康。

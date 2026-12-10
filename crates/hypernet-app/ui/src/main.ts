@@ -75,7 +75,8 @@ async function boot(): Promise<void> {
   // Core 状态轮询：真实数据来自命名管道（经 Tauri 代理）
   if (tauri) {
     const { invoke } = await import('@tauri-apps/api/core')
-    app.startCorePolling(() => invoke<CoreStatusProbe>('core_probe'))
+    // 1s 轮询：Core 出口吞吐为 10s 滑动窗口，秒级刷新才能观察聚合曲线的真实变化。
+    app.startCorePolling(() => invoke<CoreStatusProbe>('core_probe'), 1000)
   }
 }
 

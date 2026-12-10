@@ -3,6 +3,7 @@
 import { h, replace } from '../lib/dom'
 import { app } from '../lib/app'
 import { linkColor } from '../lib/link'
+import { fmtSpeed } from '../lib/format'
 import type { LinkId, Snapshot } from '../lib/types'
 import type { View } from './types'
 
@@ -465,7 +466,8 @@ export function createSettings(): View {
     if (eg && eg.length > 0) {
       egressDs.textContent = eg
         .map((e) => {
-          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy}`
+          const rate = fmtSpeed((e.bytes_per_sec ?? 0) / (1024 * 1024))
+          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy} · ${rate}`
           if (e.cooling) return `${base} · 冷却 ${Math.ceil(e.cooldown_left_ms / 1000)}s`
           return e.consec_fail > 0 ? `${base} · 失败 ${e.consec_fail} 次` : `${base} · 正常`
         })

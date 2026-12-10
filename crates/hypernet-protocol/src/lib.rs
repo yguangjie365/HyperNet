@@ -328,6 +328,9 @@ pub struct EgressHealthResult {
     pub cooling: bool,
     /// 剩余冷却毫秒数（cooling=false 时为 0）。
     pub cooldown_left_ms: u64,
+    /// 窗口吞吐（字节/秒），来自代理流式记账；旧客户端缺省为 0。
+    #[serde(default)]
+    pub bytes_per_sec: f64,
 }
 
 /// `engine.status` 结果。
@@ -538,6 +541,13 @@ mod tests {
         assert!(!json.contains("bytes"), "missing length must be omitted: {json}");
         assert!(!json.contains("etag"), "missing validator must be omitted: {json}");
         assert!(json.contains("\"supports_range\":false"));
+    }
+
+    #[test]
+    fn egress_health_defaults_throughput_for_old_peers() {
+        let old = r#"{"if_index":11,"name":"LAN","ipv4":"192.168.1.2","busy":0,"consec_fail":0,"cooling":false,"cooldown_left_ms":0}"#;
+        let e: EgressHealthResult = serde_json::from_str(old).expect("deserialize old peer");
+        assert_eq!(e.bytes_per_sec, 0.0, "旧客户端缺字段时按 0 兼容");
     }
 
     #[test]

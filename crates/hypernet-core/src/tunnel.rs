@@ -438,6 +438,7 @@ impl TunnelManager {
                     consec_fail: health.get(i).map(|h| h.consec_fail).unwrap_or(0),
                     cooling: health.get(i).map(|h| h.cooling).unwrap_or(false),
                     cooldown_left_ms: health.get(i).map(|h| h.cooldown_left_ms).unwrap_or(0),
+                    bytes_per_sec: p.pool.throughput(i),
                 })
                 .collect()
         });
@@ -549,6 +550,7 @@ impl TunnelManager {
                         consec_fail: health.get(i).map(|h| h.consec_fail).unwrap_or(0),
                         cooling: health.get(i).map(|h| h.cooling).unwrap_or(false),
                         cooldown_left_ms: health.get(i).map(|h| h.cooldown_left_ms).unwrap_or(0),
+                        bytes_per_sec: p.pool.throughput(i),
                     })
                     .collect();
                 ProxyStatus {

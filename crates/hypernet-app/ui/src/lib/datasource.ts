@@ -65,6 +65,8 @@ export interface CoreStatusProbe {
           consec_fail: number
           cooling: boolean
           cooldown_left_ms: number
+          /** 窗口吞吐（字节/秒），Core v4.23+ 提供；旧 Core 缺字段按 0 处理 */
+          bytes_per_sec?: number
         }[]
       | null
   } | null
@@ -217,6 +219,8 @@ class MockSource implements DataSource {
   private refreshing = false
   /** 当前是否运行在 Tauri 环境（浏览器预览不重枚举） */
   private tauri: boolean
+  /** Core 出口吞吐已接入：接入后停止模拟链路速率，避免覆盖真实值 */
+  private liveEgress = false
 
   constructor(links: Link[], coreAvailable: boolean, tauri = false) {
     const chunks = buildChunks(0.58, 14, ['a', 'b'])
@@ -340,8 +344,11 @@ class MockSource implements DataSource {
         l.speed = 0
         continue
       }
-      const target = baseSpeed(l.kind) * (0.82 + Math.random() * 0.36)
-      l.speed = clamp(l.speed + (target - l.speed) * 0.35, 0.2, 60)
+      if (!this.liveEgress) {
+        // 仅在真实吞吐不可用时模拟；Core 出口数据到位后链路速率由 applyCoreStatus 写入。
+        const target = baseSpeed(l.kind) * (0.82 + Math.random() * 0.36)
+        l.speed = clamp(l.speed + (target - l.speed) * 0.35, 0.2, 60)
+      }
       l.totalBytes += l.speed * MB
       if (l.latencyMs != null) {
         l.latencyMs = Math.max(4, Math.round(l.latencyMs + (Math.random() - 0.5) * 3))
@@ -432,6 +439,23 @@ class MockSource implements DataSource {
 
   applyCoreStatus(probe: CoreStatusProbe): void {
     const c = this.state.core
+    // 真实出口吞吐（Core 内置代理的流式记账）：按 ifIndex 回填链路速率。
+    // 有任一匹配出口即切换到真实数据模式，tick 不再模拟速率。
+    const egress = probe.tunnel?.egress ?? null
+    const matched = egress && egress.length > 0
+      ? this.state.links.flatMap((l) => {
+          const e = egress.find((x) => x.if_index === l.ifIndex)
+          return e ? [{ l, e }] : []
+        })
+      : []
+    if (matched.length > 0) {
+      this.liveEgress = true
+      for (const { l, e } of matched) {
+        l.speed = clamp((e.bytes_per_sec ?? 0) / MB, 0, 1000)
+      }
+    } else {
+      this.liveEgress = false
+    }
     // 数据面状态（真实值，来自 Core 的 TunnelManager）
     c.tunnel = probe.tunnel ?? null
     if (probe.running && probe.status) {

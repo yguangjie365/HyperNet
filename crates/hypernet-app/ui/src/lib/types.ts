@@ -141,6 +141,8 @@ export interface Snapshot {
             consec_fail: number
             cooling: boolean
             cooldown_left_ms: number
+            /** Core 出口窗口吞吐（字节/秒）；旧 Core 缺字段按 0 处理 */
+            bytes_per_sec?: number
           }[]
         | null
     } | null
