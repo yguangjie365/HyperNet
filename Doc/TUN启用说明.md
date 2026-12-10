@@ -10,6 +10,7 @@ Steam / WeGame 等程序自带网络栈，**不读 WinINET 系统代理**，所�
 |---|---|
 | Core 的 `tunnel.start` / `tunnel.stop`、适配器等待、`/1` 路由、失败回滚、崩溃监控 | 早已实现（`crates/hypernet-core/src/tunnel.rs`） |
 | `tun2socks.exe` 二进制 | **本次补齐**：`scripts/fetch-tun2socks.ps1` 拉取固定版本 `v2.7.0`，SHA256 校验通过后放到 Core 同目录 |
+| `wintun.dll` 运行库 | **v4.37 补 3**：tun2socks 只是 exe，创建适配器时动态加载 Wintun；缺 DLL 会 fatal。脚本现同时拉取官网签名包 `wintun 0.14.1`，双重校验 zip 与 `amd64/wintun.dll` 后放到 Core 同目录 |
 | 提权预检 | **本次补齐**：非管理员调用 `tunnel.start` 直接返回明确错误，不再让用户对着"等待适配器超时"猜原因 |
 | 一键启动脚本 | **本次补齐**：`scripts/start-tun.ps1`（自提权 → 检查活动下载 → 启动 Core → 启动 TUN → 打印状态） |
 
@@ -18,6 +19,7 @@ Steam / WeGame 等程序自带网络栈，**不读 WinINET 系统代理**，所�
 ```powershell
 # 1) 拉取 tun2socks（只需一次；脚本会校验哈希）
 powershell -ExecutionPolicy Bypass -File scripts/fetch-tun2socks.ps1 -Dest "<Core 所在目录>"
+# 会同时部署 tun2socks.exe 与 wintun.dll；重跑时加 -Force
 
 # 2) 以管理员启动 TUN（会弹 UAC，请确认）
 powershell -ExecutionPolicy Bypass -File scripts/start-tun.ps1 -Core "<Core 可执行文件路径>"
@@ -56,6 +58,7 @@ PowerShell 5.1 下曾因 Core CLI 把诊断日志写到 stderr，被 `$ErrorActi
 ## 安全约束
 
 - tun2socks 只接受固定版本 + 固定 SHA256，哈希不匹配立即删除下载文件并失败；
-- 二进制不入库（`.gitignore` 排除 `third_party/tun2socks/*.exe`），避免供应链产物进版本库；
+- Wintun 只接受官网签名包 `0.14.1`（zip SHA256 `07c256…`）及其 `amd64/wintun.dll`（SHA256 `e5da84…`）双重校验，哈希不匹配即失败；
+- 二进制不入库（`.gitignore` 排除 `third_party/tun2socks/*.exe` 与 `*.dll`），避免供应链产物进版本库；
 - 启动脚本会先检查是否有 `running` 的下载任务，有则拒绝重启 Core，避免打断下载；
 - `tun_name` 仍受既有校验：字符白名单、拒绝与现有物理网卡同名、枚举失败时 fail-closed。
