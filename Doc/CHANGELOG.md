@@ -818,3 +818,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **安装器**：`hypernet.iss` 的 `[Run]` 调用改为 `-SyncPath -BridgeExe "{app}\hypernet-bridge.exe" -ExtensionDir "{app}\extension"`，升级后自动同步。
 - **本机修复**：已对当前机器执行同步，manifest 的 `allowed_origins` 现同时包含新旧两个 ID，桥接注册表键重新写入。
 - **验证**：PowerShell 解析器校验通过、UTF-8 BOM 保持；本机连续执行两次，ID 列表无重复；v4.46 安装包 `HyPerNet-0.1.0-v4.46-setup.exe` 编译成功。
+
+## v4.47 UI 可读性优化（2026-12-11）
+
+- **问题**：2560×1600 / 150% 缩放下字号偏小偏细（微标签 8.5–9.5px、正文 12.5px、字重 400/500），暗色模式文字与边框对比度不足。
+- **排版**：新增 `--ui-font-scale`（默认 1.12，高 DPI `@media (min-resolution: 1.5dppx)` 下 1.16）与 `--fw-regular/medium/semibold`（500/600/700），所有字号改为 token 缩放，微标签下限 10.5px；正文加 `font-weight: 500` 与 `line-height: 1.5`。
+- **暗色**：文字、卡片面、进度轨道、选中态、边框与链路色整体提亮。实测正文/背景 14.6:1、次要 10.2:1、三级 7.65:1（卡片上 6.95:1），卡片/控件边界 ≥3:1，链路文字 ≥7.6:1；浅色主题配色不变，仅继承排版改动。
+- **设计上下文**：项目根目录新增 `.impeccable.md`（精密仪表 / AA 高对比），`Doc/UI设计规范.md` 增加 §13 v1.2 修订。
+- **验证**：`tsc --noEmit && vite build` 通过；浏览器实测总览、下载接管（含密集连接表格）与设置页在暗/亮两主题下无溢出、无截断；release 重建 `hypernet-app`，v4.47 安装包 `HyPerNet-0.1.0-v4.47-setup.exe` 编译成功（7.88 MB，SHA256 `8623AF03D43B44FDA2D4F498454D4B9EB8FA1FC64D62B3A601B268DE44EF06ED`）。
