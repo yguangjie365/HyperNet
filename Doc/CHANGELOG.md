@@ -791,3 +791,10 @@ P1 剩余核心项一次做完，单测 20→28：
 - **安装包框架**：新增 `installer/hypernet.iss`（Inno Setup）：文件清单、`--install`/`--uninstall` 顺序、升级前停服、Native Messaging 清理钩子。状态详见 `Doc/P3_产品化状态_20261210.md`。
 - **实机验收进展**：E1 单出口代理转发实测 HTTP 200、出口真实吞吐非零、app.stats 正常。**阻碍**：WLAN(IfIndex 14) 当前 Disconnected，仅 LAN=11 Up，双链路聚合效率与吞吐复测无法进行；当前会话非管理员，TUN/服务安装/双用户 DACL 需用户提权配合。
 - **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **160 passed / 0 failed**；诊断包实机导出成功（含真实网卡/路由/未验证标注）。
+
+## v4.44 修复安装后 UI 报 os error 2（2026-12-10 晚）
+
+- **根因 1（直接）**：`installer/hypernet.iss` 的 `[Run]` 只执行 `--install`（注册服务），装完服务状态为 `STOPPED`（`WIN32_EXIT_CODE=1077`，从未启动），命名管道 `\\.\pipe\hypernet-core` 不存在，UI 连管道报 `os error 2`。修复：`[Run]` 在 `--install` 后紧跟 `--svc-start`（不加 `runhidden`，让启动输出可见）。
+- **根因 2（观测误导）**：`svc_api.rs` 的 `--status` 用 SCM 返回的 `ImagePath` 判 Bridge 同目录部署，该路径带包裹引号，经 `Path::parent()` 后残留前导引号，拼接的 bridge 路径永远不匹配，`BRIDGE_TRUST` 误报「缺失」。修复：新增 `unquote_service_path` 去掉首尾引号，补单测覆盖带引号/残留前导引号/纯路径三种情况。
+- **排除项**：诊断确认 `--install` 本身成功（退出码 0）、`DeleteFlag` 为空（非 pending-delete 竞态）、无 7046 服务删除事件、`--svc-stop` 只停不删。用户 20:50 装上的服务随后消失，是 `pre-install-cleanup.ps1` 中 `sc.exe delete HyperNetCore` 所致，非安装包缺陷。
+- **验证**：`cargo test --workspace` **161 passed / 0 failed**（新增 1 项）；release 重建；v4.44 安装包 `HyPerNet-0.1.0-v4.44-setup.exe` 编译成功（7.51 MB，SHA256 `9F94A604...`）。UI 侧管道实测：`--ping` 5/5 通过、`mode=service`、握手认证正常。

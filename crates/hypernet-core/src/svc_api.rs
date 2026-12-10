@@ -5,7 +5,7 @@
 //! 避免自己写 CreateServiceW 的 FFI 细节。
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,12 +54,54 @@ pub enum BridgeDeployStatus {
     Missing,
 }
 
+/// 去掉 Windows 服务 ImagePath 常见的包裹引号。
+///
+/// SCM 里服务路径常存为 `"C:\Program Files\HyPerNet\hypernet-core.exe"`。
+/// 带引号的 `Path` 调 `parent()` 时，`"C:` 不会被识别为盘符前缀，得到
+/// `"C:\Program Files\HyPerNet`（残留前导引号），再拼 bridge 名字就永远
+/// 匹配不到真实文件，导致 `--status` 误报 BRIDGE_TRUST 缺失。
+fn unquote_service_path(p: &Path) -> PathBuf {
+    let raw = p.as_os_str().to_string_lossy();
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('"').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    PathBuf::from(inner)
+}
+
 /// 检查 `hypernet-bridge.exe` 是否与 Core 同目录（纯函数，便于单测）。
 pub fn bridge_deploy_status(core_dir: &Path) -> BridgeDeployStatus {
+    let core_dir = unquote_service_path(core_dir);
     if core_dir.join("hypernet-bridge.exe").is_file() {
         BridgeDeployStatus::Present
     } else {
         BridgeDeployStatus::Missing
+    }
+}
+
+#[cfg(test)]
+mod bridge_deploy_tests {
+    use super::*;
+
+    #[test]
+    fn unquote_service_path_handles_quoted_and_plain_paths() {
+        // SCM ImagePath：首尾都有引号
+        let quoted = Path::new("\"C:\\Program Files\\HyPerNet\\hypernet-core.exe\"");
+        assert_eq!(
+            unquote_service_path(quoted),
+            PathBuf::from("C:\\Program Files\\HyPerNet\\hypernet-core.exe")
+        );
+        // parent() 残留前导引号的场景
+        let parent_with_quote = Path::new("\"C:\\Program Files\\HyPerNet");
+        assert_eq!(
+            unquote_service_path(parent_with_quote),
+            PathBuf::from("C:\\Program Files\\HyPerNet")
+        );
+        // 正常路径不变
+        let plain = Path::new("C:\\Program Files\\HyPerNet");
+        assert_eq!(
+            unquote_service_path(plain),
+            PathBuf::from("C:\\Program Files\\HyPerNet")
+        );
     }
 }
 

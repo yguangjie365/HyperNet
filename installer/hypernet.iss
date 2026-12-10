@@ -53,9 +53,13 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\hypernet-app.exe"; Tasks: d
 Name: desktopicon; Description: "创建桌面快捷方式"; GroupDescription: "附加选项:"
 
 [Run]
+; --install 只注册服务，装完状态为 STOPPED（ERROR_SERVICE_NEVER_STARTED=1077）。
+; 命名管道在服务启动后才存在，故必须紧跟 --svc-start，否则 UI 连管道报 os error 2。
 ; --install 完成：服务注册 + install.sid + DACL 收紧 + 授信策略（若策略文件存在）。
 ; 必须在文件落盘后运行，以便服务可执行路径指向 {app}。
 Filename: "{app}\hypernet-core.exe"; Parameters: "--install"; Flags: runhidden waituntilterminated; StatusMsg: "正在注册 HyperNetCore 服务..."
+; 启动服务：不加 runhidden，让启动输出可见，失败时用户能看到真实错误。
+Filename: "{app}\hypernet-core.exe"; Parameters: "--svc-start"; Flags: waituntilterminated; StatusMsg: "正在启动 HyperNetCore 服务..."
 
 [UninstallRun]
 ; 卸载顺序：先停服务并卸载，再删文件（Inno 默认先执行 UninstallRun 再删文件）。
