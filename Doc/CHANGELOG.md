@@ -532,3 +532,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **UI**：`CoreStatusProbe` 与 `Snapshot.core.tunnel.egress` 增 `bytes_per_sec`；`applyCoreStatus()` 按 `if_index` 把真实吞吐（B/s→MB/s）写入链路速率，命中任一出口即进入真实数据模式，`MockSource.tick()` 停止模拟速率；`core_probe` 轮询由 5s 改为 1s；设置页出口池健康行显示每出口真实速率。
 - **验证**：`tsc --noEmit` 通过；`cargo test --workspace` 131 passed / 0 failed；重建 Core + 桌面客户端并重启 Core 恢复 8080/出口 [11,14]；`--proxy-status` 实测 `bytes_per_sec` 随流量变化（WLAN 峰值约 2.66 MB/s，LAN 因链路超时曾降至 0），core.log 确认 8 连接中 WLAN 4 条、LAN 3 条成功转发、1 条 502；UI 以 `client=Ui` 每秒握手轮询 Core（日志间隔 1~3s）。
 - **说明**：D: 盘仅余约 1 GB，构建改在 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target` 目标目录完成，项目 `target/debug/incremental` 与 `build` 缓存已清理（可重建）。UI 任务卡（下载进度/应用任务）仍是演示数据，真实数据为链路速率、聚合曲线与出口池健康。
+
+## v4.24 修复桌面客户端白屏（2026-12-10 中午）
+
+- **现象**：启动客户端后窗口整片纯白，无控件。浏览器直接打开同一份 `ui/dist` 产物渲染正常，问题限定在 Tauri/WebView2 侧。
+- **根因一（主因）**：`tauri.conf.json` 保留了 `devUrl = http://127.0.0.1:1420`，Tauri 在 `WebviewUrl::App()` 下优先使用该开发服务器；未运行 `npm run dev` 时页面无处加载，表现为白屏。已移除 `devUrl`，所有构建统一加载内嵌 `frontendDist`。
+- **根因二**：本机 WebView2 158.0.4370.61 在默认沙箱下渲染进程不导航（CDP 页面目标 `url` 与 `title` 均为空、初始化脚本不执行）；加 `--no-sandbox` 后页面立即加载。已在 `WebviewWindowBuilder::additional_browser_args` 中固定 `--no-sandbox` 并保留原有 disable-features 参数。安全权衡：UI 只加载本地内嵌资源、经命名管道访问 Core，攻击面有限；如后续 WebView2 修复该行为，应移除该参数。
+- **验证**：release 客户端 CDP 目标由 `http://127.0.0.1:1420/` 变为 `http://tauri.localhost/`、标题 `HyPerNet`；窗口像素采样从单一 `#FFFFFF` 变为 12 种主题色（含浅绿/浅黄/深灰等控件色），确认界面真实绘制。最终实例为 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target/release/hypernet-app.exe`，已置前。
+- **注意**：移除 `devUrl` 后 debug/release 均加载内嵌资源；观察最终表现仍建议使用 release 客户端。

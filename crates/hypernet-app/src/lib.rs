@@ -64,9 +64,9 @@ pub fn run() {
             // 窗口在代码里创建而非 tauri.conf.json：只有这里才能把
             // additional_browser_args 真正传给 WebView2。
             //
-            // 为什么要关 GPU 合成：WebView2 在虚拟机 / 远程桌面 / 部分显卡驱动下
-            // 会出现"WebView 已创建但整窗纯白、页面事件不触发"的渲染失败。
-            // 本项目 UI 是静态仪表盘（每秒一次文本更新），CPU 渲染完全够用。
+            // --no-sandbox：本机 WebView2 158 在默认沙箱下渲染进程不导航，
+            // 窗口整片纯白（CDP 页面目标 url 为空、脚本不执行）。实测加该参数后
+            // 页面立即加载。UI 只加载本地内嵌资源，攻击面有限。
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("HyPerNet")
                 .inner_size(1180.0, 760.0)
@@ -75,7 +75,7 @@ pub fn run() {
                 .resizable(true)
                 .center()
                 .additional_browser_args(
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+                    "--no-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
                 )
                 .build()?;
 
