@@ -10,7 +10,8 @@
 #   4. 再次 --tunnel-start 可以正常拉起（回滚幂等）
 
 param(
-    [string]$Root      = "D:\MyProject\Rust\HyPerNet",
+    # N-27：默认取脚本所在目录的父目录（仓库根），不再硬编码某台机器的路径。
+    [string]$Root      = (Split-Path -Parent $PSScriptRoot),
     [string]$Tun2socks = ""
 )
 

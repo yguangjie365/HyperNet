@@ -1,4 +1,4 @@
-# P0-3 end-to-end verification: TUN -> tun2socks -> local proxy -> dual-NIC egress.
+﻿# P0-3 end-to-end verification: TUN -> tun2socks -> local proxy -> dual-NIC egress.
 #
 # Requires: Administrator
 # Prereq:   target\release\hypernet-probe-tun.exe

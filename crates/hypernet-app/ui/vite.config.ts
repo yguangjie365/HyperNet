@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 
-// Tauri 开发时前端跑在固定端口，供 tauri.conf.json 的 devUrl 指向。
+// N-27：tauri.conf.json 已移除 devUrl，生产统一加载内嵌 dist；
+// 此端口仅用于 `vite dev` 独立预览，不再被 Tauri 指向。
 const host = process.env.TAURI_DEV_HOST
 
 export default defineConfig({

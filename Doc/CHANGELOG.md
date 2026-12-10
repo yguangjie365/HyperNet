@@ -548,7 +548,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **Core/App**：Core IPC 实现 `download.list`，抽出 `task_status_to_proto()` 统一映射（status/list 共用）；新增 CLI 子命令 `--download-list` 便于诊断回归。`core_bridge::core_probe` 合并 `download.list` 到 `CoreProbe.downloads`，失败降级空列表不影响状态探测。
 - **UI**：`realDownloadTask()` 把每出口字节按出口 IP 匹配链路映射为 `LinkShare`（匹配不到用中性 `other`，不借用 accent），生成真实文件名/进度/速度/分块/连接明细；`applyCoreStatus()` 用真实任务整体替换演示下载卡，`tick()` 进入真实模式后不再推进演示进度；Core 端列表清空时自动回退演示卡。
 - **验证**：`cargo test --workspace` 131 passed / 0 failed；`tsc --noEmit` 通过。实机：重启 Core（PID 2380）恢复 8080/出口 [11,14]，`--download-list` 实测 dl-0（python 26.5MB，26 块）与 dl-1（火绒 72MB，49 块）均返回双出口字节贡献——火绒完成态 `192.168.1.2` 与 `10.44.148.209` 各有贡献、峰值 7.1MB/s；窗口截图确认 UI 任务列表显示 `sysdiag-live-verify.exe · 已完成 · 100%` 与 `hypernet-ui-verify-python.exe · 下载中`，演示 ubuntu ISO 已消失。
-- **边界**：接管下载的每出口证据在「下载任务卡/下载页的链路贡献」中观察，顶部聚合曲线仍只反映 8080 代理流量（两条数据通路，不合并）；UI 应用任务卡（Steam/WeGame）仍为演示数据。
+- **边界**：v4.25 时顶部聚合曲线仍只反映 8080 代理流量（两条数据通路，不合并）；**v4.26 已改为「代理吞吐 + 接管贡献」相加**（两条通路可并存、字节不重叠，取 max 会低估），此处保留历史记录。UI 应用任务卡（Steam/WeGame）仍为演示数据。
 
 ## v4.26 修复 UI 聚合速率恒零与下载页内容空白（2026-12-10 下午）
 
@@ -617,3 +617,12 @@ P1 剩余核心项一次做完，单测 20→28：
 - **N-28（系统代理归属）**：`disable()` 先校验当前 `ProxyServer` 仍指向 127.0.0.1；若用户已改成自己的代理，只清理备份、不覆盖注册表。
 - **未处理**：N-22（在飞上限有界但不可取消，属 MN-9/R9 已知残余，需异步 IO 重构）、N-27（脚本硬编码/BOM、文档快照滞后，属工程治理项）。
 - **验证**：`cargo test --workspace` 139 passed / 0 failed；`tsc --noEmit` 通过；UI 回归 13+6+14=33 项全通过；release Core/App 重建成功，`--ping` 全过。
+
+## v4.32 N-27 文档/脚本治理 + 重解析点与跨会话续传自动化验证（2026-12-10 下午）
+
+- **N-27 脚本**：`scripts/p03-tun2socks.ps1` 补 UTF-8 BOM（含中文正则，PS 5.1 无 BOM 会乱码）；`p04-crash-heal.ps1` 的 `$Root` 默认值改为 `Split-Path -Parent $PSScriptRoot`；`verify-idempotency.mjs` 的下载目录改为 `os.homedir()\Downloads`，可用 `HYPERNET_DOWNLOAD_DIR` 覆盖；`vite.config.ts` 注释移除已不存在的 `devUrl` 指向。
+- **N-27 文档**：`Doc/交接说明_20261209.md` 基线由 v4.14/53 单测/Bridge Stub 更新为 v4.31/139 单测/Bridge 已接真实 Core，P2 状态改为"主链路实机通过"；`Doc/详细设计.md` 状态快照更新到 v4.31 并新增 v0.8.2 变更说明；`Doc/HyPerNet开发方案.md` 状态快照更新到 v4.31；`Doc/CHANGELOG.md` v4.25 的"两条独立通路"加注 v4.26 已改为相加。
+- **重解析点自动化验证**：`policy::tests::ensure_under_rejects_junction_escape` 在授权目录内创建指向 `C:/Windows` 的 junction，实测 `canonicalize` 展开为 `\\?\C:/Windows`，`ensure_under` 拒绝——证明 N-01 的 canonicalize 已覆盖重解析点逃逸（此前列为"运行时待办"）。
+- **跨会话续传自动化验证**：`tests/engine_e2e.rs::cross_session_resume_reuses_completed_blocks` 构造上次会话的 `.part`（前 1 MiB）+ meta（强 ETag、完成第 0 块），用**全新** `DownloadManager` 续传；内联服务器记录每个 Range 请求，断言**第 0 块未被重新请求**、存在第 1 块起的请求、最终文件逐字节一致。
+- **实机验收清单**：新增 `Doc/实机验收清单_20261210.md`，把无法自动化的项固化为可执行步骤——Steam E1 聚合效率（≥70%）、E1/E2 互斥切换、稳定网络吞吐复测、多用户 DACL 与服务模式 impersonation。
+- **验证**：`cargo test --workspace` **141 passed / 0 failed**（新增 junction、跨会话续传两项）。

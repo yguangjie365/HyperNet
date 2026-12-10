@@ -5,11 +5,14 @@
 //! 前置：Core 已运行，且 target/debug/examples/send.exe 已编译。
 
 import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 
 const ROOT = new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 const SEND = `${ROOT}target/debug/examples/send.exe`;
 const URL_TARGET = "https://www.python.org/robots.txt";
-const DOWNLOAD_DIR = "C:\\Users\\BlueSky\\Downloads";
+// N-27：不硬编码某台机器的用户目录，默认当前用户 Downloads，可用环境变量覆盖。
+const DOWNLOAD_DIR =
+  process.env.HYPERNET_DOWNLOAD_DIR || `${homedir()}\\Downloads`;
 
 function send(message) {
   const r = spawnSync(SEND, [JSON.stringify(message)], {

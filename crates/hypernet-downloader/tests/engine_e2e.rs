@@ -315,3 +315,135 @@ fn cancel_kills_inflight_curl() {
     stop.store(true, Ordering::Release);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 跨会话断点续传（P2-03 实机复验的可自动化部分）。
+///
+/// 模拟"上次会话已完成第 0 块后被中断"：手工写入前 1 MiB 正确数据与
+/// 对应 meta（强 ETag + 完成块），再启动一个**全新的** DownloadManager。
+/// 引擎应识别续传、只请求剩余块，最终文件与源逐字节一致。
+#[test]
+fn cross_session_resume_reuses_completed_blocks() {
+    let data = Arc::new(payload());
+    let stop = Arc::new(AtomicBool::new(false));
+    // 内联服务器：记录每个 Range 请求，用于断言"第 0 块未被重新请求"。
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/file.bin");
+    let ranges: Arc<std::sync::Mutex<Vec<(usize, usize)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let data_srv = Arc::clone(&data);
+    let ranges_srv = Arc::clone(&ranges);
+    let stop_srv = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_srv.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut s) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let range = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                .and_then(|l| l.split_once('='))
+                .map(|(_, v)| v.trim().trim_end_matches(';').to_string());
+            let (start, end) = match range.as_deref().and_then(|r| r.split_once('-')) {
+                Some((a, b)) => (
+                    a.parse::<usize>().unwrap_or(0),
+                    b.parse::<usize>()
+                        .unwrap_or(0)
+                        .min(data_srv.len().saturating_sub(1)),
+                ),
+                None => (0, data_srv.len().saturating_sub(1)),
+            };
+            ranges_srv.lock().unwrap().push((start, end));
+            let end = end.min(data_srv.len().saturating_sub(1));
+            let body = if start <= end {
+                &data_srv[start..=end]
+            } else {
+                &[][..]
+            };
+            let resp = format!(
+                "HTTP/1.0 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n",
+                body.len(),
+                data_srv.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.write_all(body);
+            let _ = s.flush();
+        }
+    });
+    let dir = temp_dir("resume");
+    let filename = "resume.bin";
+    let part = dir.join(format!("{filename}.hypernet.part"));
+    let meta = dir.join(format!("{filename}.hypernet.meta.json"));
+
+    let chunk = 1u64 << 20; // 与引擎 chunk_size 一致
+    std::fs::write(&part, &data[..chunk as usize]).expect("write partial part");
+    let meta_json = serde_json::json!({
+        "version": 1,
+        "final_url": url,
+        "total_bytes": PAYLOAD_SIZE as u64,
+        "chunk_size": chunk,
+        "validator": { "etag": "\"fixture-v1\"" },
+        "completed": [0],
+        "progress": { "": [chunk, 0, 0, 0] },
+        "complete": false
+    });
+    std::fs::write(&meta, serde_json::to_vec(&meta_json).expect("meta json")).expect("write meta");
+
+    let curl = http::find_curl().expect("curl.exe required");
+    let mgr = DownloadManager::new();
+    let task = mgr
+        .start(
+            DownloadRequest {
+                url: url.clone(),
+                filename: filename.into(),
+                target_dir: dir.clone(),
+                ..Default::default()
+            },
+            curl,
+        )
+        .expect("start");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let st = task.status();
+        match st.state {
+            TaskState::Completed => break,
+            TaskState::Failed | TaskState::Canceled => {
+                panic!("续传任务失败: {:?}", st.error)
+            }
+            _ => {}
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("续传任务超时");
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let out = std::fs::read(dir.join(filename)).expect("read final file");
+    assert_eq!(out.len(), data.len(), "最终文件长度应与源一致");
+    assert_eq!(out, *data, "续传后内容必须与源逐字节一致");
+
+    // 严格断言：第 0 块（0..chunk-1）不应被重新请求，否则就不是续传。
+    let rs = ranges.lock().unwrap().clone();
+    let chunk_end = (chunk as usize) - 1;
+    assert!(
+        !rs.iter().any(|&(s, e)| s == 0 && e == chunk_end),
+        "续传不应重新请求第 0 块，实际 Range 请求: {rs:?}"
+    );
+    // 且应存在从第 1 块起的请求，证明剩余块确实被下载。
+    assert!(
+        rs.iter().any(|&(s, _)| s >= chunk as usize),
+        "应存在从第 1 块起的请求，实际: {rs:?}"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server.join();
+}

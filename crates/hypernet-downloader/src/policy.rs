@@ -275,4 +275,38 @@ mod tests {
         let _ = std::fs::remove_dir(&sibling);
         let _ = std::fs::remove_dir(&sub);
     }
+
+    #[test]
+    fn ensure_under_rejects_junction_escape() {
+        // 重解析点（junction）逃逸：在授权目录内建一个指向 C:\Windows 的
+        // junction，canonicalize 应展开它并拒绝。环境不允许创建 junction 时跳过。
+        let root = std::env::temp_dir().join(format!("hypernet-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let link = root.join("escape");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                "C:\\Windows",
+            ])
+            .status();
+        let created = matches!(&status, Ok(s) if s.success());
+        if !created {
+            eprintln!("跳过 junction 测试：当前环境不允许创建 junction");
+            let _ = std::fs::remove_dir_all(&root);
+            return; // 环境不允许创建 junction，跳过
+        }
+        eprintln!(
+            "junction 已创建，canonicalize={:?}",
+            link.canonicalize().ok()
+        );
+        let r = ensure_under(&link, &root);
+        assert!(r.is_err(), "junction 逃逸到 C:\\Windows 必须被拒绝");
+        // remove_dir 只删 junction 链接本身，不会删除 C:\Windows。
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
