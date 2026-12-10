@@ -35,6 +35,16 @@ export interface DataSource {
 
   /** Core 探测结果回填（由 Tauri 侧 core_probe 驱动）。 */
   applyCoreStatus(probe: CoreStatusProbe): void
+  /** Native Messaging 桥接注册状态回填（由 Tauri 侧 bridge_status 驱动）。 */
+  applyBridgeStatus(status: BridgeStatus): void
+}
+
+/** 与 Rust 侧 `BridgeStatus` 字段对齐。 */
+export interface BridgeStatus {
+  chrome_registered: boolean
+  edge_registered: boolean
+  origin_configured: boolean
+  manifest_path: string | null
 }
 
 /** 与 Rust 侧 `CoreProbe` 字段对齐（snake_case 由 serde 输出）。 */
@@ -161,6 +171,7 @@ export function demoLinks(): Link[] {
       kind: 'WIFI',
       ifIndex: 11,
       ipv4: '192.168.1.2',
+      mtu: 1500,
       description: 'Intel AX211',
       up: true,
       enabled: true,
@@ -176,6 +187,7 @@ export function demoLinks(): Link[] {
       kind: 'USB',
       ifIndex: 14,
       ipv4: '10.44.148.209',
+      mtu: 1500,
       description: 'iPhone USB',
       up: true,
       enabled: true,
@@ -452,6 +464,7 @@ class MockSource implements DataSource {
       accelSeconds: demo ? 8040 : 0,
       core: {
         running: coreAvailable,
+        mode: 'unknown',
         entry: coreAvailable ? '系统代理 127.0.0.1:7890' : '未连接',
         pipe: '\\\\.\\pipe\\hypernet-core',
         version: '0.1.0',
@@ -461,7 +474,14 @@ class MockSource implements DataSource {
         requests: 0,
         adapters: 0,
       },
-      extensions: { edge: true, chrome: true },
+      // 桥接注册状态由 Tauri bridge_status 真实探测后回填；首帧不写死「已启用」。
+      extensions: {
+        edge: false,
+        chrome: false,
+        originConfigured: false,
+        manifestPath: null,
+        probed: false,
+      },
     }
   }
 
@@ -641,6 +661,17 @@ class MockSource implements DataSource {
     }
   }
 
+  applyBridgeStatus(status: BridgeStatus): void {
+    this.state.extensions = {
+      edge: status.edge_registered,
+      chrome: status.chrome_registered,
+      originConfigured: status.origin_configured,
+      manifestPath: status.manifest_path,
+      probed: true,
+    }
+    for (const fn of this.listeners) fn(this.state)
+  }
+
   applyCoreStatus(probe: CoreStatusProbe): void {
     const c = this.state.core
     // Core 重启检测：uptime 回退说明进程已重启，任务 ID 从 dl-1 重新分配，
@@ -779,10 +810,13 @@ class MockSource implements DataSource {
     // 早期实现在这里累加瞬时速率，界面开着不动也会涨到"1.4GB"，不是真实数据。
     this.state.todayBytes =
       realTasks.reduce((n, t) => n + (t.downloaded ?? 0), 0) + this.state.todayAppBytes
+    // 「已完成任务」= download.list 中 state=completed 的真实数量（含本次会话之前完成的）。
+    this.state.completedTasks = (probe.downloads ?? []).filter((t) => t.state === 'completed').length
     // 数据面状态（真实值，来自 Core 的 TunnelManager）
     c.tunnel = probe.tunnel ?? null
     if (probe.running && probe.status) {
       c.running = true
+      c.mode = probe.status.mode
       c.version = probe.status.server_version
       c.uptimeSeconds = probe.status.uptime_seconds
       c.sessions = probe.status.sessions
@@ -792,6 +826,7 @@ class MockSource implements DataSource {
       c.error = undefined
     } else {
       c.running = false
+      c.mode = 'unknown'
       c.entry = '未连接'
       c.uptimeSeconds = 0
       c.sessions = 0
@@ -856,6 +891,7 @@ export interface RawAdapter {
   description: string
   ipv4: string | null
   prefix_length: number | null
+  mtu: number
   if_type: number
   oper_status: number
   looks_virtual: boolean
@@ -899,6 +935,7 @@ export function adaptersToLinks(adapters: RawAdapter[]): Link[] {
       kind,
       ifIndex: a.if_index,
       ipv4: a.ipv4,
+      mtu: a.mtu ?? 0,
       description: a.description,
       up: true,
       enabled: true,

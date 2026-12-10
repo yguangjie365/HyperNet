@@ -434,3 +434,76 @@ pub async fn download_cancel(task_id: String) -> bool {
         Err(_) => false,
     }
 }
+
+/// 在系统文件管理器中打开目录（用于「完成后打开文件夹」/「保存位置」）。
+///
+/// 只允许打开**已存在的目录**，不接受任意文件或 URL，避免被前端误用。
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if !p.is_dir() {
+        return Err(format!("不是有效目录: {path}"));
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(p)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开目录失败: {e}"))
+}
+
+/// Native Messaging 桥接注册状态（应用加速页扩展卡片的真实数据源）。
+///
+/// 只报告可证实的事实：Chrome / Edge 是否注册了 host、manifest 的
+/// `allowed_origins` 是否已填入真实扩展 ID（而非占位符）。浏览器扩展
+/// 本身是否启用，桌面端无法可靠探测，不再写死「v1.0.2 已启用」。
+#[derive(Serialize)]
+pub struct BridgeStatus {
+    pub chrome_registered: bool,
+    pub edge_registered: bool,
+    /// manifest 存在且 allowed_origins 已替换为真实扩展 ID。
+    pub origin_configured: bool,
+    pub manifest_path: Option<String>,
+}
+
+fn reg_key_exists(path: &str) -> bool {
+    std::process::Command::new("reg")
+        .args(["query", path])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub fn bridge_status() -> BridgeStatus {
+    const HOST: &str = "com.hypernet.bridge";
+    let chrome = reg_key_exists(&format!(
+        r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST}"
+    ));
+    let edge = reg_key_exists(&format!(
+        r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{HOST}"
+    ));
+
+    let manifest = std::env::var_os("LOCALAPPDATA")
+        .map(|l| std::path::PathBuf::from(l).join(r"HyPerNet\native-host\com.hypernet.bridge.json"));
+    let manifest_path = manifest.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let origin_configured = manifest
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("allowed_origins")?
+                .get(0)?
+                .as_str()
+                .map(|o| !o.contains("REPLACE") && o.contains("chrome-extension://"))
+        })
+        .unwrap_or(false);
+
+    BridgeStatus {
+        chrome_registered: chrome,
+        edge_registered: edge,
+        origin_configured,
+        manifest_path,
+    }
+}

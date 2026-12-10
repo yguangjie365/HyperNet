@@ -166,7 +166,8 @@ export function createDownloads(): View {
         .filter((l) => l.enabled)
         .map((l) => h('span', null, h('i', { style: { background: linkColor(l.id) } }), l.name)),
     )
-    chunkMeta.textContent = `${dl.chunks.length} 块 · 每块 8 MB`
+    const chunkMb = dl.chunks.length > 0 ? dl.totalBytes / dl.chunks.length / (1024 * 1024) : 0
+    chunkMeta.textContent = `${dl.chunks.length} 块${chunkMb > 0 ? ` · 约 ${chunkMb.toFixed(1)} MB/块` : ''}`
 
     grid.update(dl.chunks)
 
@@ -224,7 +225,8 @@ export function createDownloads(): View {
       }),
     )
 
-    // 连接明细
+    // 连接明细：块大小按 total/chunks 真实推算；引擎不逐流上报字节范围，
+    // 只展示可证实的块序号与出口，不再写死「206 · 8 MB」。
     replace(
       streamBody,
       ...dl.streams.map((st) =>
@@ -238,7 +240,7 @@ export function createDownloads(): View {
             s.links.find((x) => x.id === st.link)?.name ?? st.link,
           ),
           h('div', null, `Stream #${st.id}`),
-          h('div', { class: 'd' }, `Chunk #${st.chunk} · 范围请求 206 · 8 MB`),
+          h('div', { class: 'd' }, `Chunk #${st.chunk} · 分块范围请求`),
           h('div', { class: 'r', style: { color: linkText(st.link) } }, fmtSpeed(st.speed)),
         ),
       ),

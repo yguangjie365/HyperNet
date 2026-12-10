@@ -63,7 +63,8 @@ export function createSidebar(): HTMLElement {
   }
 
   const coreState = h('b', null, '● RUNNING')
-  const foot = h('div', { class: 'side-foot' }, 'CORE SERVICE', h('br'), coreState, h('br'), '入口 E1 · 系统代理')
+  const entryState = h('span', null, '入口 —')
+  const foot = h('div', { class: 'side-foot' }, 'CORE SERVICE', h('br'), coreState, h('br'), entryState)
 
   app.onView((v) => {
     for (const [id, btn] of buttons) btn.classList.toggle('on', id === v)
@@ -72,6 +73,9 @@ export function createSidebar(): HTMLElement {
   app.onSnapshot((s: Snapshot) => {
     coreState.textContent = s.core.running ? '● RUNNING' : '● STOPPED'
     coreState.style.color = s.core.running ? 'var(--link-a-text)' : 'var(--danger)'
+    // 流量入口以 Core 真实探测为准，不再写死「E1 · 系统代理」。
+    const t = s.core.tunnel
+    entryState.textContent = t?.running ? '入口 TUN · 全局分流' : s.core.running ? s.core.entry : '入口 未连接'
   })
 
   return h('aside', { class: 'sidebar' }, nav, foot)

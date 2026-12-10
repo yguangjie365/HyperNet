@@ -144,6 +144,8 @@ pub struct Adapter {
     pub ipv4: Option<Ipv4Addr>,
     pub prefix_length: Option<u8>,
     pub if_type: u32,
+    /// 接口 MTU（字节），来自 IP_ADAPTER_ADDRESSES.Mtu；0 表示驱动未上报。
+    pub mtu: u32,
     /// IF_OPER_STATUS: 1 = IfOperStatusUp（见 ifdef.h / IP_ADAPTER_ADDRESSES.OperStatus）
     pub oper_status: i32,
     /// 该 IPv4 地址的 DAD 状态（`IP_DAD_STATE`）。`Tentative` 表示重复地址检测
@@ -370,6 +372,7 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
             ipv4,
             prefix_length,
             if_type: a.if_type,
+            mtu: a.mtu,
             oper_status: a.oper_status,
             dad_state,
             looks_virtual,

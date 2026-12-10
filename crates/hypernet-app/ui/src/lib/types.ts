@@ -16,6 +16,8 @@ export interface Link {
   kind: LinkKind
   ifIndex: number
   ipv4: string | null
+  /** 接口 MTU（字节），来自 GetAdaptersAddresses；0 = 驱动未上报 */
+  mtu: number
   /** 驱动描述，如 "Intel AX211" */
   description: string
   up: boolean
@@ -133,6 +135,8 @@ export interface Snapshot {
 
   core: {
     running: boolean
+    /** Core 运行模式：service（已装服务，开机自启）/ console（手动启动） */
+    mode: string
     /** 流量入口描述，如 "系统代理 127.0.0.1:7890" */
     entry: string
     pipe: string
@@ -168,7 +172,19 @@ export interface Snapshot {
     /** 最近一次探测失败原因（running=false 时可能有值） */
     error?: string
   }
-  extensions: { edge: boolean; chrome: boolean }
+  /**
+   * Native Messaging 桥接注册状态（真实探测，来自 Tauri bridge_status）。
+   * 不再写死「扩展 v1.0.2 已启用」——桌面端无法探测浏览器扩展自身是否启用。
+   */
+  extensions: {
+    edge: boolean
+    chrome: boolean
+    /** allowed_origins 已填入真实扩展 ID（而非占位符） */
+    originConfigured: boolean
+    manifestPath: string | null
+    /** 是否已成功探测（未探测时 UI 显示「检测中/未连接」而非「已启用」） */
+    probed: boolean
+  }
 }
 
 export function findDownload(s: Snapshot): DownloadTask | null {

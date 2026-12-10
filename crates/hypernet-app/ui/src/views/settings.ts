@@ -7,9 +7,6 @@ import { fmtSpeed } from '../lib/format'
 import type { LinkId, Snapshot } from '../lib/types'
 import type { View } from './types'
 
-const THRESHOLD_MIN = 10
-const THRESHOLD_MAX = 1024
-
 function weightSeg(current: number, onChange: (w: number) => void): HTMLElement {
   const seg = h('div', { class: 'seg' })
   for (const w of [1, 2, 3]) {
@@ -31,26 +28,6 @@ function weightSeg(current: number, onChange: (w: number) => void): HTMLElement 
 }
 
 
-function concurrencySeg(current: number, onChange: (v: number) => void): HTMLElement {
-  const seg = h('div', { class: 'seg' })
-  for (const n of [4, 8, 16]) {
-    seg.append(
-      h(
-        'button',
-        {
-          class: n === current ? 'on' : '',
-          onclick: (e: Event) => {
-            e.stopPropagation()
-            onChange(n)
-          },
-        },
-        String(n),
-      ),
-    )
-  }
-  return seg
-}
-
 function switchEl(on: boolean, onChange: (v: boolean) => void): HTMLElement {
   const sw = h('button', { class: `sw${on ? ' on' : ''}`, 'aria-label': '启用/停用' }, h('i'))
   sw.addEventListener('click', (e) => {
@@ -64,31 +41,41 @@ export function createSettings(): View {
   const linkRows = h('div', { class: 'panel-body' })
   const linkMeta = h('div', { class: 'meta' })
 
-  // 阈值
-  const thValue = h('div', { class: 'meta' }, '100 MB')
-  const sliderFill = h('div', { class: 'fill', style: { width: '0%' } })
-  const sliderKnob = h('div', { class: 'knob', style: { left: '0%' } })
-  const slider = h('div', { class: 'slider', style: { cursor: 'default' } }, sliderFill, sliderKnob)
-  const thMin = h('span', null, `${THRESHOLD_MIN} MB`)
-  const thMax = h('span', null, `${THRESHOLD_MAX} MB`)
+  // 接管阈值真实由浏览器扩展决定（extension/options.html），桌面端无法读取
+  // 或改写扩展存储。这里只做只读展示，避免一个"拖了却不生效"的假滑块。
+  const thValue = h('div', { class: 'meta' }, '由浏览器扩展设置')
+  const thDesc = h(
+    'div',
+    { style: { fontSize: '11px', color: 'var(--text-secondary)', lineHeight: '1.6' } },
+    '接管阈值在浏览器扩展选项页设置（默认 100 MiB）。小于阈值由浏览器原生下载；大于阈值由 HyPerNet 接管并多链路分块。',
+  )
 
-  let threshold = 100
-
-  function paintThreshold(): void {
-    const ratio = (threshold - THRESHOLD_MIN) / (THRESHOLD_MAX - THRESHOLD_MIN)
-    const p = `${(ratio * 100).toFixed(1)}%`
-    sliderFill.style.width = p
-    sliderKnob.style.left = p
-    thValue.textContent = `${threshold} MB`
-  }
-
-  slider.addEventListener('click', (e: MouseEvent) => {
-    const rect = slider.getBoundingClientRect()
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
-    const raw = THRESHOLD_MIN + ratio * (THRESHOLD_MAX - THRESHOLD_MIN)
-    threshold = Math.max(THRESHOLD_MIN, Math.round(raw / 10) * 10)
-    paintThreshold()
-  })
+  // 保存位置：真实显示最近一次接管任务的落盘目录（来自 download.list），
+  // 而非写死的 D:\Downloads。无任务时提示由浏览器下载目录决定。
+  const savePathInput = h('input', {
+    value: '暂无接管任务 · 由浏览器下载目录决定',
+    readonly: true,
+    'aria-label': '保存位置',
+  }) as HTMLInputElement
+  let latestSaveDir = ''
+  const openFolderBtn = h(
+    'button',
+    {
+      class: 'btn small',
+      title: '在文件管理器中打开最近任务的保存目录',
+      onclick: () => void (async () => {
+        if (!latestSaveDir) return
+        try {
+          const { invoke } = await import('@tauri-apps/api/core')
+          await invoke('reveal_path', { path: latestSaveDir })
+        } catch {
+          /* 浏览器预览模式无 Tauri，忽略 */
+        }
+      })(),
+    },
+    '打开文件夹',
+  ) as HTMLButtonElement
+  openFolderBtn.disabled = true
 
   // 主题分段
   const themeSeg = h('div', { class: 'seg' })
@@ -114,6 +101,9 @@ export function createSettings(): View {
   const tunnelTag = h('span', { class: 'tag' }, '已停止')
   const tunnelBtn = h('button', { class: 'btn small', onclick: () => void toggleTunnel() }, '启动')
   const tunnelNote = h('div', { class: 'ds' }, '')
+  // 流量入口区的 TUN 开关与「服务与权限」区的启动按钮共用同一真实逻辑，
+  // 不再是一个点了没反应的假开关。
+  const entryTunnelSw = switchEl(false, () => void toggleTunnel())
   let tunnelBusy = false
   let tunnelError = ''
 
@@ -179,6 +169,22 @@ export function createSettings(): View {
     }
   })()
   const sysProxySw = switchEl(sysProxyOn, () => void toggleSysProxy())
+  // 一次性核对系统代理真实状态：HKCU 可能被守卫/外部工具改动，localStorage
+  // 只是本工具的意图记录，冲突时以系统真实状态为准。
+  void (async () => {
+    try {
+      const mod = await import('@tauri-apps/api/core')
+      const st = await mod.invoke<{ enabled: boolean; server?: string }>('system_proxy_status')
+      sysProxyOn = st.enabled
+      sysProxySw.classList.toggle('on', st.enabled)
+      sysProxyStatus.textContent = st.enabled
+        ? `已启用 · ${st.server || `127.0.0.1:${sysProxyPort}`}（HTTP/HTTPS）`
+        : '未启用 · HTTP/HTTPS 走直连'
+      localStorage.setItem(SYS_PROXY_KEY, st.enabled ? '1' : '0')
+    } catch {
+      /* 非 Tauri 环境保留 localStorage 意图值 */
+    }
+  })()
 
   async function toggleSysProxy(): Promise<void> {
     if (sysProxyBusy) return
@@ -254,6 +260,7 @@ export function createSettings(): View {
     tunnelNote.style.color = '#ff8a8a'
   }
   const pipeTag = h('span', { class: 'tag a' }, '已连接')
+  const runningModeTag = h('span', { class: 'tag' }, '未运行')
   // 出口池健康行（P1）：每出口 busy/冷却状态，由 tunnel.status 的 egress 快照驱动
   const egressDs = h('div', { class: 'ds' }, '出口池未运行')
 
@@ -273,13 +280,7 @@ export function createSettings(): View {
       h(
         'div',
         { class: 'panel-body' },
-        slider,
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', fontFamily: 'var(--font-mono)', fontSize: '8.5px', color: 'var(--text-tertiary)', letterSpacing: '.06em' } }, thMin, thMax),
-        h(
-          'div',
-          { style: { fontSize: '11px', color: 'var(--text-secondary)', lineHeight: '1.55' } },
-          '小于阈值由浏览器原生下载；大于阈值由 HyPerNet 接管并多链路分块。',
-        ),
+        thDesc,
       ),
     ),
     h(
@@ -292,20 +293,20 @@ export function createSettings(): View {
         h(
           'div',
           { class: 'srow' },
-          h('div', null, h('div', { class: 'nm' }, '每服务器并发流'), h('div', { class: 'ds' }, '单条链路内的并行连接数')),
-          h('div', { class: 'rt' }, concurrencySeg(8, () => void 0)),
+          h('div', null, h('div', { class: 'nm' }, '每服务器并发流'), h('div', { class: 'ds' }, '引擎按链路带宽自适应窗口，无需手动指定')),
+          h('div', { class: 'rt' }, h('span', { class: 'tag' }, '自适应')),
         ),
         h(
           'div',
           { class: 'field' },
           h('div', { class: 'fl' }, '保存位置'),
-          h('div', { class: 'inp' }, h('input', { value: 'D:\\Downloads', readonly: true, 'aria-label': '保存位置' }), h('div', { class: 'rt' }, '更改')),
+          h('div', { class: 'inp' }, savePathInput, h('div', { class: 'rt' }, openFolderBtn)),
         ),
         h(
           'div',
           { class: 'srow' },
-          h('div', null, h('div', { class: 'nm' }, '完成后打开文件夹'), h('div', { class: 'ds' }, '仅对下载接管任务生效')),
-          h('div', { class: 'rt' }, switchEl(true, () => void 0)),
+          h('div', null, h('div', { class: 'nm' }, '完成后打开文件夹'), h('div', { class: 'ds' }, '由浏览器下载设置决定，工具不改此行为')),
+          h('div', { class: 'rt' }, h('span', { class: 'tag' }, '浏览器管理')),
         ),
       ),
     ),
@@ -347,20 +348,20 @@ export function createSettings(): View {
             'div',
             { style: { flex: '1' } },
             h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统级 TUN', h('span', { class: 'tag' }, 'E2')),
-            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Wintun 虚拟网卡 + 定向路由 · 需 Core 服务'),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Wintun 虚拟网卡 + 定向路由 · 需提权 Core（不是只提权界面）'),
           ),
-          h('div', { class: 'rt' }, switchEl(false, () => void 0)),
+          h('div', { class: 'rt' }, entryTunnelSw),
         ),
         h(
           'div',
-          { class: 'srow', style: { alignItems: 'flex-start', opacity: '0.7' } },
+          { class: 'srow', style: { alignItems: 'flex-start', opacity: '0.55' } },
           h(
             'div',
             { style: { flex: '1' } },
-            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, 'WFP 进程重定向', h('span', { class: 'tag' }, 'E3')),
-            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Callout 驱动 · 精确到进程 · P2 阶段评估'),
+            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, 'WFP 进程重定向', h('span', { class: 'tag' }, 'E3 · 未实装')),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Callout 驱动 · 精确到进程 · 尚未实现，当前由 TUN 全局分流覆盖'),
           ),
-          h('div', { class: 'rt' }, switchEl(false, () => void 0)),
+          h('div', { class: 'rt' }, h('span', { class: 'tag', title: '该模式尚未实现，未提供开关' }, '规划中')),
         ),
       ),
     ),
@@ -403,8 +404,8 @@ export function createSettings(): View {
         h(
           'div',
           { class: 'srow' },
-          h('div', null, h('div', { class: 'nm' }, '开机自启'), h('div', { class: 'ds' }, '最小化到托盘')),
-          h('div', { class: 'rt' }, switchEl(true, () => void 0)),
+          h('div', null, h('div', { class: 'nm' }, '开机自启'), h('div', { class: 'ds' }, '服务模式随系统启动；由安装时 --install 决定')),
+          h('div', { class: 'rt' }, runningModeTag),
         ),
       ),
     ),
@@ -430,8 +431,6 @@ export function createSettings(): View {
     { class: 'view', id: 'p5' },
     h('div', { class: 'view-scroll' }, h('div', { class: 'content' }, h('div', { class: 'settings' }, left, right))),
   )
-
-  paintThreshold()
 
   function update(s: Snapshot): void {
     // 系统代理可能被后台守卫关闭（Core 退出/代理停止），保持开关同步
@@ -469,6 +468,13 @@ export function createSettings(): View {
 
     coreTag.textContent = s.core.running ? '运行中' : '未运行'
     coreTag.className = 'tag ' + (s.core.running ? 'a' : '')
+    // 开机自启：如实反映 Core 运行模式，不提供假的开关。
+    const isService = s.core.mode === 'service'
+    runningModeTag.textContent = !s.core.running ? '未运行' : isService ? '服务模式 · 开机自启' : '控制台 · 手动启动'
+    runningModeTag.className = 'tag ' + (isService ? 'a' : '')
+    runningModeTag.title = isService
+      ? 'Core 已安装为 Windows 服务，随系统启动'
+      : 'Core 当前为控制台模式；执行 hypernet-core.exe --install 安装为服务后可开机自启'
     // 数据面状态（真实探测回填）
     const t = s.core.tunnel
     const tRunning = t?.running === true
@@ -480,6 +486,24 @@ export function createSettings(): View {
     tunnelTag.className = 'tag ' + (tRunning ? 'a' : t?.error ? 'b' : '')
     tunnelTag.title = tRunning === false && t?.error ? t.error : tunnelError
     tunnelBtn.textContent = tRunning ? '停止' : '启动'
+    // 流量入口区的 TUN 开关与数据面真实状态同步
+    entryTunnelSw.classList.toggle('on', tRunning)
+    // 保存位置：从最近一次接管任务的真实落盘路径回填
+    const latestDl = [...s.tasks]
+      .filter((t) => t.kind === 'download' && !!t.savePath && t.savePath !== 'HyPerNet 接管下载')
+      .sort((a, b) => (a.kind === 'download' && b.kind === 'download' ? b.doneBytes - a.doneBytes : 0))[0]
+    if (latestDl && latestDl.kind === 'download') {
+      const raw = latestDl.savePath
+      // Windows 路径形如 D:\Downloads\file.iso，去掉最后一段得到目录
+      const dir = raw.replace(/[\\/][^\\/]+$/, '') || raw
+      latestSaveDir = dir
+      savePathInput.value = dir
+      openFolderBtn.disabled = false
+    } else {
+      latestSaveDir = ''
+      savePathInput.value = '暂无接管任务 · 由浏览器下载目录决定'
+      openFolderBtn.disabled = true
+    }
     pipeTag.textContent = s.core.running ? '已连接' : '断开'
     pipeTag.className = 'tag ' + (s.core.running ? 'a' : '')
     // 出口池健康（真实快照回填）

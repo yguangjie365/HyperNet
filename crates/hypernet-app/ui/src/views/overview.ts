@@ -127,8 +127,8 @@ export function createOverview(): View {
   const tasksWrap = h('div', { class: 'tasks' })
   const taskMeta = h('div', { class: 'meta' })
 
-  const cardA = linkCard({ id: 'a', name: '链路 A', kind: 'NET', ifIndex: 0, ipv4: null, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
-  const cardB = linkCard({ id: 'b', name: '链路 B', kind: 'NET', ifIndex: 0, ipv4: null, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
+  const cardA = linkCard({ id: 'a', name: '链路 A', kind: 'NET', ifIndex: 0, ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
+  const cardB = linkCard({ id: 'b', name: '链路 B', kind: 'NET', ifIndex: 0, ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
   const cardsRow = h('div', { class: 'card-grid' }, cardA.el, cardB.el)
   const linkMeta = h('div', { class: 'meta' })
 
@@ -145,7 +145,7 @@ export function createOverview(): View {
     h('div', { class: 's' }, h('div', { class: 'k' }, '今日加速'), statVals.today),
     h('div', { class: 's' }, h('div', { class: 'k' }, '平均速率'), statVals.avg),
     h('div', { class: 's' }, h('div', { class: 'k' }, '峰值速率'), statVals.peak),
-    h('div', { class: 's' }, h('div', { class: 'k' }, '节省时间'), statVals.saved),
+    h('div', { class: 's' }, h('div', { class: 'k' }, '加速时长'), statVals.saved),
     h('div', { class: 's' }, h('div', { class: 'k' }, '已完成任务'), statVals.done),
   )
 
@@ -254,7 +254,9 @@ export function createOverview(): View {
     replace(statVals.avg, avg[0], h('small', null, avg[1]))
     const peak = fmtSpeed(s.peakSpeed).split(' ')
     replace(statVals.peak, peak[0], h('small', null, peak[1]))
-    const [d1, d2] = splitDuration(s.savedSeconds)
+    // 「加速时长」用真实有加速流量的累计秒数（accelSeconds），
+    // 不再显示无法核实的「节省时间」估算值。
+    const [d1, d2] = splitDuration(s.accelSeconds)
     replace(statVals.saved, d1[0], h('small', null, d1[1]), ' ', d2[0], h('small', null, d2[1]))
     statVals.done.textContent = String(s.completedTasks)
   }

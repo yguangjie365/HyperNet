@@ -72,11 +72,11 @@ function appCard(variant: 'a' | 'b', name: string, app: 'steam' | 'wegame') {
 
 
 /** 就地更新「就绪 / 未连接」标记，避免每秒重建 DOM 丢失节点引用。 */
-function paintOk(el: HTMLElement, ok: boolean): void {
+function paintOk(el: HTMLElement, ok: boolean, label?: string): void {
   const dot = el.querySelector('i')
   const txt = el.querySelector('span')
   if (dot) (dot as HTMLElement).style.background = ok ? 'var(--link-a)' : 'var(--neutral)'
-  if (txt) (txt as HTMLElement).textContent = ok ? '就绪' : '未连接'
+  if (txt) (txt as HTMLElement).textContent = label ?? (ok ? '就绪' : '未连接')
   el.style.color = ok ? 'var(--link-a-text)' : 'var(--neutral-text)'
 }
 
@@ -223,11 +223,18 @@ export function createApps(): View {
       }),
     )
 
-    // 扩展通道（当前 Mock：都已就绪）
-    edgeSt.textContent = `扩展 v1.0.2 · ${s.extensions.edge ? '已启用' : '未安装'}`
-    chromeSt.textContent = `扩展 v1.0.2 · ${s.extensions.chrome ? '已启用' : '未安装'}`
-    paintOk(edgeOk, s.extensions.edge)
-    paintOk(chromeOk, s.extensions.chrome)
+    // 扩展通道：只报告可证实的事实（Native Messaging host 是否注册）。
+    // 桌面端无法探测浏览器扩展自身是否启用，不再写死「v1.0.2 已启用」。
+    const ext = s.extensions
+    const hostState = (registered: boolean): string => {
+      if (!ext.probed) return '检测中…'
+      if (!registered) return '未注册 host'
+      return ext.originConfigured ? 'host 已注册 · 已配置扩展 ID' : 'host 已注册 · 待配置扩展 ID'
+    }
+    edgeSt.textContent = hostState(ext.edge)
+    chromeSt.textContent = hostState(ext.chrome)
+    paintOk(edgeOk, ext.probed && ext.edge, ext.probed && ext.edge ? '就绪' : '未注册')
+    paintOk(chromeOk, ext.probed && ext.chrome, ext.probed && ext.chrome ? '就绪' : '未注册')
 
     const bytes = fmtBytes(s.todayAppBytes).split(' ')
     replace(stat.bytes, bytes[0], h('small', null, bytes[1]))

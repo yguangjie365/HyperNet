@@ -132,7 +132,7 @@ export function createLinks(): View {
         'div',
         { class: 'sec-head' },
         h('div', { class: 'lbl' }, '接口明细'),
-        h('div', { class: 'meta' }, 'MTU 1500 · IPv4'),
+        h('div', { class: 'meta' }, 'IPv4 · MTU 来自系统网卡'),
       ),
       h(
         'div',
@@ -192,16 +192,19 @@ export function createLinks(): View {
     )
     distMeta.textContent = `合计 ${fmtSpeed(s.totalSpeed)}`
 
-    // 绑定验证（基于真实网卡信息推断，Core 就绪后改为读取 Core 的验证结果）
+    // 出口绑定验证：L1/L2 可由本机网卡信息证实；L3 需要对端回显服务，
+    // 当前未提供主动探测，如实标注「未验证」，绝不用推断值冒充通过。
     const first = s.links[0]
-    const pass = first ? (first.ipv4 ? 1 : 0) + (first.up ? 1 : 0) + (first.up && first.ipv4 ? 1 : 0) : 0
-    verifyMeta.textContent = pass === 3 ? '三级全通过' : `${pass}/3`
-    verifyMeta.style.color = pass === 3 ? 'var(--link-a-text)' : 'var(--accent)'
+    const bindL1 = !!first?.ipv4
+    const bindL2 = !!first?.up
+    const confirmed = Number(bindL1) + Number(bindL2)
+    verifyMeta.textContent = `本机可证实 ${confirmed}/2 · L3 需对端回显`
+    verifyMeta.style.color = confirmed === 2 ? 'var(--link-a-text)' : 'var(--accent)'
 
     const rows: [string, string, string, boolean][] = [
-      ['L1', '本地地址绑定', first?.ipv4 ?? '—', !!first?.ipv4],
-      ['L2', '路由预期', first ? `IfIndex ${first.ifIndex}` : '—', !!first?.up],
-      ['L3', '远端回显源地址', pass === 3 ? '一致' : '未验证', pass === 3],
+      ['L1', '本地地址绑定', first?.ipv4 ?? '—', bindL1],
+      ['L2', '出口路由 IfIndex', first ? `IfIndex ${first.ifIndex}` : '—', bindL2],
+      ['L3', '远端回显源地址', '未验证（无对端探测）', false],
     ]
     replace(
       vlist,
@@ -241,7 +244,7 @@ export function createLinks(): View {
           ),
           h('div', { class: 'cell-left' }, `${l.description || '—'} · #${l.ifIndex}`),
           h('div', { class: 'cell-left' }, l.ipv4 ?? '—'),
-          h('div', { class: 'cell-left' }, '1500'),
+          h('div', { class: 'cell-left' }, l.mtu > 0 ? String(l.mtu) : '—'),
           h(
             'div',
             { style: { textAlign: 'right' } },

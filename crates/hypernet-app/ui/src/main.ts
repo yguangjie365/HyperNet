@@ -9,7 +9,7 @@
 import './styles/index.css'
 import { h } from './lib/dom'
 import { app } from './lib/app'
-import { adaptersToLinks, demoLinks, type CoreStatusProbe, type RawAdapter } from './lib/datasource'
+import { adaptersToLinks, demoLinks, type BridgeStatus, type CoreStatusProbe, type RawAdapter } from './lib/datasource'
 import type { Link } from './lib/types'
 import { createTitlebar } from './components/titlebar'
 import { createSidebar } from './components/sidebar'
@@ -77,6 +77,19 @@ async function boot(): Promise<void> {
     const { invoke } = await import('@tauri-apps/api/core')
     // 1s 轮询：Core 出口吞吐为 10s 滑动窗口，秒级刷新才能观察聚合曲线的真实变化。
     app.startCorePolling(() => invoke<CoreStatusProbe>('core_probe'), 1000)
+
+    // Native Messaging 桥接注册状态：一次性探测（注册表/manifest 不会频繁变化）。
+    // 失败时保持 probed=false，UI 显示「未检测到注册」而非写死的「已启用」。
+    void invoke<BridgeStatus>('bridge_status')
+      .then((s) => app.source.applyBridgeStatus(s))
+      .catch(() => {
+        app.source.applyBridgeStatus({
+          chrome_registered: false,
+          edge_registered: false,
+          origin_configured: false,
+          manifest_path: null,
+        })
+      })
   }
 }
 
