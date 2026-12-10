@@ -13,8 +13,20 @@ use crate::state::CoreState;
 
 /// 接受连接的主循环。每连上一个客户端就新建一个实例继续等待。
 pub fn accept_loop(state: Arc<CoreState>, path: &str) {
-    // N-02：按安装用户 SID 收紧 DACL（install.sid 缺失时回退默认 IU）。
-    let sddl = pipe::installed_sddl();
+    // N-02：服务模式按安装用户 SID 收紧 DACL；升级场景缺 install.sid 时
+    // fail-closed（只留 SYSTEM/管理员），不再回退到所有交互用户可读。
+    let sddl = if state.mode == "service" {
+        if process::install_user_sid().is_none() {
+            logging::warn(
+                "服务模式缺少 install.sid：管道 DACL 已收紧为 SYSTEM/管理员，\
+                 请重新执行 --install 以恢复安装用户访问",
+            );
+        }
+        pipe::service_sddl()
+    } else {
+        // 开发/console 场景保留 IU 回退，避免破坏本地调试。
+        pipe::installed_sddl()
+    };
     loop {
         if state.is_shutting_down() {
             break;
@@ -475,7 +487,9 @@ fn dispatch(
                 return proto::Response::err(
                     req.id.clone(),
                     proto::errors::UNAUTHORIZED,
-                    "TUN 全局分流需要管理员权限：请以管理员身份运行 Core，\
+                    "TUN 全局分流需要管理员权限：必须是承载数据面的 Core 进程提权，\
+                     只把界面以管理员启动无效。请停止现有 Core 后运行 \
+                     scripts/start-tun.ps1 -Core <hypernet-core.exe 路径>，\
                      或安装为服务（--install）后由服务启动数据面",
                 );
             }

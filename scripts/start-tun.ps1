@@ -16,6 +16,32 @@ param([string]$Core = "")
 
 $ErrorActionPreference = "Stop"
 
+# PowerShell 5.1 会把 native 命令写到 stderr 的内容包装成 ErrorRecord；
+# 在 $ErrorActionPreference='Stop' 下，即使做了 2>&1 也会抛 NativeCommandError。
+# Core CLI 的诊断日志走 stderr，因此统一在这里临时降级并转成纯文本，
+# 既不误判失败，也不会把 stderr 吞掉。
+function Invoke-CoreText {
+    param([Parameter(Mandatory = $true)][string[]]$CoreArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Core @CoreArgs 2>&1 | ForEach-Object { [string]$_ } | Out-String
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Invoke-Core {
+    param([Parameter(Mandatory = $true)][string[]]$CoreArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Core @CoreArgs
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Test-Admin {
     $principal = New-Object Security.Principal.WindowsPrincipal(
         [Security.Principal.WindowsIdentity]::GetCurrent())
@@ -28,13 +54,15 @@ function Test-Admin {
 if (-not (Test-Admin)) {
     $cmd = "& '" + $PSCommandPath.Replace("'", "''") + "'"
     if ($Core -ne "") {
+        # 提权后的子进程工作目录可能是 System32，先把相对路径固定为绝对路径。
+        try { $Core = (Resolve-Path -LiteralPath $Core).Path } catch { }
         $cmd += " -Core '" + $Core.Replace("'", "''") + "'"
     }
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
     Write-Host "请求管理员权限以创建 TUN 适配器与系统路由..."
-    Start-Process -FilePath "powershell.exe" `
-        -ArgumentList @("-NoProfile", "-EncodedCommand", $encoded) -Verb RunAs -Wait
-    exit 0
+    $elevated = Start-Process -FilePath "powershell.exe" `
+        -ArgumentList @("-NoProfile", "-EncodedCommand", $encoded) -Verb RunAs -PassThru -Wait
+    exit $elevated.ExitCode
 }
 
 # 2) 定位 Core 与 tun2socks。
@@ -56,7 +84,7 @@ Write-Host "TUN   = $tun"
 # 3) 停止已有 Core（先查询活动任务，避免打断下载）。
 $existing = Get-Process -Name "hypernet-core" -ErrorAction SilentlyContinue
 if ($existing) {
-    $tasks = & $Core --download-list 2>&1 | Out-String
+    $tasks = Invoke-CoreText @('--download-list')
     $running = ([regex]::Matches($tasks, '"state":\s*"running"')).Count
     if ($running -gt 0) {
         throw "有 $running 个下载任务正在运行，请先等待完成或取消后再启动 TUN。"
@@ -70,7 +98,7 @@ if ($existing) {
 $proc = Start-Process -FilePath $Core -ArgumentList "--console" -PassThru
 Write-Host "Core 已启动 PID=$($proc.Id)，等待管道就绪..."
 for ($i = 0; $i -lt 20; $i++) {
-    $out = & $Core --ping 2>&1 | Out-String
+    $out = Invoke-CoreText @('--ping')
     if ($out -match "全部检查通过") { break }
     Start-Sleep -Milliseconds 500
 }
@@ -80,10 +108,10 @@ if ($out -notmatch "全部检查通过") {
 
 # 5) 启动 TUN（Core 会先确保内置代理，再创建适配器并配置 /1 路由）。
 Write-Host "启动 TUN 全局分流..."
-& $Core --tunnel-start
+Invoke-Core @('--tunnel-start')
 if ($LASTEXITCODE -ne 0) { throw "tunnel-start 失败（exit=$LASTEXITCODE）" }
 
 Write-Host "`n状态："
-& $Core --tunnel-status
+Invoke-Core @('--tunnel-status')
 Write-Host "`n完成。Steam / WeGame 的新连接现在应经代理分流；可在 UI「应用加速」页确认 proxied > 0。"
 Write-Host "停止：& `"$Core`" --tunnel-stop"

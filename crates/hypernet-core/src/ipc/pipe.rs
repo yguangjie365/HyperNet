@@ -109,6 +109,21 @@ pub fn installed_sddl() -> String {
     DEFAULT_SDDL.to_string()
 }
 
+/// 服务模式 DACL（N-02 升级场景）：`install.sid` 缺失时**不再回退 IU**，
+/// 只保留 SYSTEM/管理员。旧版本服务升级后若未重新执行 `--install`，
+/// 回退到 `IU` 会让同机任意交互用户读取 download.list（含 URL/路径/出口）。
+/// 宁可让界面连不上并记录告警，也不能静默放宽权限边界。
+pub fn service_sddl_with(sid: Option<&str>) -> String {
+    match sid {
+        Some(sid) => sddl_for_sid(sid),
+        None => "D:(A;;GA;;;SY)(A;;GA;;;BA)".to_string(),
+    }
+}
+
+pub fn service_sddl() -> String {
+    service_sddl_with(crate::process::install_user_sid().as_deref())
+}
+
 /// 客户端身份模拟（RAII）：`Drop` 时必定 `RevertToSelf`，
 /// 覆盖提前返回与 panic，避免线程带着客户端身份继续执行（N-01）。
 pub struct Impersonation {
@@ -443,5 +458,14 @@ mod tests {
     fn default_sddl_keeps_iu_fallback() {
         // 未安装（开发/console）场景回退默认，避免破坏本地调试。
         assert!(DEFAULT_SDDL.contains(";;;IU"));
+    }
+
+    #[test]
+    fn service_sddl_fails_closed_without_install_sid() {
+        let sddl = service_sddl_with(None);
+        assert!(sddl.contains("(A;;GA;;;SY)"));
+        assert!(sddl.contains("(A;;GA;;;BA)"));
+        assert!(!sddl.contains(";;;IU"), "服务升级缺 install.sid 时不得放宽给所有交互用户");
+        assert!(!service_sddl_with(Some("S-1-5-21-1-2-3-1001")).contains(";;;IU"));
     }
 }

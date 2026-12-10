@@ -705,3 +705,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **一键脚本**：`scripts/start-tun.ps1` 自提权 → 检查活动下载（有 running 则拒绝）→ 启动管理员 Core → `--tunnel-start` → 打印 `--tunnel-status`。
 - **文档**：新增 `Doc/TUN启用说明.md`，包含组件状态、使用步骤、回滚命令、权限与 UI 的取舍（console 提权后非管理员 UI 只能读，不能下发变更）、安全约束。
 - **状态**：tun2socks 二进制已就位（release 目录，可输出 `tun2socks-2.7.0`）；**TUN 尚未实际启动**——当前环境非管理员，需用户确认 UAC 后执行 `scripts/start-tun.ps1`。启动后应在 UI「应用加速」页看到 Steam/WeGame 的 `proxied > 0`。
+
+## v4.37 TUN 启动脚本修复 + 服务 DACL 升级 fail-closed（2026-12-10 傍晚）
+
+- **`start-tun.ps1` NativeCommandError**：管理员执行时脚本在第 59 行 `$tasks = & $Core --download-list 2>&1 | Out-String` 中断。根因是 PowerShell 5.1 会把 native 命令写入 stderr 的诊断日志包装成 `ErrorRecord`，在 `$ErrorActionPreference = "Stop"` 下即使做了 `2>&1` 也会抛终止异常。新增 `Invoke-CoreText` / `Invoke-Core` 两个包装：调用期间临时降级为 `Continue`，把输出转成纯文本，结束后恢复偏好设置；`--download-list`、`--ping`、`--tunnel-start`、`--tunnel-status` 全部改走包装。已验证 native stderr 不再抛异常且 `$LASTEXITCODE` 保留（模拟 `exit 7` 返回 7）。自提权分支改为 `-PassThru -Wait` 并回传子进程退出码，避免子脚本失败父进程仍返回 0。
+- **「只提权 UI 无效」可读性**：`tunnel.start` 的 `unauthorized` 文案改为明确指出「必须是承载数据面的 Core 进程提权，只把界面以管理员启动无效」，并给出 `scripts/start-tun.ps1 -Core <路径>` 与 `--install` 两条恢复路径；`Doc/TUN启用说明.md` 增加常见误区章节，记录 stderr 异常根因与修复。
+- **服务升级 DACL fail-closed（N-02 遗留）**：旧版本服务升级后若未重跑 `--install`，`%ProgramData%\HyPerNet\install.sid` 缺失会让管道 DACL 回退为 `IU`（所有交互用户可读 `download.list`）。服务模式现在改用 `pipe::service_sddl()`：有 SID 时只授 SYSTEM/管理员/安装用户；缺 SID 时只授 SYSTEM/管理员并写告警日志，不再静默放宽。console 模式保留原 IU 回退以免影响本地开发。新增单测 `service_sddl_fails_closed_without_install_sid`。
+- **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **150 passed / 0 failed**；PowerShell 解析器校验脚本语法通过、UTF-8 BOM 保留；release 全工作区重新构建完成，`C:\Users\BlueSky\AppData\Local\Temp\hypernet-target\release\hypernet-core.exe` 为最新二进制，`tun2socks.exe` 输出 `tun2socks-2.7.0`。
+- **仍需人工/后续**：① TUN 真正启动与 `steam.proxied > 0` 验证需用户确认 UAC 后运行 `scripts/start-tun.ps1`（当前会话非管理员，且启动 TUN 会短暂影响全机网络）；② DNS rebind 固定 IP（curl 自动跟随重定向时无法逐跳 pin，需改为 Rust 手动跟随 + `--resolve`，属较大改造，暂缓）；③ 同端口重建失败回滚、按采样速率估算的累计流量、沙箱模式第二台机器验证仍按既有文档记录为待办。
