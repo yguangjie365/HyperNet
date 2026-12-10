@@ -653,3 +653,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **问题**：`TaskState::Running` 从未被设置，任务在整个下载期间 `download.list` 都返回 `pending`；UI 恰好把 `pending` 映射为 active 才未暴露，但状态语义错误，任何依赖 `state == "running"` 的逻辑都会失效。
 - **修复**：`start_with_id` 的后台线程在调用 `run_download` 前把状态置为 `Running`。
 - **验证**：`cargo test -p hypernet-downloader` 50 passed + e2e 5 passed。
+
+### v4.33 补：真实客户端不再用模拟速率与演示基数（2026-12-10 下午）
+
+- **问题**：用户以 v4.33 实测发现总览页显示 LAN 27.8 / WLAN 13.2 / 聚合 41.0 MB/s，但 `--proxy-status` 为 `running=false`——代理根本没启动，这些数字是 UI 在 `egress` 为空时回退 `baseSpeed + 随机抖动` 的**模拟值**。顶部聚合速率正是判断"聚合是否生效"的核心指标，凭空显示会严重误导。
+- **根因**：`applyCoreStatus` 在 `proxyByLink`/`handoffByLink` 都为空时把 `liveEgress` 置回 `false`，`tick()` 随即模拟链路速率；且构造器用 12.4GB/504s/6 等演示基数填充统计。
+- **修复**：① Tauri 模式下 `egress` 为空时 `liveEgress=true` 且链路速率置 0，**绝不回退模拟**；② 构造器加 `demo = !tauri`，Tauri 模式的 `totalSpeed/avgSpeed/peakSpeed/history/todayBytes/savedSeconds/completedTasks/todayAppBytes/appConnections/rulesHit/accelSeconds` 全部从 0 开始；③ Tauri 模式不展示无数据源的 Steam/WeGame 演示卡与 ubuntu ISO 演示下载卡。
+- **效果**：代理未启动时总览页显示 0，用户能立即看出"没在加速"；启动代理并有真实流量后，链路速率/聚合/曲线才来自 Core 的 `bytes_per_sec`。
+- **验证**：`tsc --noEmit` 通过；`vite build` 通过；UI 回归 13+6+14=33 项全通过（回归脚本用 `tauri=false`，演示行为不受影响）。

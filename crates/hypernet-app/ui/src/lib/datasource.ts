@@ -386,32 +386,37 @@ class MockSource implements DataSource {
       },
     ]
 
+    // 真实客户端（Tauri）不使用任何演示基数：Core 未启动代理时聚合速率必须为 0，
+    // 否则会凭空显示 41 MB/s，让用户误以为聚合已生效。浏览器预览保留演示数据。
+    const demo = !tauri
+    if (tauri) {
+      for (const l of links) l.speed = 0
+    }
     const enabled = links.filter((l) => l.enabled && l.up)
     const total = enabled.reduce((s, l) => s + l.speed, 0)
 
     this.tauri = tauri
-    // N-13：Tauri 模式下 Core 首探成功前不显示演示下载卡，否则 Core 离线时
-    // 会出现"active 的 ubuntu ISO + 可用暂停/取消按钮"，误导用户。
-    // 浏览器预览（tauri=false）保留演示行为。
+    // N-13：Tauri 模式下 Core 首探成功前不显示演示下载卡。
     if (tauri) this.liveDownloads = true
     this.state = {
       links,
-      tasks: tauri ? [...apps] : [this.download, ...apps],
+      // 应用加速卡（Steam/WeGame）目前无 Core 数据源，真实客户端不展示演示卡。
+      tasks: tauri ? [] : [this.download, ...apps],
       rules: RULES.map((r) => ({ ...r })),
       totalSpeed: total,
-      avgSpeed: 31.4,
-      peakSpeed: 39.4,
+      avgSpeed: demo ? 31.4 : 0,
+      peakSpeed: demo ? 39.4 : 0,
       history: {
-        a: Array.from({ length: 60 }, () => 9 + Math.random() * 6),
-        total: Array.from({ length: 60 }, () => 22 + Math.random() * 10),
+        a: demo ? Array.from({ length: 60 }, () => 9 + Math.random() * 6) : new Array(60).fill(0),
+        total: demo ? Array.from({ length: 60 }, () => 22 + Math.random() * 10) : new Array(60).fill(0),
       },
-      todayBytes: 12.4 * GB,
-      savedSeconds: 504,
-      completedTasks: 6,
-      todayAppBytes: 8.6 * GB,
-      appConnections: 36,
-      rulesHit: 9,
-      accelSeconds: 8040,
+      todayBytes: demo ? 12.4 * GB : 0,
+      savedSeconds: demo ? 504 : 0,
+      completedTasks: demo ? 6 : 0,
+      todayAppBytes: demo ? 8.6 * GB : 0,
+      appConnections: demo ? 36 : 0,
+      rulesHit: demo ? 9 : 0,
+      accelSeconds: demo ? 8040 : 0,
       core: {
         running: coreAvailable,
         entry: coreAvailable ? '系统代理 127.0.0.1:7890' : '未连接',
@@ -678,6 +683,11 @@ class MockSource implements DataSource {
         const handoff = handoffByLink.get(l.id) ?? 0
         l.speed = clamp(proxy + handoff, 0, 1000)
       }
+    } else if (this.tauri) {
+      // 真实客户端：Core 在线但代理/数据面未启动（egress 为空）时，绝不回退
+      // 模拟速率——否则会凭空显示 41 MB/s 的"聚合吞吐"，让用户误以为已生效。
+      this.liveEgress = true
+      for (const l of this.state.links) l.speed = 0
     } else {
       this.liveEgress = false
     }
