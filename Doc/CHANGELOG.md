@@ -421,3 +421,17 @@ P1 剩余核心项一次做完，单测 20→28：
 - **遗留**：出口绑定（EgressBinder）未接，Range 请求为直连，多网卡聚合暂不生效；生产模式 Core 服务的 Bridge 授信（`HYPERNET_TRUSTED_CLIENT_DIRS` 或同目录部署）留 P3。
 - **实机补充验证（840fb0f）**：浏览器路径 `CREATED→HEAD→DECIDE→CANCEL→BRIDGE 已发送` 全通；`takeOver` 不带 targetDir 场景实机 `accepted`，Core 真实受理 python.org 任务并分块写盘（.part 达 11030264 字节）。发现两点加固：① Core download.start 失败路径补日志（此前 3 请求 0ms 结束无法定位）；② Bridge downloads_dir 按 USERPROFILE→LOCALAPPDATA 兜底，取不到显式拒绝而非注入空目录；③ curl stderr 全量入错误信息（code=000 时可见真实网络原因）+ HEAD 重试一次。python.org 直连单流较慢（约 5 分钟量级），属网络环境限制，正是出口绑定聚合的后续价值点。
 - git 提交：784b201 / 91fb7b4 / afbb089 / 3f2c882 / 94d185a / 43271c7 / 66558bf / f6a0a7f / 6c3a1f2 / 840fb0f。
+
+## v4.17 出口绑定聚合 + 进度展示 + 授信机制（2026-12-10 上午）
+
+> 实测驱动：昨晚 python.org 直连两次 Connection was reset（curl 56，stderr 诊断首次提供准确归因），印证出口绑定既为聚合也为稳定性。
+
+- **绑定语义实测**（单网卡条件下的三态验证）：curl `--interface <源IP>` 在 Windows 生效——绑定 LAN 192.168.1.2 成功且 `%{local_ip}` 证实源地址；绑定不存在 IP 立即失败（curl 45）；Hyper-V 虚拟交换机不通外网。多网卡聚合吞吐留待 WLAN 在线后实机验证。
+- **出口绑定接入**（746bf0d）：`DownloadRequest.egress`（源 IP 列表）；分块按块索引轮转绑定（块粒度天然切换出口）；`pick_egress` 纯函数单测锁定轮转语义；单流绑定首出口 + 绑定失败（curl 45）两级降级直连；Core `download.start` 从 `EgressPool` 取**健康出口**（排除冷却退避）传入，代理未运行回退直连。
+- **本地夹具出口 E2E**（8c30d71）：绑定 127.0.0.1 源访问回环夹具，内容逐字节一致——无外网验证绑定传导。
+- **扩展进度展示**（cadd6ad）：takeOver 成功记录 `activeTask`（taskId/filename）；选项页每 2s 发 `queryStatus` → 渲染 `progress`（downloaded/total/百分比/speed）与 `completed/failed`；completed/failed 自动清除活动任务。
+- **授信机制**（fad0f7e）：`bridge_deploy_status` 纯函数；`--install` 输出 Bridge 同目录部署校验与修复指引（同目录=授信，决策 A）；`--status` 透出 `BRIDGE_TRUST` 行。生产部署细节留 P3 安装包。
+- **测试卫生**（dfff735）：Bridge 集成测试在 Core 不可用时优雅跳过，不再阻塞离线 CI。
+- `cargo test --workspace` 全绿 / 零警告 / tsc 通过。
+- **待实机**：WLAN 在线后验证多网卡聚合吞吐（预计 LAN+WLAN 并行 Range 分块）。
+- git 提交：746bf0d / c3ed4f3 / 8c30d71 / dfff735 / cadd6ad / fad0f7e。
