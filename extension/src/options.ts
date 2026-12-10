@@ -1,6 +1,14 @@
 /** 选项页：阈值/开关配置、host 权限引导、调试信息。 */
 
-import { clearDiagnostics, diag, loadSettings, type DiagnosticEntry } from "./shared.js";
+import {
+  clearDiagnostics,
+  diag,
+  loadSettings,
+  Msg,
+  NATIVE_HOST,
+  type ActiveTask,
+  type DiagnosticEntry,
+} from "./shared.js";
 
 /** host 权限须在有用户手势的上下文中申请（MV3 硬约束）。 */
 const HOST_ORIGINS = ["http://*/*", "https://*/*"];
@@ -12,6 +20,7 @@ const statusEl = document.getElementById("status") as HTMLParagraphElement;
 const permEl = document.getElementById("perm") as HTMLParagraphElement;
 const extIdEl = document.getElementById("ext-id") as HTMLElement;
 const diagView = document.getElementById("diag-view") as HTMLPreElement;
+const taskView = document.getElementById("task-view") as HTMLDivElement;
 
 function bytesToMiB(bytes: number): number {
   return Math.round(bytes / (1024 * 1024));
@@ -82,3 +91,81 @@ document.getElementById("diag-clear")?.addEventListener("click", () => {
     statusEl.textContent = "诊断日志已清空";
   });
 });
+
+// ---------------------------------------------------------------------------
+// 下载进度：轮询 queryStatus（经 Native Messaging 短连接 → Bridge → Core）。
+// ---------------------------------------------------------------------------
+
+interface StatusReply {
+  type?: string;
+  taskId?: string;
+  downloaded?: number;
+  total?: number | null;
+  speed?: number;
+  path?: string | null;
+  reason?: string;
+  code?: string;
+}
+
+function fmtBytes(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+function queryBridge(message: Record<string, unknown>): Promise<StatusReply> {
+  return new Promise((resolve, reject) => {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    let settled = false;
+    port.onMessage.addListener((reply) => {
+      if (settled) return;
+      settled = true;
+      port.disconnect();
+      resolve(reply as StatusReply);
+    });
+    port.onDisconnect.addListener(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(chrome.runtime.lastError?.message ?? "native host disconnected"));
+    });
+    port.postMessage(message);
+  });
+}
+
+async function pollTask(): Promise<void> {
+  const values = await chrome.storage.local.get(["activeTask"]);
+  const task = values["activeTask"] as ActiveTask | undefined;
+  if (!task) {
+    taskView.textContent = "（无活动任务）";
+    return;
+  }
+
+  try {
+    const reply = await queryBridge({ type: Msg.QueryStatus, taskId: task.taskId });
+    if (reply.type === Msg.Progress) {
+      const done = reply.downloaded ?? 0;
+      const total = reply.total ?? 0;
+      const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+      const speed = reply.speed ?? 0;
+      taskView.textContent =
+        `${task.filename}\n` +
+        `${fmtBytes(done)} / ${fmtBytes(total)}（${pct}%）  ${fmtBytes(speed)}/s\n` +
+        `task=${task.taskId}`;
+    } else if (reply.type === Msg.Completed) {
+      taskView.textContent = `已完成：${reply.path ?? task.filename}`;
+      await chrome.storage.local.remove(["activeTask"]);
+    } else if (reply.type === Msg.Failed) {
+      taskView.textContent = `失败：${reply.reason ?? "未知原因"}`;
+      await chrome.storage.local.remove(["activeTask"]);
+    } else {
+      taskView.textContent = `任务 ${task.taskId} 状态未知（${reply.type ?? "?"}）`;
+    }
+  } catch (error) {
+    taskView.textContent = `查询失败（Core 未运行？）：${String(error)}`;
+  }
+}
+
+void (async () => {
+  await pollTask();
+  setInterval(() => void pollTask(), 2000);
+})();

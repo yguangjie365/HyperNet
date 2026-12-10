@@ -69,6 +69,14 @@ export interface DiagnosticEntry {
   detail: string;
 }
 
+/** 当前活动下载任务（takeOver 成功后记录，完成/失败后清除）。 */
+export interface ActiveTask {
+  taskId: string;
+  filename: string;
+  url: string;
+  startedAt: string;
+}
+
 const DIAG_KEY = "diagnostics";
 const DIAG_LIMIT = 100;
 

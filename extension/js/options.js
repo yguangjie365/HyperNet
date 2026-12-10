@@ -1,5 +1,5 @@
 /** 选项页：阈值/开关配置、host 权限引导、调试信息。 */
-import { clearDiagnostics, diag, loadSettings } from "./shared.js";
+import { clearDiagnostics, diag, loadSettings, Msg, NATIVE_HOST, } from "./shared.js";
 /** host 权限须在有用户手势的上下文中申请（MV3 硬约束）。 */
 const HOST_ORIGINS = ["http://*/*", "https://*/*"];
 const FLAGS_URL = "chrome://flags/#parallel-downloading";
@@ -9,6 +9,7 @@ const statusEl = document.getElementById("status");
 const permEl = document.getElementById("perm");
 const extIdEl = document.getElementById("ext-id");
 const diagView = document.getElementById("diag-view");
+const taskView = document.getElementById("task-view");
 function bytesToMiB(bytes) {
     return Math.round(bytes / (1024 * 1024));
 }
@@ -68,3 +69,69 @@ document.getElementById("diag-clear")?.addEventListener("click", () => {
         statusEl.textContent = "诊断日志已清空";
     });
 });
+function fmtBytes(n) {
+    if (n >= 1024 * 1024)
+        return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024)
+        return `${(n / 1024).toFixed(0)} KB`;
+    return `${n} B`;
+}
+function queryBridge(message) {
+    return new Promise((resolve, reject) => {
+        const port = chrome.runtime.connectNative(NATIVE_HOST);
+        let settled = false;
+        port.onMessage.addListener((reply) => {
+            if (settled)
+                return;
+            settled = true;
+            port.disconnect();
+            resolve(reply);
+        });
+        port.onDisconnect.addListener(() => {
+            if (settled)
+                return;
+            settled = true;
+            reject(new Error(chrome.runtime.lastError?.message ?? "native host disconnected"));
+        });
+        port.postMessage(message);
+    });
+}
+async function pollTask() {
+    const values = await chrome.storage.local.get(["activeTask"]);
+    const task = values["activeTask"];
+    if (!task) {
+        taskView.textContent = "（无活动任务）";
+        return;
+    }
+    try {
+        const reply = await queryBridge({ type: Msg.QueryStatus, taskId: task.taskId });
+        if (reply.type === Msg.Progress) {
+            const done = reply.downloaded ?? 0;
+            const total = reply.total ?? 0;
+            const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+            const speed = reply.speed ?? 0;
+            taskView.textContent =
+                `${task.filename}\n` +
+                    `${fmtBytes(done)} / ${fmtBytes(total)}（${pct}%）  ${fmtBytes(speed)}/s\n` +
+                    `task=${task.taskId}`;
+        }
+        else if (reply.type === Msg.Completed) {
+            taskView.textContent = `已完成：${reply.path ?? task.filename}`;
+            await chrome.storage.local.remove(["activeTask"]);
+        }
+        else if (reply.type === Msg.Failed) {
+            taskView.textContent = `失败：${reply.reason ?? "未知原因"}`;
+            await chrome.storage.local.remove(["activeTask"]);
+        }
+        else {
+            taskView.textContent = `任务 ${task.taskId} 状态未知（${reply.type ?? "?"}）`;
+        }
+    }
+    catch (error) {
+        taskView.textContent = `查询失败（Core 未运行？）：${String(error)}`;
+    }
+}
+void (async () => {
+    await pollTask();
+    setInterval(() => void pollTask(), 2000);
+})();

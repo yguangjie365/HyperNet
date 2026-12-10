@@ -57,12 +57,12 @@ function sendToBridge(message) {
     return new Promise((resolve, reject) => {
         const port = chrome.runtime.connectNative(NATIVE_HOST);
         let settled = false;
-        port.onMessage.addListener(() => {
+        port.onMessage.addListener((reply) => {
             if (settled)
                 return;
             settled = true;
             port.disconnect();
-            resolve();
+            resolve(reply);
         });
         port.onDisconnect.addListener(() => {
             if (settled)
@@ -101,7 +101,7 @@ async function decide(downloadId, totalBytes) {
         return;
     }
     try {
-        await sendToBridge({
+        const reply = await sendToBridge({
             type: Msg.TakeOver,
             url: item.url,
             filename: item.filename,
@@ -109,7 +109,22 @@ async function decide(downloadId, totalBytes) {
             totalBytes,
             // headers/cookies 需额外授权，骨架阶段不采集；由后续步骤按信任边界补齐。
         });
-        await diag("BRIDGE", `id=${downloadId} takeOver 已发送`);
+        if (reply["type"] === Msg.Accepted && typeof reply["taskId"] === "string") {
+            const task = {
+                taskId: reply["taskId"],
+                filename: item.filename,
+                url: item.url,
+                startedAt: new Date().toISOString(),
+            };
+            await chrome.storage.local.set({ activeTask: task });
+            await diag("BRIDGE", `id=${downloadId} 接管成功 task=${task.taskId}`);
+        }
+        else if (reply["type"] === Msg.Rejected) {
+            await diag("BRIDGE", `id=${downloadId} 被拒绝：${String(reply["reason"] ?? "未知原因")}`);
+        }
+        else {
+            await diag("BRIDGE", `id=${downloadId} takeOver 已发送`);
+        }
     }
     catch (error) {
         await diag("BRIDGE", `id=${downloadId} 发送失败：${String(error)}`);
