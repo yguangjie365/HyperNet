@@ -447,3 +447,16 @@ P1 剩余核心项一次做完，单测 20→28：
 - 实机日志证据：`下载任务出口绑定: ["192.168.1.2", "10.44.148.209"]`、`state=Completed bytes=283125176/283125176`，`.part` 原子重命名正常。
 - 已知小瑕疵：meta 旁车文件名双重后缀（`.hypernet.hypernet.meta.json`，`with_extension` 语义误用），不影响功能，待修。
 - git 提交：ca992d8。
+
+## v4.17.2 NVIDIA CDN 反爬破译 + 诊断增强（2026-12-10 上午续）
+
+> 用户浏览器实测 NVIDIA app 下载（184MB）触发一系列真实世界问题，逐一破译。
+
+- **NVIDIA cn CDN 反爬**：HEAD 200 但 GET/Range GET 403（Zen/6.1）。对比实验定位——校验 **Referer**（带 `Referer: https://www.nvidia.cn/` 即 206）+ 拒绝 curl 默认 UA。修复（fc7eace）：引擎统一带浏览器 UA 常量；协议 `DownloadProbeParams/DownloadStartParams` 增加 `referrer`（serde default，向后兼容）；扩展下载项的 `referrer` 经 Bridge 原样透传 → Core → 引擎以 `-e` 附加。**端到端验证：NVIDIA 184MB 受理后 8 秒 Completed**。
+- **Bridge 诊断日志增强**：`bridge.log` 每次 recv 记录 `url/filename/targetDir` 实际值、sent 记录 `reason`——用户侧一次重试即可定位参数问题。
+- **批量并发场景暴露的三个边界**（用户浏览器一次重试触发 7 个任务同秒受理）：
+  1. 同站点多任务并发分块触发 CDN 403（dl-4/5）——单任务独占时正常（dl-7 修复前也 403，是 UA 问题；但 7×16 连接的瞬时压力仍值得防御）；
+  2. **同名并发互踩实锤**：dl-1/dl-2 与 dl-0 下载同一 Everything 文件，dl-0 重命名后 dl-1/2 的 .part 消失 → "原子重命名失败 os error 2"（文件本身无损）——同名编号策略（§3.4）优先级上调；
+  3. 扩展诊断日志"被拒绝"能显示具体 reason（进度展示版本的收益）。
+- **待定位**：浏览器侧两次 NVIDIA takeOver 的 `target_dir/filename 为空`（bash 环境无法复现，同 URL 在 02:08:09 又成功受理）——新版 bridge 日志已就位，等用户下一次重试的 `recv` 记录即可定案。
+- git 提交：fc7eace。
