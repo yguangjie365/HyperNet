@@ -865,11 +865,12 @@ export function adaptersToLinks(adapters: RawAdapter[]): Link[] {
   const isUp = (a: RawAdapter) => a.oper_status === 1
   const isLoopback = (a: RawAdapter) =>
     /loopback|回环/i.test(a.name) || (a.if_type === 24 && !a.ipv4)
-  /** 虚拟网卡（Hyper-V / VMware / VirtualBox / TAP / Wintun）不作为聚合链路：
-   *  它们的"带宽"是宿主机内存，参与调度没有意义，还会抢占真实链路的位置。 */
+  /** 虚拟网卡不作为聚合链路：Hyper-V / VMware / TAP / Wintun 的"带宽"是宿主机内存；
+   *  HyPerNet 自身创建的 tun2socks Tunnel 也是虚拟适配器——它是聚合后的入口，
+   *  真实流量仍走 LAN/WLAN 物理网卡，不能把它当成一条出口链路展示。 */
   const isVirtual = (a: RawAdapter) =>
     a.looks_virtual ||
-    /hyper-?v|vethernet|vmware|virtualbox|virtual adapter|tap-|wintun|npcap|loopback|bluetooth|蓝牙/i.test(
+    /hyper-?v|hypernet|vethernet|vmware|virtualbox|virtual adapter|tap-|wintun|tun2socks|tunnel|npcap|loopback|bluetooth|蓝牙/i.test(
       `${a.name} ${a.description}`,
     )
 

@@ -725,3 +725,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **产物替换不中断 TUN**：当前 Core/App 正在运行导致 exe 被占用，改为独立 `CARGO_TARGET_DIR=hypernet-target-next` 构建，再用「重命名运行中 exe + 复制新文件」方式替换 release 目录的 `hypernet-core.exe` / `hypernet-app.exe`（SHA256 校验一致），不打断当前 TUN 会话。新代码在**下次启动进程**时生效。
 - **验证**：`cargo test --workspace` **150 passed / 0 failed**（新增 `connection_is_proxied_covers_proxy_and_tun`）；`tsc --noEmit && vite build` 通过；新前端包确认包含 `proxied_bytes`/`TUN 加速` 分支。
 - **仍需用户操作**：关闭并重新打开 HyPerNet 界面以加载新前端；要让 TUN 感知统计生效，需重跑 `scripts/start-tun.ps1 -Core "<release>\hypernet-core.exe"`（UAC）重启提权 Core。重启前当前 Core 仍是旧代码，TUN 下 Steam 仍会显示「直连」。
+
+## v4.39 虚拟 TUN 网卡不再当作聚合链路（2026-12-10 傍晚）
+
+- **用户反馈**：TUN 生效后总览拓扑与链路卡片仍显示 `HyperNet 0.0 MB/s`（`tun2socks Tunnel #2`，IfIndex 53），而真实流量在 LAN/WLAN 物理网卡上。HyPerNet 是**聚合后的虚拟入口**，不是独立出口链路；把它当成链路会误导用户以为有一条 0 速率的链路。
+- **修复**：`adaptersToLinks()` 的虚拟网卡过滤名单加入 `hypernet`、`tun2socks`、`tunnel`（原有的 `wintun`、`tap-`、`hyper-v` 等保留）。该过滤同时作用于启动枚举与每 5 秒重枚举，所有视图（总览拓扑/链路卡/链路详情/接口明细）统一只展示物理网卡。
+- **顺带清理两处演示残留**：总览活跃任务的应用进度条原先写死 `72%`，现按该应用的真实连接数占全部应用连接数的比例计算；TUN 下应用自身没有逐进程速率时，总览任务行与应用加速页「平均速率」显示 `—` 而不是 `0.0 MB/s`，与卡片的「TUN 加速」状态保持一致。
+- **产物**：`npm run build` 生成 `index-D9RJ44xX.js`（确认 `72%` 已移除、虚拟网卡过滤已包含），`cargo build --release -p hypernet-app` 重建客户端；通过重命名运行中 exe 的方式替换 release 目录的 `hypernet-app.exe`，不打断当前 TUN 会话。Core 本轮无改动。
+- **验证**：`tsc --noEmit && vite build` 通过；SHA256 校验替换前后一致。用户只需关闭并重新打开界面即可看到新链路列表，无需重跑 TUN 脚本。

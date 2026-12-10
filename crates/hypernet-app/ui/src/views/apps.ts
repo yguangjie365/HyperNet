@@ -233,8 +233,14 @@ export function createApps(): View {
     replace(stat.bytes, bytes[0], h('small', null, bytes[1]))
     stat.conn.textContent = String(s.appConnections)
     const appSpeed = s.tasks.reduce((n, t) => n + (t.kind === 'app' && t.running ? t.speed : 0), 0)
-    const avg = fmtSpeed(appSpeed).split(' ')
-    replace(stat.avg, avg[0], h('small', null, avg[1]))
+    if (appSpeed <= 0 && s.rulesHit > 0) {
+      // TUN 加速流量记在 tun2socks 名下，应用名下无逐进程速率；
+      // 命中规则>0 却显示 0.0 MB/s 会误导，改为"—"。
+      replace(stat.avg, '—')
+    } else {
+      const avg = fmtSpeed(appSpeed).split(' ')
+      replace(stat.avg, avg[0], h('small', null, avg[1]))
+    }
     stat.hit.textContent = String(s.rulesHit)
     const [d1, d2] = splitDuration(s.accelSeconds)
     replace(stat.dur, d1[0], h('small', null, d1[1]), ' ', d2[0], h('small', null, d2[1]))

@@ -51,7 +51,7 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void } {
   return { el, update }
 }
 
-function taskRow(t: Task): HTMLElement {
+function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
   if (t.kind === 'download') {
     const ratio = pct(t.doneBytes, t.totalBytes)
     const isDone = t.status === 'complete'
@@ -103,8 +103,14 @@ function taskRow(t: Task): HTMLElement {
       h('div', { class: 'sub' }, `${t.connections} 条连接 · 规则 ${t.exe} · 出口轮询`),
     ),
     h('div', { class: 'val', style: { textAlign: 'left' } }, `${t.connections} 流`),
-    h('div', null, h('div', { class: 'bar b' }, h('i', { style: { width: '72%' } }))),
-    h('div', { class: 'val' }, fmtSpeed(t.speed)),
+    h('div', null, h('div', { class: 'bar b' }, h('i', { style: { width: `${Math.round(share * 100)}%` } }))),
+    h(
+      'div',
+      { class: 'val' },
+      // TUN 下逐进程速率记在 tun2socks 名下，应用自身为 0；
+      // 已判定加速中却显示 0 MB/s 会自相矛盾，宁可显示 "—"。
+      t.rules > 0 && t.speed <= 0 && tunnelRunning ? '—' : fmtSpeed(t.speed),
+    ),
   )
   return row
 }
@@ -207,7 +213,21 @@ export function createOverview(): View {
     // 应用卡只在真正运行时进入"活跃任务"列表，否则总览会被未启动的
     // Steam/WeGame 占位行填满（它们的真实数据在"应用加速"页）。
     const visible = s.tasks.filter((t) => t.kind !== 'app' || t.running)
-    replace(tasksWrap, ...visible.map(taskRow))
+    const appConns = visible.reduce(
+      (n, t) => n + (t.kind === 'app' ? t.connections : 0),
+      0,
+    )
+    const tunnelRunning = s.core.tunnel?.running === true
+    replace(
+      tasksWrap,
+      ...visible.map((t) =>
+        taskRow(
+          t,
+          t.kind === 'app' && appConns > 0 ? t.connections / appConns : 0,
+          tunnelRunning,
+        ),
+      ),
+    )
     const dl = visible.filter((t) => t.kind === 'download').length
     const app = visible.filter((t) => t.kind === 'app').length
     taskMeta.textContent = `${visible.length} 项 · ${dl} 下载 / ${app} 应用`
