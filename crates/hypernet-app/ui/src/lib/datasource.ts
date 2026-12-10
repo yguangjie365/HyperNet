@@ -558,8 +558,15 @@ class MockSource implements DataSource {
     }
     s.appConnections = s.tasks.reduce((n, t) => n + (t.kind === 'app' ? t.connections : 0), 0)
 
-    s.todayBytes += s.totalSpeed * MB
-    s.accelSeconds += 1
+    if (this.tauri) {
+      // 真实客户端不能把「界面开着的时间」当成加速时长，也不能把瞬时速率
+      // 逐秒累加当成流量：这两项必须由 Core 的真实累计数据回填（见下方
+      // applyCoreStatus）。只在确有加速流量的秒数累加有效时长。
+      if (s.totalSpeed > 0) s.accelSeconds += 1
+    } else {
+      s.todayBytes += s.totalSpeed * MB
+      s.accelSeconds += 1
+    }
     if (s.totalSpeed > s.peakSpeed) s.peakSpeed = s.totalSpeed
 
     for (const fn of this.listeners) fn(s)
@@ -768,6 +775,10 @@ class MockSource implements DataSource {
         0,
       )
     }
+    // 「今日加速」= 真实接管下载字节 + 代理侧累计的经代理字节（Core 启动至今）。
+    // 早期实现在这里累加瞬时速率，界面开着不动也会涨到"1.4GB"，不是真实数据。
+    this.state.todayBytes =
+      realTasks.reduce((n, t) => n + (t.downloaded ?? 0), 0) + this.state.todayAppBytes
     // 数据面状态（真实值，来自 Core 的 TunnelManager）
     c.tunnel = probe.tunnel ?? null
     if (probe.running && probe.status) {

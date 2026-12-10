@@ -38,7 +38,7 @@ function appCard(variant: 'a' | 'b', name: string, app: 'steam' | 'wegame') {
     ),
   )
 
-  function update(t: AppTask | undefined): void {
+  function update(t: AppTask | undefined, tunnelRunning: boolean): void {
     if (!t || !t.running) {
       exe.textContent = t ? `${t.exe} · 未运行` : '未运行'
       conn.textContent = '0'
@@ -48,13 +48,22 @@ function appCard(variant: 'a' | 'b', name: string, app: 'steam' | 'wegame') {
       return
     }
     el.style.opacity = '1'
-    // 连接数真实，但要区分是否真的走了代理：Steam/WeGame 自带网络栈，
-    // 不读系统代理时会显示「直连」——这是如实状态，不是故障。
+    // 连接数真实，但要区分是否真的走了加速通路：
+    // - 系统代理模式：进程连接对端为 127.0.0.1:proxy_port；
+    // - TUN 模式：进程连接绑定 TUN 地址，字节记在 tun2socks 名下，
+    //   应用自身 bytes_per_sec 为 0，不能据此判定"未加速"。
     const proxied = t.rules > 0
-    exe.textContent = `${t.exe} · 已运行${proxied ? '' : '（直连）'}`
+    const mode = proxied ? (tunnelRunning ? '（TUN 加速）' : '') : '（直连）'
+    exe.textContent = `${t.exe} · 已运行${mode}`
     conn.textContent = String(t.connections)
-    const sp = splitSpeed(proxied ? t.speed : 0)
-    replace(speed, sp.v, h('small', null, sp.u))
+    if (proxied && t.speed <= 0) {
+      // TUN 下代理按 tun2socks PID 记账，应用名下无逐进程速率，宁可显示"—"
+      // 也不显示 0，避免与"已加速"状态自相矛盾。
+      replace(speed, '—')
+    } else {
+      const sp = splitSpeed(proxied ? t.speed : 0)
+      replace(speed, sp.v, h('small', null, sp.u))
+    }
     rules.textContent = String(t.rules)
   }
 
@@ -182,8 +191,9 @@ export function createApps(): View {
   function update(s: Snapshot): void {
     const steam = s.tasks.find((t) => t.kind === 'app' && t.app === 'steam') as AppTask | undefined
     const wegame = s.tasks.find((t) => t.kind === 'app' && t.app === 'wegame') as AppTask | undefined
-    steamCard.update(steam)
-    wegameCard.update(wegame)
+    const tunnelRunning = s.core.tunnel?.running === true
+    steamCard.update(steam, tunnelRunning)
+    wegameCard.update(wegame, tunnelRunning)
 
     replace(
       ruleBody,

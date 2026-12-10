@@ -2,9 +2,14 @@
 //!
 //! 口径说明（很重要，UI 文案与此一致）：
 //! - `connections`：系统 TCP 连接表里该进程 ESTABLISHED 连接数（含直连）。
-//! - `proxied`：其中**对端是 127.0.0.1:proxy_port** 的连接数，即真的走了本代理。
-//! - `proxied_bytes` / `bytes_per_sec`：本代理按客户端 PID 累计的转发字节，
-//!   只有加速流量在用户态可见；直连流量系统不提供用户态计数（需 WFP/ETW）。
+//! - `proxied`：其中真的走了加速通路的连接数，包含两种情况：
+//!   1. 系统代理模式：对端是 `127.0.0.1:proxy_port`；
+//!   2. TUN 全局分流：本地地址是 TUN 适配器地址（如 10.99.0.1），
+//!      数据包由 tun2socks 接管后送入本代理。
+//! - `proxied_bytes` / `bytes_per_sec`：本代理按客户端 PID 累计的转发字节。
+//!   TUN 模式下代理看到的直接客户端是 tun2socks，因此字节记在 tun2socks
+//!   名下；应用进程名下的 `proxied` 连接数才是判定「是否被加速」的依据。
+//!   直连流量系统不提供用户态计数（需 WFP/ETW）。
 //!
 //! 因此「连接数 > 0 且 proxied == 0」是**可判定**的结论：该进程在直连，
 //! 没有被加速。这正是 Steam/WeGame 这类自带网络栈程序的真实状态。
@@ -18,6 +23,8 @@ use hypernet_protocol as proto;
 #[derive(Debug, Clone, Copy)]
 pub struct Conn {
     pub pid: u32,
+    /// 本地地址：TUN 分流时应用侧连接会绑定到 TUN 适配器地址。
+    pub local_ip: Ipv4Addr,
     pub remote_ip: Ipv4Addr,
     pub remote_port: u16,
 }
@@ -113,10 +120,12 @@ mod win {
                 continue;
             }
             // MIB 里的地址是小端存放的 IPv4 网络序整数；端口在低 16 位网络序。
+            let local_ip = Ipv4Addr::from(u32::from_be(row.local_addr));
             let remote_ip = Ipv4Addr::from(u32::from_be(row.remote_addr));
             let remote_port = u16::from_be((row.remote_port & 0xFFFF) as u16);
             out.push(Conn {
                 pid: row.owning_pid,
+                local_ip,
                 remote_ip,
                 remote_port,
             });
@@ -133,21 +142,36 @@ mod win {
     }
 }
 
-/// 按 PID 聚合连接（区分是否经代理）。
+/// 单条连接是否走了加速通路（系统代理或 TUN）。
+fn connection_is_proxied(
+    c: &Conn,
+    proxy_port: u16,
+    proxy_running: bool,
+    tun_ip: Option<Ipv4Addr>,
+) -> bool {
+    let via_proxy = proxy_running
+        && proxy_port != 0
+        && c.remote_port == proxy_port
+        && c.remote_ip.is_loopback();
+    let via_tun = tun_ip.map(|ip| c.local_ip == ip).unwrap_or(false);
+    via_proxy || via_tun
+}
+
+/// 按 PID 聚合连接（区分是否经代理/TUN）。
 ///
-/// `proxy_port` 为 0 或代理未运行时，`proxied` 恒为 0——那时任何「经代理」
-/// 判断都不成立，UI 应显示直连。
-pub fn aggregate(proxy_port: u16, proxy_running: bool) -> Vec<AppAgg> {
+/// `proxy_port` 为 0 或代理未运行时，系统代理通路不成立；但 TUN 分流仍可能
+/// 生效（tun2socks 把包送入代理），因此 TUN 判定独立进行。
+pub fn aggregate(
+    proxy_port: u16,
+    proxy_running: bool,
+    tun_ip: Option<Ipv4Addr>,
+) -> Vec<AppAgg> {
     let conns = win::established();
     let mut by_pid: HashMap<u32, (usize, usize)> = HashMap::new();
     for c in conns {
         let e = by_pid.entry(c.pid).or_insert((0, 0));
         e.0 += 1;
-        if proxy_running
-            && proxy_port != 0
-            && c.remote_port == proxy_port
-            && c.remote_ip.is_loopback()
-        {
+        if connection_is_proxied(&c, proxy_port, proxy_running, tun_ip) {
             e.1 += 1;
         }
     }
@@ -207,7 +231,13 @@ pub fn build_result(
     totals: &HashMap<u32, u64>,
     rates: &HashMap<u32, u64>,
 ) -> proto::AppStatsResult {
-    let mut aggs = aggregate(proxy_port, proxy_running);
+    // TUN 地址来自配置：应用侧流量绑定到该地址即视为经加速通路。
+    // 与代理是否运行无关——tun2socks 会负责把包送入代理。
+    let tun_ip = hypernet_config::EngineConfig::load()
+        .tun_ip
+        .parse::<Ipv4Addr>()
+        .ok();
+    let mut aggs = aggregate(proxy_port, proxy_running, tun_ip);
     let mut seen: std::collections::HashSet<u32> = aggs.iter().map(|a| a.pid).collect();
 
     // 代理侧记过账、但连接已关闭的进程也保留一行（连接数 0，字节仍在）。
@@ -254,10 +284,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connection_is_proxied_covers_proxy_and_tun() {
+        let base = Conn {
+            pid: 1,
+            local_ip: Ipv4Addr::new(192, 168, 1, 2),
+            remote_ip: Ipv4Addr::new(103, 28, 54, 101),
+            remote_port: 443,
+        };
+        assert!(!connection_is_proxied(&base, 8080, true, None));
+
+        let via_proxy = Conn {
+            local_ip: Ipv4Addr::LOCALHOST,
+            remote_ip: Ipv4Addr::LOCALHOST,
+            remote_port: 8080,
+            ..base
+        };
+        assert!(connection_is_proxied(&via_proxy, 8080, true, None));
+        assert!(!connection_is_proxied(&via_proxy, 8080, false, None));
+
+        let via_tun = Conn {
+            local_ip: Ipv4Addr::new(10, 99, 0, 1),
+            ..base
+        };
+        assert!(connection_is_proxied(
+            &via_tun,
+            8080,
+            false,
+            Some(Ipv4Addr::new(10, 99, 0, 1))
+        ));
+        assert!(!connection_is_proxied(&via_tun, 8080, false, None));
+    }
+
+    #[test]
     fn aggregate_marks_loopback_proxy_connections() {
         // 直接验证聚合逻辑：用当前进程的真实连接表（至少本测试的回环连接
         // 可能存在），只断言不 panic 且字段自洽。
-        let aggs = aggregate(8080, true);
+        let aggs = aggregate(8080, true, Some(Ipv4Addr::new(10, 99, 0, 1)));
         for a in &aggs {
             assert!(a.connections >= a.proxied, "proxied 不应超过总连接数");
         }

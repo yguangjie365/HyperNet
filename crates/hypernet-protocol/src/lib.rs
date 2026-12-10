@@ -528,7 +528,8 @@ pub struct AppStatEntry {
     pub exe: String,
     /// 该进程当前 TCP 连接数（ESTABLISHED）。
     pub connections: usize,
-    /// 其中经由系统代理（127.0.0.1:proxy_port）的连接数。
+    /// 其中真的走了加速通路的连接数：系统代理（127.0.0.1:proxy_port）
+    /// 或 TUN 全局分流（本地地址为 TUN 适配器地址）。
     pub proxied: usize,
     /// 经本代理的累计字节（仅加速流量；直连流量系统无用户态计数）。
     pub proxied_bytes: u64,
