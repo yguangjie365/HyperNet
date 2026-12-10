@@ -216,7 +216,9 @@ function realDownloadTask(
     failed: 'error',
   }
   const totalBytes = t.total ?? 0
-  const doneBytes = t.downloaded
+  // 已完成任务以 total 为准：降级单流时引擎的 downloaded 只在完成时置为 total，
+  // 且 chunks_done 可能小于 chunks_total，照搬会让用户误以为没下完。
+  const doneBytes = t.state === 'completed' ? totalBytes : t.downloaded
   const speed = t.speed_bps / (1024 * 1024)
 
   // 每出口字节 → LinkShare（按 IP 匹配链路）。
@@ -234,11 +236,17 @@ function realDownloadTask(
     }
   })
 
-  // 分块状态：已完成块 → done，其余按是否处于运行中标记 active/pending。
+  // 分块状态：已完成任务文件已完整，所有块一律显示 done。降级单流时引擎的
+  // chunks_done 可能小于 chunks_total（单流不按块推进），若照搬会出现
+  // "已完成却有一截灰块"的误导。
   const chunks: Chunk[] = Array.from({ length: t.chunks_total }, (_, i) => {
     const n = i + 1
     const status: Chunk['status'] =
-      n <= t.chunks_done ? 'done' : t.state === 'running' || t.state === 'pending' ? 'active' : 'pending'
+      t.state === 'completed' || n <= t.chunks_done
+        ? 'done'
+        : t.state === 'running' || t.state === 'pending'
+          ? 'active'
+          : 'pending'
     const sh = shares[i % Math.max(1, shares.length)]
     return { n, status, link: sh?.id ?? null }
   })

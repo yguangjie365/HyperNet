@@ -661,3 +661,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **修复**：① Tauri 模式下 `egress` 为空时 `liveEgress=true` 且链路速率置 0，**绝不回退模拟**；② 构造器加 `demo = !tauri`，Tauri 模式的 `totalSpeed/avgSpeed/peakSpeed/history/todayBytes/savedSeconds/completedTasks/todayAppBytes/appConnections/rulesHit/accelSeconds` 全部从 0 开始；③ Tauri 模式不展示无数据源的 Steam/WeGame 演示卡与 ubuntu ISO 演示下载卡。
 - **效果**：代理未启动时总览页显示 0，用户能立即看出"没在加速"；启动代理并有真实流量后，链路速率/聚合/曲线才来自 Core 的 `bytes_per_sec`。
 - **验证**：`tsc --noEmit` 通过；`vite build` 通过；UI 回归 13+6+14=33 项全通过（回归脚本用 `tauri=false`，演示行为不受影响）。
+
+### v4.33 补：已完成任务分块全绿、进度按完整文件计算（2026-12-10 下午）
+
+- **问题**：用户实测 NVIDIA_app（176MB）已完成，但分块网格后段仍为灰色、顶部显示 `0 B / 176 MB · 0%`，误以为未下完；同时 WLAN 全程 0 贡献。
+- **定位**：`download.list` 返回 `state=completed, downloaded=184718176(=total), chunks_done=39/49, per_egress_bytes` 只有 LAN。实测 `curl --interface 10.44.148.209` **10s 超时**、LAN 正常 → WLAN 链路本身不可达（热点断开/信号问题），分块失败后引擎按设计降级为整文件单流；单流不按块推进 `downloaded`/`chunks_done`，因此下载全程 `downloaded=0`、`chunks_done` 停在 39，完成时才 `store(total)`。
+- **修复（UI）**：`realDownloadTask` 对 `state=completed` 的任务：`doneBytes` 取 `total`、所有分块一律 `done`。完成态不再出现"灰块 + 0%"的误导。
+- **未修（引擎限制，已记录）**：降级单流期间 `downloaded` 无中间进度（.part 已预分配、无法用文件大小监控，curl 进度需解析 stderr）；WLAN 不可达时引擎未在任务开始前剔除坏出口，导致降级单流。后续应：任务开始时快速探测各出口并剔除不可达项，或块失败时移除坏出口而非整体降级。
+- **验证**：`tsc --noEmit`、`vite build`、UI 回归 33 项全通过；App 已重建重启。
