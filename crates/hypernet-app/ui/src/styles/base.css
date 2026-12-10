@@ -16,7 +16,9 @@ body {
 
 body {
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--ui-font-scale));
+  font-weight: var(--fw-regular);
+  line-height: 1.5;
   color: var(--text);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
@@ -76,8 +78,8 @@ svg {
 /* 大写分区标签：mono + 0.16em 字距 + 三级灰，规范 §3.2 */
 .lbl {
   font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 500;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
+  font-weight: var(--fw-medium);
   letter-spacing: 0.16em;
   text-transform: uppercase;
   color: var(--text-tertiary);
@@ -85,7 +87,7 @@ svg {
 
 .meta {
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
   letter-spacing: 0.05em;
   color: var(--text-tertiary);
 }

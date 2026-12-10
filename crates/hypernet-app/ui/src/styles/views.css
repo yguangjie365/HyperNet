@@ -40,8 +40,8 @@
   fill: none;
 }
 .task .nm {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: calc(12.5px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -54,14 +54,14 @@
 }
 .task .sub {
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   margin-top: 3px;
   letter-spacing: 0.03em;
 }
 .task .val {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-font-scale));
   text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
@@ -89,7 +89,7 @@
 }
 .stats .k {
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: max(10.5px, calc(8.5px * var(--ui-font-scale)));
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--text-tertiary);
@@ -97,14 +97,14 @@
 }
 .stats .v {
   font-family: var(--font-mono);
-  font-size: 17px;
-  font-weight: 600;
+  font-size: calc(17px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
 .stats .v small {
-  font-size: 9.5px;
-  font-weight: 500;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
+  font-weight: var(--fw-medium);
   color: var(--text-secondary);
   margin-left: 2px;
 }
@@ -128,19 +128,19 @@
   place-items: center;
   background: var(--track-bg);
   font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 600;
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
+  font-weight: var(--fw-semibold);
   letter-spacing: 0.06em;
   color: var(--text-secondary);
 }
 .file-head .nm {
-  font-size: 15px;
-  font-weight: 600;
+  font-size: calc(15px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   letter-spacing: -0.01em;
 }
 .file-head .meta {
   margin-top: 4px;
-  font-size: 10.5px;
+  font-size: max(10.5px, calc(10.5px * var(--ui-font-scale)));
 }
 .file-head .rt {
   margin-left: auto;
@@ -148,16 +148,16 @@
 }
 .file-head .big {
   font-family: var(--font-mono);
-  font-size: 22px;
-  font-weight: 600;
+  font-size: calc(22px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
 .file-head .big small {
-  font-size: 10px;
+  font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
   color: var(--text-secondary);
   margin-left: 3px;
-  font-weight: 500;
+  font-weight: var(--fw-medium);
 }
 
 /* ---------- 分块进度网格（标志性组件） ---------- */
@@ -183,7 +183,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
   color: var(--text-secondary);
   letter-spacing: 0.04em;
 }
@@ -255,7 +255,7 @@
   align-items: center;
   gap: 8px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
   color: var(--text-secondary);
   letter-spacing: 0.03em;
 }
@@ -288,7 +288,7 @@
   padding: 0 16px;
   border-top: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: max(10.5px, calc(10.5px * var(--ui-font-scale)));
   color: var(--text-secondary);
 }
 .srow2:first-child {
@@ -331,7 +331,7 @@
 }
 .footbar .hint {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   letter-spacing: 0.03em;
 }
@@ -390,12 +390,12 @@
   color: var(--link-b-text);
 }
 .app .nm {
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: calc(13.5px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
 }
 .app .exe {
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   margin-top: 2px;
   letter-spacing: 0.02em;
@@ -410,7 +410,7 @@
 }
 .app .m .k {
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: max(10.5px, calc(8px * var(--ui-font-scale)));
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--text-tertiary);
@@ -418,14 +418,14 @@
 }
 .app .m .v {
   font-family: var(--font-mono);
-  font-size: 16px;
-  font-weight: 600;
+  font-size: calc(16px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
 .app .m .v small {
-  font-size: 9px;
-  font-weight: 500;
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
+  font-weight: var(--fw-medium);
   color: var(--text-secondary);
   margin-left: 2px;
 }
@@ -462,12 +462,12 @@
   fill: none;
 }
 .ext-card .nm {
-  font-size: 12px;
-  font-weight: 600;
+  font-size: calc(12px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
 }
 .ext-card .st {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   margin-top: 3px;
   letter-spacing: 0.05em;
@@ -478,7 +478,7 @@
   align-items: center;
   gap: 5px;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: max(10.5px, calc(8.5px * var(--ui-font-scale)));
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--link-a-text);
@@ -529,8 +529,8 @@
   flex: none;
 }
 .lcard .nm {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: calc(12.5px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -538,8 +538,8 @@
 .lcard .kind {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 500;
+  font-size: max(10.5px, calc(8px * var(--ui-font-scale)));
+  font-weight: var(--fw-medium);
   letter-spacing: 0.1em;
   padding: 2px 5px;
   border-radius: 4px;
@@ -558,22 +558,22 @@
 }
 .lcard .big {
   font-family: var(--font-mono);
-  font-size: 26px;
-  font-weight: 600;
+  font-size: calc(26px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   letter-spacing: -0.02em;
   line-height: 1;
   margin-top: 15px;
   font-variant-numeric: tabular-nums;
 }
 .lcard .big small {
-  font-size: 10px;
-  font-weight: 500;
+  font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
+  font-weight: var(--fw-medium);
   color: var(--text-secondary);
   margin-left: 3px;
 }
 .lcard .sub {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   margin-top: 6px;
   letter-spacing: 0.03em;
@@ -591,7 +591,7 @@
 }
 .mgrid .k {
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: max(10.5px, calc(8px * var(--ui-font-scale)));
   letter-spacing: 0.13em;
   text-transform: uppercase;
   color: var(--text-tertiary);
@@ -599,19 +599,19 @@
 }
 .mgrid .v {
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: calc(12.5px * var(--ui-font-scale));
+  font-weight: var(--fw-medium);
   font-variant-numeric: tabular-nums;
 }
 .mgrid .v small {
-  font-size: 9px;
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
   color: var(--text-secondary);
   margin-left: 1px;
 }
 .bind {
   margin-top: 13px;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: max(10.5px, calc(8.5px * var(--ui-font-scale)));
   letter-spacing: 0.06em;
   color: var(--text-tertiary);
   overflow: hidden;
@@ -620,7 +620,7 @@
 }
 .bind b {
   color: var(--link-a-text);
-  font-weight: 500;
+  font-weight: var(--fw-medium);
 }
 
 .two-col {
@@ -647,8 +647,8 @@
   justify-content: space-between;
 }
 .dist .nm {
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: calc(11.5px * var(--ui-font-scale));
+  font-weight: var(--fw-medium);
   display: flex;
   align-items: center;
   gap: 7px;
@@ -662,7 +662,7 @@
 }
 .dist .val {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale));
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -696,14 +696,14 @@
 }
 .vrow .lv {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
   letter-spacing: 0.1em;
   color: var(--text-tertiary);
   width: 22px;
   flex: none;
 }
 .vrow .nm {
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-font-scale));
 }
 .vrow .rt {
   margin-left: auto;
@@ -713,7 +713,7 @@
 }
 .vrow .rt em {
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   font-style: normal;
 }

@@ -30,7 +30,7 @@
 }
 
 .brand-name {
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale));
   font-weight: 700;
   letter-spacing: -0.01em;
 }
@@ -132,8 +132,8 @@
   padding: 0 10px;
   border-radius: 7px;
   color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: calc(12.5px * var(--ui-font-scale));
+  font-weight: var(--fw-medium);
   position: relative;
   text-align: left;
   width: 100%;
@@ -175,7 +175,7 @@
   padding: 10px;
   border-top: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
   letter-spacing: 0.08em;
   line-height: 1.7;
   color: var(--text-tertiary);
@@ -183,7 +183,7 @@
 }
 .side-foot b {
   color: var(--link-a-text);
-  font-weight: 500;
+  font-weight: var(--fw-medium);
 }
 
 .main {
@@ -232,8 +232,8 @@
 
 .hero-speed {
   font-family: var(--font-mono);
-  font-size: 38px;
-  font-weight: 600;
+  font-size: calc(38px * var(--ui-font-scale));
+  font-weight: var(--fw-semibold);
   line-height: 0.88;
   letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
@@ -241,8 +241,8 @@
 
 .hero-unit {
   font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 500;
+  font-size: calc(13px * var(--ui-font-scale));
+  font-weight: var(--fw-medium);
   color: var(--text-secondary);
   letter-spacing: -0.01em;
 }
@@ -250,13 +250,13 @@
 .hero-sub {
   margin-top: 8px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: max(10.5px, calc(10.5px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   letter-spacing: 0.02em;
 }
 .hero-sub b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--fw-medium);
 }
 
 /* ---------- 内容区 ---------- */
@@ -278,7 +278,7 @@
   border-top: 1px solid var(--border);
   background: var(--bg);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   letter-spacing: 0.06em;
 }
@@ -302,7 +302,7 @@
 }
 .statusbar b {
   color: var(--text-secondary);
-  font-weight: 500;
+  font-weight: var(--fw-medium);
 }
 
 /* 窄窗口：Hero 收成两栏 */

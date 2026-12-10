@@ -24,57 +24,57 @@
 /* ---------- 深色（默认） ---------- */
 :root {
   --bg: #1b1e20;
-  --bg-secondary: #202325;
-  --bg-tertiary: #202325;
-  --input-bg: #242729;
-  --track-bg: #262a2d;
-  --surface-active: #272b2e;
+  --bg-secondary: #232628;
+  --bg-tertiary: #292d30;
+  --input-bg: #2b3033;
+  --track-bg: #3d4449;
+  --surface-active: #343b40;
 
-  --text: #eae7e2;
-  --text-secondary: #a9adb2;
-  --text-tertiary: #8d9196;
+  --text: #f2efe9;
+  --text-secondary: #c6cace;
+  --text-tertiary: #aab0b5;
 
-  --border: #2b2f33;
-  --border-subtle: #23262a;
-  --border-strong: #33383c;
+  --border: #626b72;
+  --border-subtle: #353c41;
+  --border-strong: #707980;
 
-  --hero-bg: linear-gradient(180deg, #202325 0%, #1b1e20 100%);
-  --hero-border: #2b2f33;
+  --hero-bg: linear-gradient(180deg, #24282b 0%, #1b1e20 100%);
+  --hero-border: #626b72;
 
-  --link-a: #4ea89a;
-  --link-a-bg: #22312e;
-  --link-a-border: #3a5450;
-  --link-a-text: #7fc9bb;
+  --link-a: #61bdae;
+  --link-a-bg: #253833;
+  --link-a-border: #628b82;
+  --link-a-text: #93d8ca;
 
-  --link-b: #d8a44c;
-  --link-b-bg: #33291a;
-  --link-b-border: #54421f;
-  --link-b-text: #e8bb6d;
+  --link-b: #e3b15d;
+  --link-b-bg: #392e1e;
+  --link-b-border: #94783a;
+  --link-b-text: #f2c879;
 
-  --link-c: #7e93bd;
-  --link-c-bg: #232a38;
-  --link-c-border: #3a4660;
-  --link-c-text: #a7b8db;
+  --link-c: #93a7d1;
+  --link-c-bg: #283143;
+  --link-c-border: #687ea9;
+  --link-c-text: #bbc9e8;
 
-  --neutral: #8d9196;
-  --neutral-bg: #26292c;
-  --neutral-border: #3a3f44;
-  --neutral-text: #a9adb2;
+  --neutral: #aab0b5;
+  --neutral-bg: #2e3336;
+  --neutral-border: #626b72;
+  --neutral-text: #c2c7cb;
 
   --accent: #d8a44c;
   --accent-onsolid: #1b1408;
-  --success: #4ea89a;
-  --danger: #eda3a3;
-  --danger-bg: #2c1c1c;
-  --danger-border: #4a2a2a;
+  --success: #61bdae;
+  --danger: #f2b3b3;
+  --danger-bg: #332020;
+  --danger-border: #6a3a3a;
   --node-accent: #f7f4ef;
 
-  --inset-bg: rgba(255, 255, 255, 0.06);
-  --inset-border: rgba(255, 255, 255, 0.1);
+  --inset-bg: rgba(255, 255, 255, 0.08);
+  --inset-border: rgba(255, 255, 255, 0.16);
   --win-border: #0d0f10;
 
-  --icon-muted: #33383c;
-  --scrollbar-thumb: #3a3f44;
+  --icon-muted: #626b72;
+  --scrollbar-thumb: #4d555b;
 
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
 
@@ -86,6 +86,13 @@
 
   --font-sans: 'Manrope', -apple-system, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'Roboto Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+
+  /* 可读性：高 DPI 桌面统一放大字号；微标签设 10.5px 下限。
+     变量字体 weight 用整十值 Manrope 可解析，Mono 会自动 clamp 到其上限。 */
+  --ui-font-scale: 1.12;
+  --fw-regular: 500;
+  --fw-medium: 600;
+  --fw-semibold: 700;
 
   /* 应用骨架尺寸 */
   --titlebar-h: 44px;
@@ -150,4 +157,11 @@
   --scrollbar-thumb: #d0d0d2;
 
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.06);
+}
+
+/* 高 DPI 桌面（如 2560×1600 / 150%）再放大一档，保持仪表盘可读性。 */
+@media (min-resolution: 1.5dppx) {
+  :root {
+    --ui-font-scale: 1.16;
+  }
 }
