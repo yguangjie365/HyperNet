@@ -99,9 +99,14 @@ fn probe_size_against_running_core() {
 }
 
 /// 模拟浏览器场景：takeOver 不带 targetDir，由 Bridge 注入用户下载目录。
-/// 需要 Core 运行；断言 accepted 或带明确拒绝原因（不允许"空目录"这种
-/// 模糊失败）。
+///
+/// **默认忽略**：这条用例一旦 Core 在运行，就会真的发起一次外部下载并落到
+/// 用户的下载目录（实测每次 `cargo test` 都会多出一个 11 MB 的 python zip，
+/// 且测试只断言 accepted 就退出，下载在 Core 里继续跑）。纯逻辑部分已由
+/// `lib.rs` 的 `take_over_injects_downloads_dir_when_missing` 覆盖，
+/// 需要真机闭环时手动 `cargo test -- --ignored`。
 #[test]
+#[ignore = "会真实下载到用户下载目录；逻辑覆盖见 lib.rs 单元测试"]
 fn take_over_without_target_dir_gets_explicit_reply() {
     // Core 未运行时跳过（集成验证，CI/离线环境不阻塞）。
     if !std::path::Path::new(hypernet_protocol::CORE_PIPE_PATH.replace("\\\\.\\pipe\\", "").as_str()).exists()

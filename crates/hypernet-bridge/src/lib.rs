@@ -440,6 +440,53 @@ mod tests {
         assert_eq!(reply["finalUrl"], "https://example.com/final");
     }
 
+    /// takeOver 缺少 targetDir 时必须注入用户下载目录，且文件名能从 URL 推导。
+    /// 这是浏览器 onCreated 阶段的常态（QiYou 实测两者都可能为空），
+    /// 用桩客户端断言参数，避免用真实下载去验证（旧集成测试会污染下载目录）。
+    #[test]
+    fn take_over_injects_downloads_dir_when_missing() {
+        let mut client = MockCoreClient::ok(serde_json::json!({ "task_id": "t-1" }));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({
+                "type": "takeOver",
+                "url": "https://example.com/pkg/file.zip",
+                "totalBytes": 123,
+            }),
+        );
+        assert_eq!(reply["type"], "accepted");
+        let params = client.last_params.expect("params 必须转发给 Core");
+        let dir = params["target_dir"].as_str().unwrap_or("");
+        assert!(!dir.trim().is_empty(), "必须注入下载目录: {params}");
+        assert_eq!(
+            dir,
+            downloads_dir().unwrap_or_default(),
+            "注入的目录应与 Bridge 解析的用户下载目录一致"
+        );
+        assert_eq!(params["filename"], "file.zip", "文件名应从 URL 推导");
+    }
+
+    /// 空串 targetDir 等同缺失，也必须被注入（扩展可能传 ""）。
+    #[test]
+    fn take_over_treats_empty_target_dir_as_missing() {
+        let mut client = MockCoreClient::ok(serde_json::json!({ "task_id": "t-2" }));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({
+                "type": "takeOver",
+                "url": "https://example.com/file.zip",
+                "targetDir": "   ",
+                "filename": "file.zip",
+            }),
+        );
+        assert_eq!(reply["type"], "accepted");
+        let params = client.last_params.expect("params");
+        assert!(
+            !params["target_dir"].as_str().unwrap_or("").trim().is_empty(),
+            "空白 targetDir 必须被替换为真实下载目录"
+        );
+    }
+
     #[test]
     fn route_maps_take_over_and_status() {
         let mut client = MockCoreClient::ok(serde_json::json!({"task_id": "t-1"}));

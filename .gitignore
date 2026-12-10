@@ -33,3 +33,6 @@ Thumbs.db
 *.key
 .env
 .env.local
+
+# tun2socks 二进制（由 scripts/fetch-tun2socks.ps1 拉取，不入库）
+third_party/tun2socks/*.exe

@@ -695,3 +695,13 @@ P1 剩余核心项一次做完，单测 20→28：
   - 实机：`--app-stats` 在经代理传输时返回 `curl.exe conn=2 proxied=2 rate=1.95 MB/s`，传输结束后保留 `conn=0 proxied_bytes=100335236`（缓存归因生效）；同机 `steam.exe conn=3 proxied=0`、`wegame.exe conn=5 proxied=0` —— 如实反映「在跑但直连」。
   - `cargo test --workspace` **148 passed / 0 failed**（新增：PID 反查自测、连接聚合一致性、空结果过滤）；`tsc --noEmit` 通过；UI 回归 13+6+14+16=**49 项**全通过（新增 `scripts/verify-ui-appstats.ts` 16 项，覆盖直连/走代理两种状态与多进程合并）。
 - **仍未实装**：TUN 全局分流（需分发 `tun2socks.exe` 并接入安装流程），因此 Steam/WeGame 目前只能如实显示「直连 · 未加速」，要真正加速它们需单独实施该路径。
+
+## v4.36 修复测试污染 + TUN 依赖就位（2026-12-10 下午）
+
+- **循环下载根因（确认为测试 Bug，非外部测试）**：`crates/hypernet-bridge/tests/stdio_e2e.rs` 的 `take_over_without_target_dir_gets_explicit_reply` **没有 `#[ignore]`**。每当 Core 在运行且执行 `cargo test`，它就向 Core 发一次真实 takeOver（python zip 11 MB、无 targetDir），Bridge 自动注入用户 Downloads，Core 受理后开始真实下载；测试只断言 `accepted` 就退出，下载在 Core 后台继续。Core 日志显示每次测试运行都对应一条 `request_id=None` 的 python zip 受理记录——这正是 Downloads 里 6+ 份重复 zip 与 `.hypernet.part` 的来源。
+- **修复**：该集成测试改为 `#[ignore]`（需真机时显式 `--ignored`）；把「缺 targetDir 时注入下载目录 + 从 URL 推导文件名」的逻辑用桩客户端单元测试覆盖（`take_over_injects_downloads_dir_when_missing`、`take_over_treats_empty_target_dir_as_missing`），不联网、不落盘。验证：`cargo test --workspace` 前后 `--download-list` 任务数均为 0（149 passed / 0 failed）。
+- **TUN 依赖**：新增 `scripts/fetch-tun2socks.ps1`，固定 `tun2socks v2.7.0` 与 SHA256 `C5D46E9452F6C9CC7C15AB9158D6D6A0169CEECD6BCA019CE476B49337D2BE43`；校验通过后改名为 `tun2socks.exe` 并放到 Core 同目录（Core 的默认查找路径）。二进制不入库，`.gitignore` 排除 `third_party/tun2socks/*.exe`。
+- **提权预检**：`tunnel.start` 在参数校验后立即检查 Core 自身是否提权，未提权返回 `unauthorized` 与明确指引（管理员运行 Core 或安装为服务），避免用户只看到"等待 tun2socks 适配器超时"。实测：`--tunnel-start` 在非管理员下返回该明确错误。
+- **一键脚本**：`scripts/start-tun.ps1` 自提权 → 检查活动下载（有 running 则拒绝）→ 启动管理员 Core → `--tunnel-start` → 打印 `--tunnel-status`。
+- **文档**：新增 `Doc/TUN启用说明.md`，包含组件状态、使用步骤、回滚命令、权限与 UI 的取舍（console 提权后非管理员 UI 只能读，不能下发变更）、安全约束。
+- **状态**：tun2socks 二进制已就位（release 目录，可输出 `tun2socks-2.7.0`）；**TUN 尚未实际启动**——当前环境非管理员，需用户确认 UAC 后执行 `scripts/start-tun.ps1`。启动后应在 UI「应用加速」页看到 Steam/WeGame 的 `proxied > 0`。

@@ -1,0 +1,83 @@
+# 以管理员权限启动 Core，并开启 TUN 全局分流（Steam / WeGame 等自带网络栈的程序
+# 只有走 TUN 才会被代理分流）。
+#
+# 脚本会自行请求 UAC 提权；如果 Core 已在运行会先停止它（停止前会检查活动下载）。
+# 停止 TUN：C:\...\hypernet-core.exe --tunnel-stop（Core 会先回滚路由再杀 tun2socks）。
+#
+# 用法：
+#   powershell -ExecutionPolicy Bypass -File scripts/start-tun.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts/start-tun.ps1 -Core "C:\path\hypernet-core.exe"
+#
+# 注意：console 模式 Core 提权后，普通权限的 UI 只能读、不能下发变更（N-03）。
+# 要么也以管理员身份启动 UI，要么改用服务安装（--install + --install-policy），
+# 后者通过安装者 SID 与策略白名单授权 UI。
+
+param([string]$Core = "")
+
+$ErrorActionPreference = "Stop"
+
+function Test-Admin {
+    $principal = New-Object Security.Principal.WindowsPrincipal(
+        [Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# 1) 自提权：UAC 弹窗由用户确认，脚本在新进程里继续。
+if (-not (Test-Admin)) {
+    $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+    if ($Core -ne "") { $args += @("-Core", "`"$Core`"") }
+    Write-Host "请求管理员权限以创建 TUN 适配器与系统路由..."
+    Start-Process -FilePath "powershell.exe" -ArgumentList $args -Verb RunAs -Wait
+    exit 0
+}
+
+# 2) 定位 Core 与 tun2socks。
+if ($Core -eq "") {
+    $repo = Split-Path -Parent $PSScriptRoot
+    $Core = Join-Path $repo "target/release/hypernet-core.exe"
+}
+if (-not (Test-Path $Core)) {
+    throw "找不到 hypernet-core.exe: $Core（用 -Core 指定，或先 cargo build --release）"
+}
+$coreDir = Split-Path -Parent $Core
+$tun = Join-Path $coreDir "tun2socks.exe"
+if (-not (Test-Path $tun)) {
+    throw "找不到 $tun，请先运行 scripts/fetch-tun2socks.ps1 -Dest `"$coreDir`""
+}
+Write-Host "Core  = $Core"
+Write-Host "TUN   = $tun"
+
+# 3) 停止已有 Core（先查询活动任务，避免打断下载）。
+$existing = Get-Process -Name "hypernet-core" -ErrorAction SilentlyContinue
+if ($existing) {
+    $tasks = & $Core --download-list 2>&1 | Out-String
+    $running = ([regex]::Matches($tasks, '"state":\s*"running"')).Count
+    if ($running -gt 0) {
+        throw "有 $running 个下载任务正在运行，请先等待完成或取消后再启动 TUN。"
+    }
+    Write-Host "停止已有 Core（PID $($existing.Id -join ',')）"
+    Stop-Process -Name "hypernet-core" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+}
+
+# 4) 以管理员身份启动 Core 控制台实例。
+$proc = Start-Process -FilePath $Core -ArgumentList "--console" -PassThru
+Write-Host "Core 已启动 PID=$($proc.Id)，等待管道就绪..."
+for ($i = 0; $i -lt 20; $i++) {
+    $out = & $Core --ping 2>&1 | Out-String
+    if ($out -match "全部检查通过") { break }
+    Start-Sleep -Milliseconds 500
+}
+if ($out -notmatch "全部检查通过") {
+    throw "Core 管道未就绪：$out"
+}
+
+# 5) 启动 TUN（Core 会先确保内置代理，再创建适配器并配置 /1 路由）。
+Write-Host "启动 TUN 全局分流..."
+& $Core --tunnel-start
+if ($LASTEXITCODE -ne 0) { throw "tunnel-start 失败（exit=$LASTEXITCODE）" }
+
+Write-Host "`n状态："
+& $Core --tunnel-status
+Write-Host "`n完成。Steam / WeGame 的新连接现在应经代理分流；可在 UI「应用加速」页确认 proxied > 0。"
+Write-Host "停止：& `"$Core`" --tunnel-stop"

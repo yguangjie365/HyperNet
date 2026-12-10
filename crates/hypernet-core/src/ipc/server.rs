@@ -468,6 +468,17 @@ fn dispatch(
                     "tun_name 必须为 1~32 字符",
                 );
             }
+            // 提权预检：创建 Wintun 适配器 + 改系统路由需要管理员权限。
+            // 不预检的话，用户只会看到 tun2socks 启动失败或适配器等待超时，
+            // 完全看不出真正原因（实测最容易踩的坑）。
+            if !process::is_elevated(std::process::id()) {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::UNAUTHORIZED,
+                    "TUN 全局分流需要管理员权限：请以管理员身份运行 Core，\
+                     或安装为服务（--install）后由服务启动数据面",
+                );
+            }
             if !params
                 .tun_name
                 .chars()
