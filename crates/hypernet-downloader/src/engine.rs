@@ -366,6 +366,17 @@ fn run_download(
         headers: request.headers.clone(),
     };
     let head: HeadInfo = http::probe(&request.url, curl, &ctx.for_url(&request.url))?;
+    // N-07：**发生重定向时**必须重新过策略。初始 URL 合法不代表最终 URL
+    // 合法——服务端可 302 到环回/内网地址，绕过入口校验（DNS rebind 同理）。
+    // 未重定向（final == 原始）时入口已校验，不重复检查，避免误伤本地夹具。
+    if head.final_url != request.url {
+        if let Err(reason) = crate::policy::check_url(&head.final_url) {
+            return Err(anyhow::anyhow!(
+                "重定向目标被安全策略拒绝: {reason}（final={}）",
+                head.final_url
+            ));
+        }
+    }
     let total = head.bytes.ok_or_else(|| {
         anyhow::anyhow!("Content-Length 缺失，降级单流尚未实现")
     })?;
@@ -516,7 +527,7 @@ fn run_download(
         file.seek(SeekFrom::Start(0))
             .map_err(|e| anyhow::anyhow!("降级单流 seek 失败: {e}"))?;
         let bind = pick_egress(&egress, 0);
-        http::download_whole_ctx(&head.final_url, &file, curl, bind, &dl_ctx)?;
+        http::download_whole_ctx(&head.final_url, &file, curl, bind, &dl_ctx, Some(cancel.as_ref()))?;
         downloaded.store(total, Ordering::Release);
     }
 
@@ -915,6 +926,8 @@ fn run_ranged(
                     bind,
                     &ctx,
                     if_range.as_deref(),
+                    // N-06：取消时立即 kill 在飞 curl，而不是等它跑完 30s。
+                    Some(cancel.as_ref()),
                 );
                 let elapsed = t0.elapsed();
 
@@ -982,7 +995,8 @@ fn run_ranged(
                     Err(e) => {
                         // 校验器变更不属于可重试的块级失败：不换出口、不重试，
                         // 立即退出交给主线程作废整个 .part。
-                        if matches!(e, HttpError::ValidatorChanged) {
+                        // 取消同理：curl 已被 kill，重试无意义（N-06）。
+                        if matches!(e, HttpError::ValidatorChanged | HttpError::Cancelled) {
                             return Err(e);
                         }
                         // 竞速副本失败不影响原始持有者；原始块已被竞速成功则视为完成。

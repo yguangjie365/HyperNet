@@ -123,6 +123,15 @@ impl Scheduler {
     /// 4. **随机起点**：平局时从伪随机位置开始比较，避免与到达模式共振。
     /// 5. **冷却恢复重置**：被排除层出口的 current 归零，防止恢复后突发（MN-1）。
     pub fn pick(&self) -> usize {
+        self.pick_excluding(&[])
+    }
+
+    /// 同 [`pick`]，但跳过 `exclude` 中的出口。
+    ///
+    /// 用于连接失败后的重试：确保 n 次重试覆盖 n 个**不同**出口，而不是被
+    /// 高权重坏出口反复命中（复审 N-18）。排除后若已无候选，回退为不排除，
+    /// 避免在只剩一个出口时直接判失败。
+    pub fn pick_excluding(&self, exclude: &[usize]) -> usize {
         let mut slots = self.slots.lock().unwrap();
         if slots.is_empty() {
             return 0;
@@ -140,20 +149,22 @@ impl Scheduler {
 
         // 分层：tier 0 = 健康，tier 2 = 冷却；只用最好的非空层。
         let healthy: Vec<usize> = (0..slots.len())
-            .filter(|&i| slots[i].cooldown_until.is_none())
+            .filter(|&i| slots[i].cooldown_until.is_none() && !exclude.contains(&i))
             .collect();
         let cooling: Vec<usize> = (0..slots.len())
-            .filter(|&i| slots[i].cooldown_until.is_some())
+            .filter(|&i| slots[i].cooldown_until.is_some() && !exclude.contains(&i))
             .collect();
-        let (candidates, excluded) = if !healthy.is_empty() {
+        let (candidates, excluded_layer) = if !healthy.is_empty() {
             (healthy, cooling)
         } else if !cooling.is_empty() {
             (cooling, Vec::new())
         } else {
+            // 排除后无候选（或本就没有健康/冷却区分）：回退为全部，
+            // 保证调用方至少还能尝试一次。
             ((0..slots.len()).collect(), Vec::new())
         };
         // 被排除层恢复时用公平起点重新参与（MN-1）。
-        for i in excluded {
+        for i in excluded_layer {
             slots[i].current = 0.0;
         }
 
@@ -345,6 +356,26 @@ mod tests {
             counts[s.pick()] += 1;
         }
         counts
+    }
+
+    #[test]
+    fn pick_excluding_skips_already_tried() {
+        // 三个等权出口：排除 0、1 后只剩 2，必须选中 2（复审 N-18）。
+        let s = Scheduler::new(3);
+        assert_eq!(s.pick_excluding(&[0, 1]), 2);
+        // 排除全部时回退为全部候选，仍返回合法索引而不是 panic。
+        let any = s.pick_excluding(&[0, 1, 2]);
+        assert!(any < 3, "回退后索引应合法: {any}");
+    }
+
+    #[test]
+    fn pick_excluding_ignores_high_weight_bad_egress() {
+        // 权重 [100,1,1]：不排除时几乎总选 0；排除 0 后必须落到 1 或 2。
+        let s = Scheduler::with_weights(vec![100.0, 1.0, 1.0]);
+        for _ in 0..20 {
+            let idx = s.pick_excluding(&[0]);
+            assert!(idx == 1 || idx == 2, "排除坏出口后不应再选 0: {idx}");
+        }
     }
 
     #[test]

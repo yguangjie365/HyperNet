@@ -606,7 +606,12 @@ impl TunnelManager {
             }
         }
 
-        // 2. 停掉旧代理（若有）：停线程、关监听、清状态
+        // 2. 先构造新出口池（N-15）：这是最常见的失败源（无效/已下线 if_index）。
+        //    必须在停旧代理之前完成——否则重建失败会让原本可用的代理也没了，
+        //    E1 模式直接失效且需人工重启。
+        let pool = Arc::new(EgressPool::new(if_indices)?);
+
+        // 3. 停掉旧代理（若有）：停线程、关监听、清状态
         if let Some(old) = self.inner.state.lock().unwrap().proxy.take() {
             old.accept_stop.store(true, Ordering::SeqCst);
             old.prober_stop.store(true, Ordering::SeqCst);
@@ -621,8 +626,7 @@ impl TunnelManager {
             std::thread::sleep(Duration::from_millis(100));
         }
 
-        // 3. 创建新代理
-        let pool = Arc::new(EgressPool::new(if_indices)?);
+        // 4. 创建新代理监听（pool 已就绪；同端口必须先停旧代理才能重新 bind）
         let listener = Arc::new(
             TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
                 .with_context(|| format!("代理监听 127.0.0.1:{port} 失败"))?,

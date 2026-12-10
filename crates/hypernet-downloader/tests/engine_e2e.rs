@@ -243,3 +243,75 @@ fn download_with_egress_binding_writes_exact_bytes() {
     let _ = TcpStream::connect(&host);
     let _ = server.join();
 }
+
+/// N-06：取消必须终止在飞的 curl 子进程。
+///
+/// 本地服务器接受连接但永不响应，curl 会一直阻塞在读响应头；取消后
+/// 应在一个很短的窗口内返回 `Cancelled`，而不是等 curl 自己超时。
+#[test]
+fn cancel_kills_inflight_curl() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+    let addr = listener.local_addr().expect("local_addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    thread::spawn(move || {
+        // 必须把连接持有到测试结束：若每轮 drop，连接会被立即关闭，
+        // curl 会以 code 56 提前退出，测不到「取消 kill」路径。
+        let mut held: Vec<TcpStream> = Vec::new();
+        for stream in listener.incoming() {
+            if stop_srv.load(Ordering::Acquire) {
+                break;
+            }
+            if let Ok(s) = stream {
+                held.push(s);
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/x.bin");
+    let dir = std::env::temp_dir().join(format!("hypernet-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let file = std::fs::File::create(dir.join("x.part")).expect("create part");
+
+    let chunk = hypernet_downloader::chunks::Chunk {
+        index: 0,
+        start: 0,
+        end: 1023,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let curl = http::find_curl().unwrap_or_else(|| "curl.exe".into());
+
+    let worker = thread::spawn(move || {
+        http::download_chunk_ctx(
+            &url,
+            &chunk,
+            &file,
+            &curl,
+            None,
+            &http::RequestContext::from_referrer(None),
+            None,
+            Some(cancel_worker.as_ref()),
+        )
+    });
+
+    // 给 curl 一点时间真正连上并阻塞。
+    thread::sleep(std::time::Duration::from_millis(400));
+    cancel.store(true, Ordering::Release);
+
+    let started = std::time::Instant::now();
+    let result = worker.join().expect("join worker");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "取消后应在 3s 内返回，实际 {elapsed:?}"
+    );
+    assert!(
+        matches!(result, Err(http::HttpError::Cancelled)),
+        "应返回 Cancelled，实际 {result:?}"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = std::fs::remove_dir_all(&dir);
+}

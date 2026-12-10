@@ -89,6 +89,15 @@ impl EgressPool {
         (idx, &self.adapters[idx])
     }
 
+    /// 调度下一个出口，跳过 `exclude` 中已失败的索引（复审 N-18）。
+    ///
+    /// 连接失败重试时使用，保证 n 次重试覆盖 n 个不同出口，而不是被
+    /// 高权重坏出口反复命中。排除为空或排除后无候选时回退为普通 `pick`。
+    pub fn pick_excluding(&self, exclude: &[usize]) -> (usize, &Adapter) {
+        let idx = self.scheduler.pick_excluding(exclude);
+        (idx, &self.adapters[idx])
+    }
+
     /// 调度器访问（权重运行时调整、busy 快照透出给 UI）。
     pub fn scheduler(&self) -> &Scheduler {
         &self.scheduler
@@ -114,7 +123,13 @@ impl EgressPool {
             .with_context(|| format!("bind 到 {src}:0 失败"))?;
         set_unicast_if(&sock, adapter.if_index, ByteOrder::Network)?;
         if let Err(e) = sock.connect_timeout(&SockAddr::from(target), timeout) {
-            if e.kind() == ErrorKind::TimedOut {
+            // N-18：链路级失败计入出口健康（连续失败 → 冷却退避）。
+            // 超时、网络不可达(10051)、主机不可达(10065)、地址不可用(10049)
+            // 说明出口链路本身有问题；ConnectionRefused/Reset 多为目标端口
+            // 或服务器问题，不应让整条链路背锅。
+            let link_failure = e.kind() == ErrorKind::TimedOut
+                || matches!(e.raw_os_error(), Some(10051) | Some(10065) | Some(10049));
+            if link_failure {
                 self.scheduler.report_failure(idx);
             }
             return Err(e).with_context(|| format!("连接 {target} 失败"));

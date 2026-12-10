@@ -162,11 +162,13 @@ fn do_connect(
 
     // 选出口。连接失败时再调度一次——多网卡场景下一条链路暂时不可达
     // （如 WLAN 网关抽风）不应让整个请求失败；调度器每次 pick 会轮换。
+    // N-18：记录已失败出口并在重试时排除，避免高权重坏出口被反复命中。
     let n = pool.adapters().len();
     let mut last_err = None;
     let mut connected = None;
+    let mut tried: Vec<usize> = Vec::with_capacity(n);
     for _ in 0..n {
-        let (idx, adapter) = pool.pick();
+        let (idx, adapter) = pool.pick_excluding(&tried);
         match pool.tcp_connect(idx, target, egress::CONNECT_TIMEOUT) {
             Ok((s, guard)) => {
                 connected = Some((idx, adapter, s, guard));
@@ -174,6 +176,7 @@ fn do_connect(
             }
             Err(e) => {
                 crate::log(format!("[{peer}] 出口 {} 连接 {target} 失败: {e:#}", adapter.name));
+                tried.push(idx);
                 last_err = Some(e);
             }
         }

@@ -11,7 +11,8 @@
 //! 所有请求直连，出口绑定由调用方通过 `--interface` 注入。
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chunks::Chunk;
@@ -26,6 +27,8 @@ pub enum HttpError {
     /// P2-03：`If-Range` 校验器不匹配（服务端回 200 而非 206，
     /// 响应体是完整文件），必须作废续传字节并从头重下。
     ValidatorChanged,
+    /// N-06：用户取消，curl 子进程已被终止。
+    Cancelled,
 }
 
 impl std::fmt::Display for HttpError {
@@ -42,6 +45,7 @@ impl std::fmt::Display for HttpError {
             Self::Io(s) => write!(f, "IO 错误: {s}"),
             Self::Parse(s) => write!(f, "解析失败: {s}"),
             Self::ValidatorChanged => write!(f, "If-Range 校验器不匹配（服务端返回 200）"),
+            Self::Cancelled => write!(f, "下载已取消"),
         }
     }
 }
@@ -450,6 +454,7 @@ pub fn download_chunk(
         interface_ip,
         &RequestContext::from_referrer(referrer),
         None,
+        None,
     )
 }
 
@@ -468,6 +473,48 @@ fn last_http_status(raw: &str) -> Option<u16> {
 /// `if_range`: P2-03 续传校验器（强 ETag）。服务端回 206 才写入正确块；
 /// 回 200 意味着资源已变更、响应体是完整文件，返回 [`HttpError::ValidatorChanged`]
 /// 由引擎作废全部续传字节后重下。
+/// 运行 curl 并支持取消（N-06）。
+///
+/// 原实现用 `.output()` 阻塞等待，取消只能等 curl 自己结束（块 30s、
+/// 单流 3600s）；UI 已显示取消、磁盘却仍被写。这里改为 spawn + 轮询
+/// `try_wait`，取消时立即 kill。
+fn run_curl(
+    cmd: &mut Command,
+    cancel: Option<&AtomicBool>,
+) -> Result<(ExitStatus, Vec<u8>), HttpError> {
+    let mut child = cmd
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| HttpError::Spawn(e.to_string()))?;
+    // 后台读 stderr，避免管道写满让 curl 阻塞。
+    let reader = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    loop {
+        if let Some(c) = cancel {
+            if c.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpError::Cancelled);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let err = reader
+                    .map(|r| r.join().unwrap_or_default())
+                    .unwrap_or_default();
+                return Ok((status, err));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return Err(HttpError::Io(e.to_string())),
+        }
+    }
+}
+
 pub fn download_chunk_ctx(
     url: &str,
     chunk: &Chunk,
@@ -476,6 +523,7 @@ pub fn download_chunk_ctx(
     interface_ip: Option<&str>,
     ctx: &RequestContext,
     if_range: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), HttpError> {
     let range = format!("{}-{}", chunk.start, chunk.end);
     let header_path = if_range.map(|_| temp_probe_paths().0);
@@ -495,15 +543,11 @@ pub fn download_chunk_ctx(
         cmd.arg("--interface").arg(ip);
     }
     cmd.arg(url);
-    // stdout 重定向到文件句柄；stderr 用 piped 收集诊断信息。
-    // wait_with_output 只捕获 piped 的 stderr，不干扰已重定向的 stdout。
-    let output = cmd
-        .stdout(Stdio::from(
-            out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
-        ))
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| HttpError::Spawn(e.to_string()))?;
+    // stdout 重定向到文件句柄；stderr 由 run_curl 收集（支持取消）。
+    cmd.stdout(Stdio::from(
+        out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
+    ));
+    let (status_exit, stderr_bytes) = run_curl(&mut cmd, cancel)?;
 
     let status = header_path.as_ref().and_then(|path| {
         let raw = std::fs::read_to_string(path).unwrap_or_default();
@@ -511,7 +555,7 @@ pub fn download_chunk_ctx(
         last_http_status(&raw)
     });
 
-    if output.status.success() {
+    if status_exit.success() {
         // 200 表示 If-Range 不匹配：curl 已把完整文件写进当前块偏移，
         // 这些字节必须作废（引擎收到此错误后重置 .part 重下）。
         if if_range.is_some() && status == Some(200) {
@@ -520,8 +564,8 @@ pub fn download_chunk_ctx(
         Ok(())
     } else {
         Err(HttpError::CurlFailed {
-            code: output.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            code: status_exit.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
         })
     }
 }
@@ -543,6 +587,7 @@ pub fn download_whole(
         exe,
         interface_ip,
         &RequestContext::from_referrer(referrer),
+        None,
     )
 }
 
@@ -553,6 +598,7 @@ pub fn download_whole_ctx(
     exe: &str,
     interface_ip: Option<&str>,
     ctx: &RequestContext,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), HttpError> {
     let attempt = |ip: Option<&str>| -> Result<(), HttpError> {
         let mut cmd = Command::new(exe);
@@ -563,20 +609,17 @@ pub fn download_whole_ctx(
             cmd.arg("--interface").arg(ip);
         }
         cmd.arg(url);
-        let output = cmd
-            .stdout(Stdio::from(
-                out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
-            ))
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| HttpError::Spawn(e.to_string()))?;
+        cmd.stdout(Stdio::from(
+            out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
+        ));
+        let (status_exit, stderr_bytes) = run_curl(&mut cmd, cancel)?;
 
-        if output.status.success() {
+        if status_exit.success() {
             Ok(())
         } else {
             Err(HttpError::CurlFailed {
-                code: output.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                code: status_exit.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
             })
         }
     };

@@ -17,7 +17,14 @@ const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
 const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
 const PIPE_WAIT: u32 = 0x0000_0000;
 const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
-const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+/// 并发管道实例上限（N-17）。原 255 个空闲实例可把 accept 循环饿死：
+/// 达到上限后 `CreateNamedPipeW` 持续返回 ERROR_PIPE_BUSY，新客户端无法接入。
+/// 32 个实例远高于正常并发（UI 每次 RPC 新建短连接），配合空闲超时足够。
+const MAX_PIPE_INSTANCES: u32 = 32;
+/// 会话空闲超时（N-17）：同步 ReadFile 无法设超时，用 PeekNamedPipe 轮询，
+/// 超过该时长无数据即视为死连接并关闭，释放实例。
+const SESSION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+pub const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const SDDL_REVISION_1: u32 = 1;
 
@@ -47,6 +54,14 @@ extern "system" {
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
     fn GetNamedPipeClientProcessId(pipe: Handle, pid: *mut u32) -> i32;
+    fn PeekNamedPipe(
+        pipe: Handle,
+        buf: *mut c_void,
+        n: u32,
+        read: *mut u32,
+        avail: *mut u32,
+        left: *mut u32,
+    ) -> i32;
     fn LocalFree(p: *mut c_void) -> *mut c_void;
 }
 
@@ -113,6 +128,8 @@ pub struct PipeInstance {
     read_buf: Vec<u8>,
     read_pos: usize,
     read_len: usize,
+    /// 会话空闲超时（N-17）：超时无数据即关闭，释放实例。
+    idle: std::time::Duration,
 }
 
 impl PipeInstance {
@@ -146,7 +163,7 @@ impl PipeInstance {
                 name.as_ptr(),
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
+                MAX_PIPE_INSTANCES,
                 64 * 1024,
                 64 * 1024,
                 0,
@@ -168,6 +185,7 @@ impl PipeInstance {
             read_buf: vec![0u8; hypernet_protocol::MAX_MESSAGE_BYTES + 2],
             read_pos: 0,
             read_len: 0,
+            idle: SESSION_IDLE_TIMEOUT,
         })
     }
 
@@ -263,6 +281,40 @@ impl PipeInstance {
             }
             if self.read_len == self.read_buf.len() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "单帧超长"));
+            }
+
+            // N-17：空闲超时。同步 ReadFile 没有超时语义，这里先 PeekNamedPipe
+            // 轮询到有数据再进入阻塞读；长时间无数据视为死连接，返回 None
+            // 让会话层关闭并释放实例，避免空闲连接占满实例数饿死服务。
+            {
+                let deadline = std::time::Instant::now() + self.idle;
+                loop {
+                    let mut avail: u32 = 0;
+                    let ok = unsafe {
+                        PeekNamedPipe(
+                            self.handle,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut avail,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err == 109 || err == 233 {
+                            return Ok(None);
+                        }
+                        return Err(io::Error::from_raw_os_error(err as i32));
+                    }
+                    if avail > 0 {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
 
             let mut n: u32 = 0;

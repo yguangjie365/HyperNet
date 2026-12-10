@@ -593,3 +593,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **验证**：`cargo test --workspace` 136 passed / 0 failed / 3 ignored（新增 5 项：`ensure_under` 边界、`download.start` 越界拒绝、调用者目录未知 fail-closed、SDDL 构造与回退）；`tsc --noEmit` 通过；release Core/App 编译通过；实机 console 模式 `--ping` 五项全过（未握手拒绝/握手认证/ping/status/未知方法拒绝），`--download-list` 在同用户 + 认证下正常返回 `{"tasks":[]}`，证明授权未误伤合法客户端。
 - **行为变化**：服务安装后，非安装用户的交互账户无法连接管道（多用户隔离生效）；console 模式仅同用户/管理员可执行变更。单用户场景无感。
 - **未实机验证**：服务模式（LocalSystem）的 impersonation 路径需 `--install` 安装服务后复验；多用户场景需第二账户验证 DACL 拒绝。
+
+## v4.30 复审剩余 Major：取消全链路、SSRF 复检、代理回滚、tun_name、IPC 上限、出口重试（2026-12-10 下午）
+
+- **N-06（取消全链路）**：curl 原用 `.output()` 阻塞等待，取消只能等它自己结束（块 30s、单流 3600s）。`http.rs` 新增 `run_curl`（spawn + 50ms 轮询 `try_wait`，取消即 `kill`），新增 `HttpError::Cancelled`；`download_chunk_ctx`/`download_whole_ctx` 接受 `cancel` 令牌；引擎对 `Cancelled` 直接退出 worker 不重试。新增 e2e `cancel_kills_inflight_curl`：本地服务器保持连接不响应，取消后 3s 内返回 `Cancelled`。
+- **N-07（重定向 SSRF）**：`run_download` 在 probe 后、使用 `head.final_url` 前复检 `check_url`，**仅在发生重定向（final ≠ 原始）时执行**——原始 URL 已由入口校验，未重定向不重复，避免误伤本地夹具。
+- **N-15（代理重建回滚）**：`ensure_proxy` 把最容易失败的 `EgressPool::new(if_indices)` 移到停旧代理之前；无效/已下线 if_index 不再导致"旧代理已停、新代理没起"。同端口重建仍需先停旧代理才能 bind，已在注释中说明。
+- **N-16（tun_name 撞物理网卡）**：`tunnel.start` 在字符白名单之外，用 `enumerate_adapters` 拒绝与现有**物理**网卡同名的 `tun_name`（允许同名 `looks_virtual` 的残留 TUN），防止 /24 地址与 /1 路由被叠加到物理网卡。
+- **N-17（IPC 连接上限与超时）**：`PIPE_UNLIMITED_INSTANCES`（255）改为 `MAX_PIPE_INSTANCES=32`；`PipeInstance` 增加 `SESSION_IDLE_TIMEOUT=300s`，`read_line` 在阻塞读前用 `PeekNamedPipe` 轮询，超时返回 `None` 关闭会话；`accept_loop` 对 `ERROR_PIPE_BUSY` 静默退避而非报错。
+- **N-18（出口重试与冷却）**：`Scheduler` 新增 `pick_excluding`（排除已试出口，排除为空回退全部），`EgressPool::pick_excluding`；SOCKS5/HTTP 重试循环记录 `tried` 并排除，避免高权重坏出口被反复命中；`tcp_connect` 的健康归因从"仅超时"扩展到超时/网络不可达(10051)/主机不可达(10065)/地址不可用(10049)，`ConnectionRefused/Reset` 仍不计冷却。
+- **验证**：`cargo test --workspace` **139 passed / 0 failed / 3 ignored**（新增 3 项：`pick_excluding` 排除与高权重坏出口、取消 kill 在飞 curl）；`tsc --noEmit` 通过。
+- **状态**：代码已提交；**release 二进制尚未重建**——当前 Core 正在执行 `dl-0`/`dl-1`（python zip 测试任务，约 13KB/s），未擅自终止。待任务结束后重建 release 并复验 N-06/N-15/N-16/N-17 的运行时行为。

@@ -23,8 +23,13 @@ pub fn accept_loop(state: Arc<CoreState>, path: &str) {
         let pipe_instance = match PipeInstance::create(path, &sddl) {
             Ok(p) => p,
             Err(e) => {
-                logging::error(format!("创建管道实例失败: {e}"));
-                thread::sleep(Duration::from_millis(500));
+                // N-17：达到实例上限（ERROR_PIPE_BUSY）不是故障，等空闲实例释放。
+                if e.raw_os_error() == Some(pipe::ERROR_PIPE_BUSY as i32) {
+                    thread::sleep(Duration::from_millis(100));
+                } else {
+                    logging::error(format!("创建管道实例失败: {e}"));
+                    thread::sleep(Duration::from_millis(500));
+                }
                 continue;
             }
         };
@@ -429,6 +434,29 @@ fn dispatch(
                     proto::errors::INVALID_REQUEST,
                     "tun_name 只允许字母/数字/连字符/下划线/空格",
                 );
+            }
+            // N-16：tun_name 不得与现有**物理**网卡同名。字符白名单只保证
+            // 名字合法，不保证不撞车；一旦命中物理网卡，后续 /24 地址与 /1
+            // 路由会叠加到该网卡上，整机流量被重定向甚至断网。
+            // 允许同名但 looks_virtual 的残留 TUN（重启场景）。
+            if let Ok(adapters) = hypernet_nics::enumerate_adapters() {
+                if let Some(hit) = adapters
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(&params.tun_name) && !a.looks_virtual)
+                {
+                    logging::warn(format!(
+                        "tunnel.start 拒绝: tun_name '{}' 命中物理网卡 IfIndex {}",
+                        params.tun_name, hit.if_index
+                    ));
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::INVALID_PARAMS,
+                        format!(
+                            "tun_name '{}' 与现有物理网卡同名（IfIndex {}），拒绝以避免改写系统路由",
+                            params.tun_name, hit.if_index
+                        ),
+                    );
+                }
             }
             let tun_ip: std::net::Ipv4Addr = match params.tun_ip.parse() {
                 Ok(v) => v,
