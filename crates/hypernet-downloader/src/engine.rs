@@ -266,6 +266,10 @@ impl DownloadManager {
         // 后台线程执行真实下载；状态通过 Arc 共享给查询方。
         let task_for_thread = Arc::clone(&task);
         let handle = thread::spawn(move || {
+            // 状态推进：任务开始执行即 Running。此前从未设置，导致
+            // download.list 在整个下载期间都显示 pending（UI 恰好把 pending
+            // 映射为 active 才没露馅），状态语义不准确。
+            *state.lock().expect("state lock") = TaskState::Running;
             let result = run_download(
                 &request,
                 &curl,

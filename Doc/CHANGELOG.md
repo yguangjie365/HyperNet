@@ -647,3 +647,9 @@ P1 剩余核心项一次做完，单测 20→28：
 - **N-27（脚本）**：`p05-tun-safe-probe.ps1` 的 `$Root` 改为 `Split-Path -Parent $PSScriptRoot`。
 - **仍未处理/已知限制**：N-07 的 DNS rebind（需解析并 pin IP、逐跳校验，工程量大）；N-15 同端口重建时 `bind` 失败仍可能丢失旧代理（已把 `EgressPool::new` 提前覆盖主要失败源）；N-21 的 `totalBytes` 按真实速率积分（估算，非模拟）；N-02 旧服务升级需重新 `--install` 写 `install.sid`；N-27 回归脚本的新鲜度校验与 cancel 失败断言。
 - **验证**：`cargo test --workspace` **141 passed / 0 failed**；`tsc --noEmit` 通过；UI 回归 13+6+14=33 项全通过。
+
+### v4.33 补：任务状态推进到 Running（2026-12-10 下午）
+
+- **问题**：`TaskState::Running` 从未被设置，任务在整个下载期间 `download.list` 都返回 `pending`；UI 恰好把 `pending` 映射为 active 才未暴露，但状态语义错误，任何依赖 `state == "running"` 的逻辑都会失效。
+- **修复**：`start_with_id` 的后台线程在调用 `run_download` 前把状态置为 `Running`。
+- **验证**：`cargo test -p hypernet-downloader` 50 passed + e2e 5 passed。
