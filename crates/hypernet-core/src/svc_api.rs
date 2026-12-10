@@ -45,6 +45,45 @@ fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
         .map_err(|e| describe(e, "打开服务控制管理器"))
 }
 
+/// Bridge 授信部署状态（决策 A：同目录 = 受信）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeDeployStatus {
+    /// 已在 Core 同目录，授信链完整。
+    Present,
+    /// 缺失：Native Messaging 会报 not found，或因目录不受信被拒变更操作。
+    Missing,
+}
+
+/// 检查 `hypernet-bridge.exe` 是否与 Core 同目录（纯函数，便于单测）。
+pub fn bridge_deploy_status(core_dir: &Path) -> BridgeDeployStatus {
+    if core_dir.join("hypernet-bridge.exe").is_file() {
+        BridgeDeployStatus::Present
+    } else {
+        BridgeDeployStatus::Missing
+    }
+}
+
+/// install 时校验 Bridge 同目录部署，缺失时给出修复指引。
+///
+/// 生产安装包（P3）会把全部二进制放同一目录，届时此检查自然通过；
+/// 开发期手动安装则按指引复制或配置受信目录。
+fn warn_bridge_deployment(exe: &Path) {
+    let Some(core_dir) = exe.parent() else {
+        return;
+    };
+    match bridge_deploy_status(core_dir) {
+        BridgeDeployStatus::Present => {
+            println!("  Bridge 授信: 同目录 hypernet-bridge.exe 存在 ✓");
+        }
+        BridgeDeployStatus::Missing => {
+            println!("  ⚠ Bridge 授信: 同目录缺少 hypernet-bridge.exe");
+            println!("    下载接管会被拒（非受信目录 + 变更操作门槛）。修复任选：");
+            println!("      1. 把 hypernet-bridge.exe 复制到 {}", core_dir.display());
+            println!("      2. 为服务配置 HYPERNET_TRUSTED_CLIENT_DIRS 指向 Bridge 所在目录");
+        }
+    }
+}
+
 fn open(access: ServiceAccess) -> Result<Service> {
     let mgr = manager(ServiceManagerAccess::CONNECT)?;
     mgr.open_service(SERVICE_NAME, access)
@@ -156,6 +195,7 @@ pub fn install(exe: &Path) -> Result<()> {
     println!("  可执行文件: {}", exe.display());
     println!("  启动类型: 自动（LocalSystem）");
     println!("  失败恢复: 5s / 10s / 30s 三次重启");
+    warn_bridge_deployment(exe);
     Ok(())
 }
 
@@ -249,7 +289,32 @@ pub fn status() -> Result<()> {
     if let Ok(cfg) = svc.query_config() {
         println!("START_TYPE     : {:?}", cfg.start_type);
         println!("EXECUTABLE     : {}", cfg.executable_path.display());
+        match bridge_deploy_status(
+            cfg.executable_path
+                .parent()
+                .unwrap_or_else(|| Path::new(".")),
+        ) {
+            BridgeDeployStatus::Present => println!("BRIDGE_TRUST   : 同目录部署 ✓"),
+            BridgeDeployStatus::Missing => {
+                println!("BRIDGE_TRUST   : 缺失（下载接管将被拒，见 --install 指引）")
+            }
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_deploy_status_reflects_presence() {
+        let dir = std::env::temp_dir().join(format!("hn-svc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert_eq!(bridge_deploy_status(&dir), BridgeDeployStatus::Missing);
+        std::fs::write(dir.join("hypernet-bridge.exe"), b"stub").expect("write stub");
+        assert_eq!(bridge_deploy_status(&dir), BridgeDeployStatus::Present);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
