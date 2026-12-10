@@ -485,3 +485,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **验证**：`cargo test --workspace` 全过（新增 10 项单测覆盖 Content-Range 解析、Cookie 跨 host 过滤、候选名/发布失败保留、相对速度判定），`cargo check --workspace` 零警告，`tsc -p tsconfig.build.json` 与 `tsc --noEmit` 均通过。
 - **实机闭环**：重建并重启 Core 后恢复双出口代理（8080，if 11/14）；`probeSize` 返回 `handoffToken=h-…` → `takeOver` 返回 `accepted dl-0/dl-1` → Core 日志 `state=Completed bytes=110614056/110614056`，落盘 `QiYouInstaller_7.4.1_337_channel10 (1).exe` 与 `(2).exe`，原文件未被覆盖，intent 已清理。
 - **速度观察**：本轮两次实机峰值仅约 2.5–4 MB/s，显著低于 v4.17.3 的 ~37 MB/s；每出口并发数、出口绑定与 UA 均未变，怀疑为当前 WLAN 手机热点链路质量或分块超时降级所致。需在稳定网络下复测后再判断是否调优重试/降级策略，暂不作为功能回归结论。
+
+## v4.19 四项「需改造复用」算法层落地（2026-12-10 下午）
+
+> 来源：v4.18 比对清单中"需改造复用（算法层）"四项全部完成，对应 Plexo / HypoMux / net-merge。
+
+- **① Plexo 尾块竞速 + 磁盘背压**：新增 `hypernet_downloader::scheduler` 纯决策模块——`DiskWatch`（在飞块久未完成近似 writer 未落盘，behind 持续 500ms 则禁止竞速）与 `hedge_target`（Plexo `nextHedgeTarget` 简化：只竞速未完成的慢块、每块上限 2 次、持有者已运行 ≥3s、换出口竞速）。`run_ranged` 接入 in-flight 表、完成标记（竞速副本幂等覆盖，只有首个完成者累加字节）、avoid 表（失败出口不再竞速）。curl 进程无应用层流控，故 split 的字节级截断无法照搬，改由 3 倍分块余量等效承担。
+- **② 按块+按网卡断点进度**：`PartMetadata` 增 `progress: BTreeMap<ip, Vec<u64>>` 与 `complete`；`resumable_chunks()` 按 Plexo `restoreBlocks` 语义只认已验证满块，校验器变更/列长不符/字节超长一律作废。下载中 `write_progress_meta()` 无论成败都落盘；重启时若 meta 的 total/final_url/校验器一致，`.part` 不 truncate，只重下未完成块并预累加已完成字节。发布成功后清理 meta。
+- **③ 自适应出口分配**（HypoMux + net-merge 融合）：`Scheduler::pick` 改为三层优先级（健康>未探测>冷却，只用最好非空层）+ 软抑制 `effective = weight/(1+busy)`（等价 `(load+1)/weight`，busy 全 0 退化为经典 SWRR）+ 随机起点打破平局防共振 + 冷却恢复 current 归零。`auto_weights` 改为 HypoMux `0.5/N + 0.5×rate/Σrate`，minWeight 由 0.25 提到 net-merge 的 0.5。新增 `AdaptiveAllocator` 状态机：步长封顶 5%、吞吐跌破基准 90% 回退均分并冷却 30s、需求不足不调整；EMA 改快涨慢 decay（τ=2s/30s，alpha 0.918/0.154）。
+- **④ 生产授信**（HypoMux `service_policy_windows.go`）：新增 `policy.rs`——HKLM `SOFTWARE\HyPerNet\BridgeTrustPolicy` 存 Bridge 路径 + SHA256，两阶段提交（先写 SchemaVersion=0 失效，写值后写 1 生效），`sha256_file()` 实算校验。`is_trusted_client()` 改为策略优先且 fail-closed（策略不可读/路径不符/哈希不符均拒绝变更操作），未安装策略时回退同目录/环境变量/提权规则。CLI 新增 `--install-policy <bridge.exe>` / `--remove-policy` / `--policy-status`（均需管理员，除查询）。
+- **验证**：`cargo test --workspace` 117 passed / 0 failed（新增 16 项单测），`cargo check --workspace` 零警告；实机重建重启 Core（PID 14456）恢复双出口代理 8080，`--policy-status` 显示未安装（开发期行为不变），probe→token→takeOver→`Completed 110614056/110614056` 闭环通过，落盘原文件名。
+- **注意**：本轮实机约 2.5MB/s（45s），与 v4.18 同热点链路质量一致；轮询中 34.5MB 处停滞约 12s（尾块竞速有界等待窗口叠加多 worker），最终结果正确，速度问题仍待稳定网络复测。

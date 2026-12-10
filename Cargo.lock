@@ -1426,6 +1426,7 @@ dependencies = [
  "hypernet-proxy",
  "serde",
  "serde_json",
+ "sha2",
  "windows-service",
  "windows-sys 0.52.0",
 ]

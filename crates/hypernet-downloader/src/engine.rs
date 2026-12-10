@@ -12,10 +12,14 @@ use std::thread;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::chunks::{plan_chunks, Chunk, ChunkPlan};
 use crate::http::{self, HeadInfo, HttpError, RequestContext};
 use crate::integrity::{Validator, PartMetadata};
+use crate::scheduler::{
+    hedge_target, AttemptView as HedgeAttempt, DiskWatch, TailPolicy, DISK_PATIENCE_MS,
+};
 
 /// 每主机并发硬上限（设计 §3.4：每卡 8 / 全局 32）。
 /// 注意语义是【每出口】的连接数：总并发 = 每出口并发 × 出口数，
@@ -244,29 +248,60 @@ fn run_download(
     let plan = plan_chunks(Some(total), head.supports_range, total_connections);
     let safe_name = sanitize_filename(&request.filename);
     let part_path = request.target_dir.join(format!("{safe_name}.hypernet.part"));
+    let meta_path = sidecar_path(&part_path, ".hypernet.meta.json");
 
-    // 3) 预分配 .hypernet.part（set_len 稀疏分配，不实际写全零）。
+    // 3) 续传判定：读旧 meta，校验器一致且 .part 完整时，只重下未完成块。
+    //    与 Plexo `restoreBlocks` 一致——不可验证的进度一律丢弃重下。
+    let validator = Validator::new(head.etag.clone(), head.last_modified.clone());
+    let mut resume_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut resume_progress: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    if let ChunkPlan::Ranged { chunks, .. } = &plan {
+        if let Ok(bytes) = std::fs::read(&meta_path) {
+            if let Ok(old) = serde_json::from_slice::<PartMetadata>(&bytes) {
+                if old.total_bytes == total && old.final_url == head.final_url {
+                    resume_set = old
+                        .resumable_chunks(&validator, head.supports_range, chunks.len())
+                        .into_iter()
+                        .collect();
+                    resume_progress = old.progress;
+                }
+            }
+        }
+    }
+    let has_resume = !resume_set.is_empty();
+
+    // 预分配 .hypernet.part：有续传进度时保留已落盘字节，否则清空重写。
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(true)
+        .truncate(!has_resume)
         .open(&part_path)
         .map_err(|e| anyhow::anyhow!("创建 .part 失败: {e}"))?;
     file.set_len(total)
         .map_err(|e| anyhow::anyhow!("预分配 .part 失败: {e}"))?;
+    // 已恢复块的字节先计入进度（与本次新下载合并）。
+    if has_resume {
+        let resumed: u64 = resume_set.iter().map(|&i| match &plan {
+            ChunkPlan::Ranged { chunks, .. } => chunks[i].len(),
+            _ => 0,
+        }).sum();
+        downloaded.store(resumed, Ordering::Release);
+    }
 
     // 恢复意图先落盘，发布成功后清除；崩溃/取消时留下线索供续传判定。
     let intent_path = sidecar_path(&part_path, ".hypernet.intent.json");
     write_intent(&intent_path, request, &head);
 
-    let validator = Validator::new(head.etag, head.last_modified);
-
+    // 按出口 + 块索引记录已交付字节（Plexo savedProgress 等价物）。
+    // 键为空串表示默认路由（未绑定出口）；续传时先用旧 meta 的进度初始化。
+    let progress: Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>> =
+        Arc::new(std::sync::Mutex::new(resume_progress));
     let egress = request.egress.clone().unwrap_or_default();
     let total_connections = DEFAULT_CONCURRENCY * egress.len().max(1);
 
     let ranged_ok = match plan {
         ChunkPlan::Ranged { chunks, .. } => {
-            let ok = run_ranged(
+            let ranged = run_ranged(
                 &head.final_url,
                 curl,
                 &chunks,
@@ -277,7 +312,12 @@ fn run_download(
                 &egress,
                 total_connections,
                 &dl_ctx,
-            )?;
+                &progress,
+                &resume_set,
+            );
+            // 无论成败都落盘进度：取消/超时后下次只重下未完成块。
+            write_progress_meta(&meta_path, &head.final_url, total, &validator, &progress);
+            let ok = ranged?;
             if !ok {
                 // 服务器对 Range 限速/封禁（如 voidtools 实测 14KB/s）：
                 // 如实降级单流，重置下载计数与文件偏移后重写。
@@ -311,19 +351,8 @@ fn run_download(
     let final_path = publish(&part_path, &request.target_dir, &safe_name, total)?;
     let _ = std::fs::remove_file(&intent_path);
 
-    // 6) 落盘旁车元数据（续传用，本步仅写不读）。
-    let meta = PartMetadata {
-        version: 1,
-        final_url: head.final_url,
-        total_bytes: total,
-        chunk_size: 1 << 20,
-        validator,
-        completed: Vec::new(),
-    };
-    let _ = std::fs::write(
-        sidecar_path(&part_path, ".hypernet.meta.json"),
-        serde_json::to_vec(&meta).unwrap_or_default(),
-    );
+    // 6) 发布成功后清理续传元数据：正式文件已完成，无需保留旁车进度。
+    let _ = std::fs::remove_file(&meta_path);
 
     Ok(final_path)
 }
@@ -339,6 +368,36 @@ fn sidecar_path(part_path: &Path, suffix: &str) -> PathBuf {
             .to_owned()
             + suffix,
     )
+}
+
+/// 落盘按块 + 按出口的进度（Plexo `savedProgress.ts` 的等价物）。
+/// 只记录已验证字节；写失败不阻断下载（进度丢失仅导致下次重下）。
+fn write_progress_meta(
+    path: &Path,
+    final_url: &str,
+    total: u64,
+    validator: &Validator,
+    progress: &Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
+) {
+    let pg = progress.lock().expect("progress lock").clone();
+    let completed: Vec<usize> = if let Some(first) = pg.values().next() {
+        (0..first.len())
+            .filter(|&i| pg.values().map(|c| c.get(i).copied().unwrap_or(0)).sum::<u64>() > 0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let meta = PartMetadata {
+        version: 1,
+        final_url: final_url.to_string(),
+        total_bytes: total,
+        chunk_size: 1 << 20,
+        validator: validator.clone(),
+        completed,
+        progress: pg,
+        complete: false,
+    };
+    let _ = std::fs::write(path, serde_json::to_vec(&meta).unwrap_or_default());
 }
 
 /// 恢复意图：发布前一旦崩溃，可由 part + intent 判定未完成，避免误当正式文件。
@@ -447,15 +506,40 @@ fn run_ranged(
     egress: &[String],
     total_connections: usize,
     ctx: &RequestContext,
+    progress: &Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
+    resume_set: &std::collections::HashSet<usize>,
 ) -> anyhow::Result<bool> {
     // 用通道分发块索引，工作线程竞争领取（工作窃取雏形）。
-    let queue: Arc<std::sync::Mutex<Vec<usize>>> =
-        Arc::new(std::sync::Mutex::new((0..chunks.len()).collect()));
+    let queue: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(
+        (0..chunks.len()).filter(|i| !resume_set.contains(i)).collect(),
+    ));
     // 同出口速度样本与每块重试次数：爬行连接换出口，失败块最多重试两次。
     let speeds: Arc<std::sync::Mutex<Vec<(usize, f64)>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let attempts: Arc<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    // —— Plexo 尾块竞速 + 磁盘背压（v4.19）——
+    // in_flight：当前在飞块（含竞速副本），供 hedge 决策选最慢者；
+    // finished：块完成标记，竞速副本只让第一个完成者累加字节（幂等覆盖）；
+    // hedges_used：每块竞速次数上限，约束重复字节；
+    // avoid：某块在某出口交付失败时记下，避免竞速再走同一出口；
+    // disk：磁盘落盘观察，behind 时禁止竞速（多一个请求只会多一份写入）。
+    let started = Instant::now();
+    let in_flight: Arc<std::sync::Mutex<Vec<HedgeAttempt>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let finished: Arc<Vec<AtomicBool>> = Arc::new(
+        (0..chunks.len())
+            .map(|i| AtomicBool::new(resume_set.contains(&i)))
+            .collect(),
+    );
+    let hedges_used: Arc<std::sync::Mutex<Vec<u32>>> =
+        Arc::new(std::sync::Mutex::new(vec![0; chunks.len()]));
+    let avoid: Arc<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let disk: Arc<std::sync::Mutex<DiskWatch>> =
+        Arc::new(std::sync::Mutex::new(DiskWatch::new()));
+    let policy = TailPolicy::default();
     let mut handles = Vec::new();
 
     // worker 数 = 每出口并发 × 出口数（总连接数）；上限仍受块数约束。
@@ -471,6 +555,12 @@ fn run_ranged(
         let ctx = ctx.clone();
         let speeds = Arc::clone(&speeds);
         let attempts = Arc::clone(&attempts);
+        let in_flight = Arc::clone(&in_flight);
+        let finished = Arc::clone(&finished);
+        let hedges_used = Arc::clone(&hedges_used);
+        let avoid = Arc::clone(&avoid);
+        let disk = Arc::clone(&disk);
+        let progress = Arc::clone(progress);
         // 关键：每个工作线程必须用【独立文件句柄】——try_clone/DuplicateHandle
         // 会共享文件偏移，多线程 seek 相互覆盖导致写错位置。
         let mut file = std::fs::OpenOptions::new()
@@ -481,29 +571,139 @@ fn run_ranged(
         handles.push(thread::spawn(move || -> Result<(), HttpError> {
             // 连接在本出口上被判定爬行后 +1，下一块换到另一出口。
             let mut rotation = 0usize;
+            // 当前 worker 已登记的在飞请求（竞速副本与原始请求写同一块区间）。
+            // (block, slot, started_ms)：每轮请求结束即 take 消费，无需跨轮保存。
+            let n_egress = egress.len().max(1);
             loop {
                 if cancel.load(Ordering::Acquire) {
                     return Err(HttpError::Io("已取消".into()));
                 }
-                let idx = {
+
+                // 1) 取工作：优先队列中的未开始块；队列空则尝试尾块竞速。
+                let next = {
                     let mut q = queue.lock().expect("queue lock");
-                    if q.is_empty() {
-                        break;
-                    }
-                    q.remove(0)
+                    if q.is_empty() { None } else { Some(q.remove(0)) }
                 };
+                let (idx, is_hedge) = match next {
+                    Some(i) => (i, false),
+                    None => {
+                        // 队列空：对最慢的在飞块发起一次竞速（Plexo hedge），
+                        // 有界等待避免所有 worker 同时退出导致尾块无人加速。
+                        let mut picked = None;
+                        for _ in 0..5 {
+                            let now_ms = started.elapsed().as_millis() as u64;
+                            let (writing, held) = {
+                                let fl = in_flight.lock().expect("in_flight lock");
+                                let writing = fl.len();
+                                let held = fl
+                                    .iter()
+                                    .filter(|a| now_ms.saturating_sub(a.started_ms) >= SLOW_BLOCK_MS)
+                                    .count();
+                                (writing, held)
+                            };
+                            {
+                                let mut dw = disk.lock().expect("disk lock");
+                                dw.sample(now_ms, writing, held);
+                            }
+                            let disk_behind = {
+                                let dw = disk.lock().expect("disk lock");
+                                dw.reading() == crate::scheduler::DiskReading::Behind
+                                    && dw.lasted_ms(crate::scheduler::DiskReading::Behind, now_ms)
+                                        >= DISK_PATIENCE_MS
+                            };
+                            let snapshots = {
+                                let fl = in_flight.lock().expect("in_flight lock");
+                                let done: Vec<bool> =
+                                    finished.iter().map(|f| f.load(Ordering::Acquire)).collect();
+                                let used = hedges_used.lock().expect("hedges_used lock").clone();
+                                let sp = speeds.lock().expect("speeds lock").clone();
+                                let av = avoid.lock().expect("avoid lock").clone();
+                                (fl.clone(), done, used, sp, av)
+                            };
+                            let (fl, done, used, sp, av) = snapshots;
+                            let speed_of = |slot: usize| -> f64 {
+                                median_f64(
+                                    sp.iter()
+                                        .filter(|(s, _)| *s == slot)
+                                        .map(|(_, v)| *v)
+                                        .collect(),
+                                )
+                            };
+                            // 竞速出口换一条链路：避免与持有者走同一物理网卡。
+                            let requester_slot = (rotation + 1) % n_egress;
+                            if let Some(t) = hedge_target(
+                                now_ms,
+                                &fl,
+                                &done,
+                                &used,
+                                |b| av.get(&b).copied(),
+                                requester_slot,
+                                speed_of(requester_slot),
+                                speed_of,
+                                &policy,
+                                disk_behind,
+                            ) {
+                                let mut hu = hedges_used.lock().expect("hedges_used lock");
+                                if hu[t] < policy.max_hedges_per_block {
+                                    hu[t] += 1;
+                                    picked = Some(t);
+                                }
+                            }
+                            if picked.is_some()
+                                || in_flight.lock().expect("in_flight lock").is_empty()
+                            {
+                                break;
+                            }
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(HttpError::Io("已取消".into()));
+                            }
+                            thread::sleep(std::time::Duration::from_millis(200));
+                        }
+                        match picked {
+                            Some(i) => (i, true),
+                            None => break,
+                        }
+                    }
+                };
+
                 let chunk = &chunks[idx];
-                // 按块索引轮转出口：多网卡时各块走不同物理链路并行聚合。
-                let slot = (idx + rotation) % egress.len().max(1);
-                let bind = pick_egress(&egress, idx + rotation);
-                let started = Instant::now();
+                let slot = if is_hedge {
+                    (rotation + 1) % n_egress
+                } else {
+                    (idx + rotation) % n_egress
+                };
+                let bind = pick_egress(&egress, if is_hedge { rotation + 1 } else { idx + rotation });
+                let req_started_ms = started.elapsed().as_millis() as u64;
+                in_flight.lock().expect("in_flight lock").push(HedgeAttempt {
+                    block: idx,
+                    egress: slot,
+                    started_ms: req_started_ms,
+                    remaining_bytes: chunk.len(),
+                });
+                let mine = (idx, slot, req_started_ms);
+
                 file.seek(SeekFrom::Start(chunk.start))
                     .map_err(|e| HttpError::Io(e.to_string()))?;
+                let t0 = Instant::now();
                 let result = http::download_chunk_ctx(&url, chunk, &file, &curl, bind, &ctx);
-                let elapsed = started.elapsed();
+                let elapsed = t0.elapsed();
+
+                // 请求结束即移出在飞表（无论成败）。
+                {
+                    let (b, s, t) = mine;
+                    let mut fl = in_flight.lock().expect("in_flight lock");
+                    if let Some(p) = fl
+                        .iter()
+                        .position(|a| a.block == b && a.egress == s && a.started_ms == t)
+                    {
+                        fl.remove(p);
+                    }
+                }
 
                 match result {
                     Ok(()) => {
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        disk.lock().expect("disk lock").landed(now_ms);
                         let speed = chunk.len() as f64 / elapsed.as_secs_f64().max(0.001);
                         let peers: Vec<f64> = {
                             let samples = speeds.lock().expect("speeds lock");
@@ -523,9 +723,25 @@ fn run_ranged(
                             .lock()
                             .expect("speeds lock")
                             .push((slot, speed));
-                        downloaded.fetch_add(chunk.len(), Ordering::AcqRel);
+                        // 幂等累加：竞速副本写同一块，只有第一个完成者计入字节数。
+                        if !finished[idx].swap(true, Ordering::AcqRel) {
+                            downloaded.fetch_add(chunk.len(), Ordering::AcqRel);
+                            attempts.lock().expect("attempts lock").remove(&idx);
+                            // 按出口 + 块记录已验证字节，供下次续传跳过完整块。
+                            let ip = bind.unwrap_or("").to_string();
+                            let mut pg = progress.lock().expect("progress lock");
+                            let column = pg.entry(ip).or_insert_with(|| vec![0; chunks.len()]);
+                            if idx < column.len() {
+                                column[idx] = column[idx].saturating_add(chunk.len());
+                            }
+                        }
                     }
                     Err(e) => {
+                        // 竞速副本失败不影响原始持有者；原始块已被竞速成功则视为完成。
+                        if is_hedge || finished[idx].load(Ordering::Acquire) {
+                            continue;
+                        }
+                        avoid.lock().expect("avoid lock").insert(idx, slot);
                         let tries = {
                             let mut map = attempts.lock().expect("attempts lock");
                             let n = map.entry(idx).or_insert(0);

@@ -4,6 +4,8 @@
 //! 续传时若校验器变更则作废已下载分块；无法验证则降级单流，
 //! 绝不盲目拼接可能来自不同版本文件的块。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +76,10 @@ pub fn decide_resume(
     }
 }
 
-/// `.hypernet.part` 旁车元数据（骨架结构，落盘路径由调用方决定）。
+/// `.hypernet.part` 旁车元数据（落盘路径由调用方决定）。
+///
+/// v4.19 起借鉴 Plexo `savedProgress.ts`：按出口记录每块的**已验证字节数**，
+/// 使续传能只重下未完成块；`progress` 缺省时保持旧 meta 可解析。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartMetadata {
     pub version: u32,
@@ -85,11 +90,59 @@ pub struct PartMetadata {
     pub validator: Validator,
     /// 已完成块索引；判定用 `contains`，写入侧需去重。
     pub completed: Vec<usize>,
+    /// 按出口 IP 记录每块已交付字节（键为 `--interface` 源 IP，空串=默认路由）。
+    /// 每块累加和等于其长度时视为完成；块索引与 `plan_chunks` 的切片一致。
+    #[serde(default)]
+    pub progress: BTreeMap<String, Vec<u64>>,
+    /// 所有块完成（长度未知时无法按字节判定，用此标志）。
+    #[serde(default)]
+    pub complete: bool,
 }
 
 impl PartMetadata {
     pub fn is_complete(&self, total_chunks: usize) -> bool {
-        total_chunks > 0 && (0..total_chunks).all(|i| self.completed.contains(&i))
+        self.complete
+            || (total_chunks > 0 && (0..total_chunks).all(|i| self.completed.contains(&i)))
+    }
+
+    /// 按块+出口恢复进度：返回可跳过的块索引集合。
+    ///
+    /// 与 Plexo `restoreBlocks` 一致：任何一列长度与块数不符、字节数超出块长、
+    /// 或累加和不足（未验证的未完成块）都不作为已完成。校验器变更由
+    /// [`decide_resume`] 在外层判定，不在此处信任磁盘上的字节。
+    pub fn resumable_chunks(
+        &self,
+        current: &Validator,
+        supports_range: bool,
+        chunk_count: usize,
+    ) -> Vec<usize> {
+        if decide_resume(&self.validator, current, supports_range) != IntegrityDecision::Accept {
+            return Vec::new();
+        }
+        if self.final_url.is_empty() || chunk_count == 0 || self.total_bytes == 0 {
+            return Vec::new();
+        }
+        let mut sums = vec![0u64; chunk_count];
+        for (ip, column) in &self.progress {
+            let _ = ip;
+            if column.len() != chunk_count {
+                return Vec::new();
+            }
+            for (i, bytes) in column.iter().enumerate() {
+                sums[i] = sums[i].saturating_add(*bytes);
+            }
+        }
+        (0..chunk_count)
+            .filter(|&i| {
+                // 已验证字节数达到块长才可跳过；块长由 total/chunk_size 推得。
+                let start = i as u64 * self.chunk_size;
+                if start >= self.total_bytes {
+                    return false;
+                }
+                let len = self.chunk_size.min(self.total_bytes - start);
+                sums[i] >= len
+            })
+            .collect()
     }
 }
 
@@ -155,6 +208,8 @@ mod tests {
             chunk_size: 10,
             validator: Validator::new(Some("\"v1\"".into()), None),
             completed: vec![0, 1, 2],
+            progress: BTreeMap::new(),
+            complete: false,
         };
         let json = serde_json::to_string(&meta).expect("serialize");
         let decoded: PartMetadata = serde_json::from_str(&json).expect("deserialize");
@@ -162,5 +217,41 @@ mod tests {
         assert!(decoded.is_complete(3));
         assert!(!decoded.is_complete(4));
         assert!(!decoded.is_complete(0));
+    }
+
+    #[test]
+    fn legacy_meta_without_progress_still_parses() {
+        let json = r#"{"version":1,"final_url":"https://x","total_bytes":100,
+            "chunk_size":10,"validator":{"etag":"\"v1\""},"completed":[]}"#;
+        let meta: PartMetadata = serde_json::from_str(json).expect("legacy parse");
+        assert!(meta.progress.is_empty());
+        assert!(!meta.complete);
+    }
+
+    #[test]
+    fn resumable_chunks_only_full_verified_blocks() {
+        let v = Validator::new(Some("\"v1\"".into()), None);
+        let mut progress = BTreeMap::new();
+        // 双出口：块0 两路合计 10（满），块1 只有 6（不满），块2 满。
+        progress.insert("192.168.1.2".into(), vec![6u64, 6, 10]);
+        progress.insert("10.0.0.5".into(), vec![4u64, 0, 0]);
+        let meta = PartMetadata {
+            version: 1,
+            final_url: "https://x/f".into(),
+            total_bytes: 30,
+            chunk_size: 10,
+            validator: v.clone(),
+            completed: vec![0, 2],
+            progress,
+            complete: false,
+        };
+        assert_eq!(meta.resumable_chunks(&v, true, 3), vec![0, 2]);
+        // 校验器变更：全部作废。
+        let changed = Validator::new(Some("\"v2\"".into()), None);
+        assert!(meta.resumable_chunks(&changed, true, 3).is_empty());
+        // 列长度不符：防御性作废。
+        let mut bad = meta.clone();
+        bad.progress.insert("10.0.0.5".into(), vec![4u64]);
+        assert!(bad.resumable_chunks(&v, true, 3).is_empty());
     }
 }

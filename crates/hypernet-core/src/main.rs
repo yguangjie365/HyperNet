@@ -9,12 +9,14 @@
 
 mod ipc;
 mod logging;
+mod policy;
 mod process;
 mod service;
 mod tunnel;
 mod state;
 mod svc_api;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::thread;
@@ -41,6 +43,9 @@ fn main() {
         Some("--install") => run_install(),
         Some("--uninstall") => run_uninstall(),
         Some("--status") => run_status(),
+        Some("--install-policy") => run_install_policy(args.get(1).map(String::as_str)),
+        Some("--remove-policy") => run_remove_policy(),
+        Some("--policy-status") => run_policy_status(),
         Some("--svc-start") => run_svc_start(),
         Some("--svc-stop") => run_svc_stop(),
         Some("--svc-restart") => run_svc_restart(),
@@ -75,6 +80,9 @@ fn print_help() {
            hypernet-core --install    安装服务（需管理员，走 Service API 不用 sc.exe）\n\
            hypernet-core --uninstall  卸载服务（需管理员）\n\
            hypernet-core --status     查询服务状态\n\
+           hypernet-core --install-policy <bridge.exe>  写入 HKLM SHA256 授信策略（需管理员）\n\
+           hypernet-core --remove-policy  删除授信策略，回退同目录规则（需管理员）\n\
+           hypernet-core --policy-status  查询授信策略状态\n\
            hypernet-core --svc-start  启动服务（需管理员）\n\
            hypernet-core --svc-stop   停止服务（需管理员）\n\
            hypernet-core --svc-restart 重启服务（需管理员）\n\
@@ -288,6 +296,59 @@ fn run_status() -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("查询失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_install_policy(bridge: Option<&str>) -> i32 {
+    let Some(bridge) = bridge else {
+        eprintln!("用法: hypernet-core --install-policy <bridge.exe>");
+        return 2;
+    };
+    match policy::install(Path::new(bridge)) {
+        Ok(p) => {
+            println!("授信策略已安装（两阶段提交完成）");
+            println!("  Bridge 路径 : {}", p.bridge_path.display());
+            println!("  SHA256      : {}", p.bridge_sha256);
+            println!("  Schema      : {}", p.schema);
+            0
+        }
+        Err(e) => {
+            eprintln!("安装授信策略失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_remove_policy() -> i32 {
+    match policy::uninstall() {
+        Ok(()) => {
+            println!("授信策略已删除（回退开发期同目录规则）");
+            0
+        }
+        Err(e) => {
+            eprintln!("删除授信策略失败: {e:#}");
+            1
+        }
+    }
+}
+
+fn run_policy_status() -> i32 {
+    match policy::load() {
+        Ok(Some(p)) => {
+            println!("授信策略: 已安装（优先于同目录规则）");
+            println!("  Bridge 路径 : {}", p.bridge_path.display());
+            println!("  SHA256      : {}", p.bridge_sha256);
+            println!("  Schema      : {}", p.schema);
+            0
+        }
+        Ok(None) => {
+            println!("授信策略: 未安装（当前使用同目录/环境变量/提权规则）");
+            0
+        }
+        Err(e) => {
+            eprintln!("授信策略: 存在但无效（fail-closed，变更操作将被拒绝）: {e:#}");
             1
         }
     }

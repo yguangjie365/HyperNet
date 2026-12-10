@@ -17,6 +17,7 @@ hypernet-config = { path = "../hypernet-config" }
 hypernet-nics = { path = "../hypernet-nics" }
 hypernet-proxy = { path = "../hypernet-proxy" }
 hypernet-downloader = { path = "../hypernet-downloader" }
+sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

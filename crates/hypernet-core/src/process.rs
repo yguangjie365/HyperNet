@@ -103,13 +103,27 @@ fn path_eq(a: &Path, b: &Path) -> bool {
 
 /// 客户端是否允许执行变更操作（`tunnel.start/stop`、`engine.shutdown`）。
 ///
-/// 规则（防本地任意用户借助 LocalSystem 服务提权）：
-/// 1. 客户端映像位于 Core 可执行文件同目录 —— 安装包/构建产物同目录部署；
-/// 2. 或位于 `HYPERNET_TRUSTED_CLIENT_DIRS`（分号分隔）显式配置的目录；
-/// 3. 或客户端令牌已提权（管理员本就有系统控制权）。
+/// 授信优先级（防本地任意用户借助 LocalSystem 服务提权）：
+/// 1. **HKLM SHA256 策略**（生产）：策略存在则 fail-closed——路径与哈希
+///    必须同时匹配，不再回退同目录规则；策略不可读也拒绝。
+/// 2. 客户端映像位于 Core 可执行文件同目录（开发/构建产物）；
+/// 3. 或位于 `HYPERNET_TRUSTED_CLIENT_DIRS`（分号分隔）显式配置的目录；
+/// 4. 或客户端令牌已提权（管理员本就有系统控制权）。
 ///
 /// 只读方法（ping/status）不受此限制，避免切断 UI 的状态展示。
 pub fn is_trusted_client(image: &str, pid: u32) -> bool {
+    // 生产策略优先：一旦安装即独占授信判定（fail-closed）。
+    match crate::policy::load() {
+        Ok(Some(policy)) => {
+            return crate::policy::verify(image, &policy).is_none();
+        }
+        Ok(None) => {} // 未安装策略 → 回退开发期同目录规则
+        Err(e) => {
+            crate::logging::warn(format!("授信策略不可读，拒绝变更操作: {e}"));
+            return false;
+        }
+    }
+
     let core_dir: Option<PathBuf> = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))

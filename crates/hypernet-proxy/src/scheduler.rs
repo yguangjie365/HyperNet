@@ -19,8 +19,15 @@
 //! current[best] -= total_weight              // SWRR 回吐
 //! ```
 //!
-//! 未实现（后续阶段）：滑动窗口容量估计、探索性分配、低置信度状态机。
+//! v4.19 融合 net-merge `sched.go` 与 HypoMux `adaptive_allocation.go`：
+//! - **软抑制**：`effective_weight = weight / (1 + busy)`，等价于 net-merge 的
+//!   `(load+1)/weight` 最少活跃流（倒数单调），但不完全排除忙碌出口；
+//! - **三层优先级**：健康 > 未探测 > 冷却，只用最好的非空层，死链路不分流；
+//! - **随机起点**：平局时从伪随机位置开始打破，避免与到达模式共振；
+//! - **minWeight 下限**：自动容量权重不低于 0.5（见 [`crate::egress`]），
+//!   防止一条慢链路被永久饿死。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 连续超时失败达到该次数，出口进入冷却。
@@ -63,6 +70,8 @@ pub struct Scheduler {
     cooldown_max: Duration,
     /// 手动设置权重的截止时刻（UI 调权后 60s 内自动容量估计不覆盖）。
     manual_until: std::sync::Mutex<Option<Instant>>,
+    /// 平局打破的随机起点（net-merge 防共振：不让固定顺序与到达模式同步）。
+    tie_seed: AtomicU64,
 }
 
 /// 手动权重保护期：UI `set_weight` 后这段时间内 AutoWeighter 不覆盖。
@@ -95,27 +104,28 @@ impl Scheduler {
             cooldown_base: base,
             cooldown_max: max,
             manual_until: std::sync::Mutex::new(None),
+            tie_seed: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
         }
     }
 
     /// 调度一个出口。线程安全。
     ///
-    /// 规则：
-    /// 1. SWRR 累积决定基线分布（权重比例、平滑轮转）；
-    /// 2. **忙碌出口（busy > 0）排除出候选**，其配额转移给空闲者——
-    ///    语义是"饱和抑制"，比除法公式可预测（除法会让被抑制者
-    ///    的累积值无界增长、最终压过抑制）；
-    /// 3. **冷却中的出口（连续超时未恢复）同样排除**（P1 健康管理）；
-    /// 4. **被排除者的累积值重置为 0**（审查 MN-1）：若持续累加，恢复时
-    ///    current 远高于他人，会连续被选中造成与权重无关的调度突发；
-    ///    重置即从公平起点重新参与（等权场景恢复后立即恢复交替）；
-    /// 5. 候选为空（全员忙碌或全员冷却）则全员参与（总得选一个）。
+    /// 分层 + 软抑制（v4.19，融合 net-merge `sched.go`）：
+    /// 1. **三层优先级**：健康（tier 0）> 未探测（tier 1）> 冷却（tier 2），
+    ///    只用最好的非空层——死链路不分流；全层为空则退到最低层（总得选一个）。
+    ///    本项目的"未探测"由冷却到期前的惰性检查覆盖，故当前占用 tier 0/2。
+    /// 2. **有效权重软抑制**：`effective = weight / (1 + busy)`，等价于
+    ///    net-merge 的 `(load+1)/weight` 最少活跃流（倒数单调）。忙碌出口
+    ///    概率降低但不被完全排除——避免固定排除导致的可用容量浪费。
+    /// 3. **SWRR 累积**：`current[i] += effective[i]`，`best = argmax(current)`，
+    ///    `current[best] -= sum(effective)`。busy 全 0 时退化为经典 SWRR，
+    ///    保持 2:1 精确分布与串行轮转（回归测试覆盖）。
+    /// 4. **随机起点**：平局时从伪随机位置开始比较，避免与到达模式共振。
+    /// 5. **冷却恢复重置**：被排除层出口的 current 归零，防止恢复后突发（MN-1）。
     pub fn pick(&self) -> usize {
         let mut slots = self.slots.lock().unwrap();
-        let total: f64 = slots.iter().map(|s| s.weight).sum();
-
-        for s in slots.iter_mut() {
-            s.current += s.weight;
+        if slots.is_empty() {
+            return 0;
         }
 
         // 冷却到期的出口就地恢复（惰性检查，省一个定时器线程）
@@ -128,26 +138,49 @@ impl Scheduler {
             }
         }
 
-        let mut candidates: Vec<usize> = Vec::new();
-        for (i, s) in slots.iter().enumerate() {
-            if s.busy == 0 && s.cooldown_until.is_none() {
-                candidates.push(i);
-            }
-        }
-        if candidates.is_empty() {
-            candidates = (0..slots.len()).collect();
-        } else if candidates.len() < slots.len() {
-            // 有出口被排除：重置其累积值，防止恢复后突发（MN-1）
-            for i in 0..slots.len() {
-                if !candidates.contains(&i) {
-                    slots[i].current = 0.0;
-                }
-            }
+        // 分层：tier 0 = 健康，tier 2 = 冷却；只用最好的非空层。
+        let healthy: Vec<usize> = (0..slots.len())
+            .filter(|&i| slots[i].cooldown_until.is_none())
+            .collect();
+        let cooling: Vec<usize> = (0..slots.len())
+            .filter(|&i| slots[i].cooldown_until.is_some())
+            .collect();
+        let (candidates, excluded) = if !healthy.is_empty() {
+            (healthy, cooling)
+        } else if !cooling.is_empty() {
+            (cooling, Vec::new())
+        } else {
+            ((0..slots.len()).collect(), Vec::new())
+        };
+        // 被排除层恢复时用公平起点重新参与（MN-1）。
+        for i in excluded {
+            slots[i].current = 0.0;
         }
 
-        let mut best = candidates[0];
-        let mut best_score = f64::NEG_INFINITY;
+        // 有效权重 = weight / (1 + busy)：软抑制忙碌出口。
+        let mut effective = Vec::with_capacity(candidates.len());
+        let mut total = 0.0_f64;
         for &i in &candidates {
+            let e = slots[i].weight / (1.0 + slots[i].busy as f64);
+            effective.push(e);
+            total += e;
+        }
+        if total <= 0.0 {
+            total = candidates.len() as f64;
+            for e in effective.iter_mut() {
+                *e = 1.0;
+            }
+        }
+        for (k, &i) in candidates.iter().enumerate() {
+            slots[i].current += effective[k];
+        }
+
+        // 随机起点 + argmax（严格大于 → 平局时起点位置胜出）。
+        let start = (self.tie_seed.fetch_add(1, Ordering::Relaxed) as usize) % candidates.len();
+        let mut best = candidates[start];
+        let mut best_score = slots[best].current;
+        for k in 1..candidates.len() {
+            let i = candidates[(start + k) % candidates.len()];
             if slots[i].current > best_score {
                 best_score = slots[i].current;
                 best = i;
@@ -339,13 +372,25 @@ mod tests {
     #[test]
     fn busy_bias_suppresses_loaded_egress() {
         let s = Scheduler::with_weights(vec![1.0, 1.0]);
-        // 出口 0 挂 10 条连接
+        // 出口 0 挂 10 条连接：有效权重 1/11 vs 1，分布约 1:11。
         for _ in 0..10 {
             s.busy_inc(0);
         }
-        let c = distribution(&s, 2, 10);
-        assert_eq!(c, vec![0, 10], "busy 高的出口应被完全抑制");
+        let c = distribution(&s, 2, 110);
+        assert!(
+            c[0] <= 15,
+            "busy 高的出口应被软抑制（110 次中不超过约 10 次）: {c:?}"
+        );
+        assert!(c[1] >= 95, "空闲出口应获得绝大多数连接: {c:?}");
         assert_eq!(s.busy_snapshot(), vec![10, 0]);
+    }
+
+    #[test]
+    fn random_start_does_not_break_exact_weight_ratio() {
+        // 随机起点只影响平局打破，不改变长期权重比例。
+        let s = Scheduler::with_weights(vec![2.0, 1.0]);
+        let c = distribution(&s, 2, 300);
+        assert_eq!(c, vec![200, 100], "随机起点不得改变 2:1 精确分布");
     }
 
     #[test]

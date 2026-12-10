@@ -267,15 +267,54 @@ mod capacity_tests {
 
     #[test]
     fn auto_weights_normalizes_and_clamps() {
-        // 100:1 的容量比会被压到比例下限（慢链路 0.25）→ 相对权重 [1.0, 0.25]
+        // HypoMux 50/50：100:1 → mixed [0.745, 0.255]，归一化后慢链路 0.342，
+        // 被 minWeight=0.5 抬升 → [1.0, 0.5]。保底确保慢链路不被饿死。
         let w = auto_weights(&[Some(100.0), Some(1.0)]).unwrap();
         assert!((w[0] - 1.0).abs() < 1e-9, "最快链路权重 = 1.0");
-        assert!((w[1] - AUTO_WEIGHT_MIN).abs() < 1e-9, "慢链路比例应被抬到下限");
+        assert!((w[1] - AUTO_WEIGHT_MIN).abs() < 1e-9, "慢链路比例应被抬到 minWeight");
         assert!(w[0] > w[1], "快链路权重仍应显著更高");
 
-        // 正常比例 2:1 → 相对权重 [1.0, 0.5]，SWRR 按比例消费
+        // 2:1 → mixed [0.583, 0.417]：比例被 50% 保底压缩到 1.4（不再等于容量比）。
         let w = auto_weights(&[Some(2.0), Some(1.0)]).unwrap();
-        assert!((w[0] / w[1] - 2.0).abs() < 1e-6, "权重比应等于容量比");
+        assert!((w[0] / w[1] - 1.4).abs() < 0.02, "50% 保底应压缩极端比例: {w:?}");
+        assert!(w[0] > w[1], "快链路仍应更高");
+    }
+
+    #[test]
+    fn adaptive_allocator_guards_throughput_drop_and_cools_down() {
+        let mut a = AdaptiveAllocator::new(2);
+        let now = Instant::now();
+        // 建立基准并允许一次调整。
+        assert!(!a.observe(&[Some(100.0), Some(50.0)], 150.0, now));
+        // 吞吐骤降 50% → 回退均分 + 冷却。
+        assert!(a.observe(&[Some(100.0), Some(50.0)], 70.0, now + Duration::from_secs(1)));
+        let shares = a.shares_for_test();
+        assert!((shares[0] - shares[1]).abs() < 1e-9, "守卫期应回退均分: {shares:?}");
+        // 冷却期内即使吞吐恢复也不调整。
+        assert!(a.observe(&[Some(100.0), Some(50.0)], 150.0, now + Duration::from_secs(2)));
+        // 冷却结束后恢复调整。
+        assert!(!a.observe(
+            &[Some(100.0), Some(50.0)],
+            150.0,
+            now + THROUGHPUT_COOLDOWN + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn adaptive_allocator_caps_step_size() {
+        let mut a = AdaptiveAllocator::new(2);
+        let now = Instant::now();
+        a.observe(&[Some(100.0), Some(50.0)], 150.0, now);
+        let before = a.shares_for_test().to_vec();
+        a.observe(&[Some(1.0), Some(100.0)], 101.0, now + Duration::from_secs(1));
+        let after = a.shares_for_test();
+        for i in 0..2 {
+            assert!(
+                (after[i] - before[i]).abs() <= MAX_WEIGHT_STEP + 1e-9,
+                "单次调整不得超过 {MAX_WEIGHT_STEP}: {} → {}",
+                before[i], after[i]
+            );
+        }
     }
 }
 
@@ -353,12 +392,29 @@ pub const WINDOW_SECS: u64 = 10;
 /// 容量观测门槛：窗口吞吐低于此值不视为容量证据（空闲/偶发流量
 /// 的吞吐只反映当前分配量，不代表链路容量）。
 pub const MIN_CAPACITY_SAMPLE_BPS: f64 = 512.0 * 1024.0;
-/// 容量 EMA 平滑系数（新观测权重）。容量估计必须保守。
-pub const CAPACITY_EMA_ALPHA: f64 = 0.3;
-/// 自动权重下限：防止观测抖动把某出口压到接近 0。
-pub const AUTO_WEIGHT_MIN: f64 = 0.25;
+/// 容量 EMA 快涨时间常数（net-merge `sched.go`：τ=2s）。
+/// 链路变快时迅速跟进，避免低估刚恢复的链路。
+pub const CAPACITY_TAU_RISE_SECS: f64 = 2.0;
+/// 容量 EMA 慢落时间常数（net-merge `sched.go`：τ=30s）。
+/// 链路变慢时保守下降，避免一次突发把好链路打入冷宫。
+pub const CAPACITY_TAU_FALL_SECS: f64 = 30.0;
+/// 容量 EMA 上涨系数（由 τ=2s 与 5s 周期推出：1-exp(-5/2)≈0.918）。
+pub const CAPACITY_EMA_ALPHA_RISE: f64 = 0.918;
+/// 容量 EMA 下降系数（由 τ=30s 与 5s 周期推出：1-exp(-5/30)≈0.154）。
+pub const CAPACITY_EMA_ALPHA_FALL: f64 = 0.154;
+/// 自动权重下限（net-merge `minWeight=0.5`）：慢链路仍获约 1/3 新连接，
+/// 防止一次不巧的早期采样把链路永久饿死；0.25 实测过长恢复期。
+pub const AUTO_WEIGHT_MIN: f64 = 0.5;
 /// 自动权重更新周期。
 pub const AUTO_WEIGHT_PERIOD: Duration = Duration::from_secs(5);
+/// HypoMux `adaptive_allocation.go`：保底均分占比（另 50% 按观测速率）。
+pub const UNIFORM_SHARE: f64 = 0.5;
+/// 吞吐相对基准下降超过此比例 → 回退均分并冷却（HypoMux 的 0.9）。
+pub const THROUGHPUT_GUARD_RATIO: f64 = 0.9;
+/// 吞吐守卫冷却时长（HypoMux 的 30s）。
+pub const THROUGHPUT_COOLDOWN: Duration = Duration::from_secs(30);
+/// 单次权重调整步长上限（HypoMux 的 0.05）。
+pub const MAX_WEIGHT_STEP: f64 = 0.05;
 
 /// 每出口滑动窗口吞吐计量。时间轴为相对秒（由调用方注入，纯函数可测）。
 ///
@@ -415,29 +471,138 @@ impl ThroughputMeter {
     }
 }
 
-/// 自动权重计算的纯逻辑（可单测）。
+/// 自动权重目标计算（HypoMux `adaptive_allocation.go` 的 50/50 混合，可单测）。
 ///
-/// 输入每出口的容量 EMA（None = 尚无有效观测）。全部出口都有观测
-/// 且最大值 > 0 才产出权重；单出口池返回 None（无调度可言）。
+/// `target[i] = 0.5/N + 0.5 × rate[i]/Σrate`：
+/// - 一半预算始终均分，每条出口在稳态至少拿到 `1/(2N)`；
+/// - 另一半按观测速率分配，快链路拿到更多但不会挤占慢链路的保底。
 ///
-/// 返回**相对权重**（容量最大者为 1.0），慢链路相对比例不低于
-/// [`AUTO_WEIGHT_MIN`]——绝对值无意义，SWRR 只消费相对比例，
-/// 约束必须作用在比例上（对归一化后的绝对值做 clamp 是无效的，
-/// 第一版就错在这里，测试抓到）。
+/// 返回**相对权重**（最大者为 1.0），慢链路相对比例不低于
+/// [`AUTO_WEIGHT_MIN`]。绝对值无意义，SWRR 只消费相对比例，
+/// 约束必须作用在比例上（对归一化后的绝对值做 clamp 无效）。
 pub fn auto_weights(ema: &[Option<f64>]) -> Option<Vec<f64>> {
     if ema.len() < 2 || ema.iter().any(Option::is_none) {
         return None;
     }
     let vals: Vec<f64> = ema.iter().map(|v| v.unwrap()).collect();
-    let max = vals.iter().copied().fold(0.0, f64::max);
+    let total: f64 = vals.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let n = vals.len() as f64;
+    let mixed: Vec<f64> = vals
+        .iter()
+        .map(|&v| UNIFORM_SHARE / n + (1.0 - UNIFORM_SHARE) * v / total)
+        .collect();
+    let max = mixed.iter().copied().fold(0.0, f64::max);
     if max <= 0.0 {
         return None;
     }
-    Some(
-        vals.iter()
-            .map(|v| (v / max).clamp(AUTO_WEIGHT_MIN, 1.0))
-            .collect(),
-    )
+    Some(mixed.iter().map(|&v| (v / max).clamp(AUTO_WEIGHT_MIN, 1.0)).collect())
+}
+
+/// 自适应分配状态机（HypoMux `adaptiveAllocation`）。
+///
+/// 在纯目标权重之上叠加三项保护：
+/// 1. **步长封顶**：单次调整不超过 [`MAX_WEIGHT_STEP`]，不追瞬时噪声；
+/// 2. **吞吐守卫**：总吞吐跌破基准的 90% 时回退均分并冷却 30s——
+///    权重改动本身可能有害，用真实吞吐验证后再继续；
+/// 3. **需求不足不调整**：观测样本不足时保持均分。
+#[derive(Debug)]
+pub struct AdaptiveAllocator {
+    shares: Vec<f64>,
+    reference: f64,
+    cooldown_until: Option<Instant>,
+    allocations: usize,
+}
+
+impl AdaptiveAllocator {
+    pub fn new(n: usize) -> Self {
+        Self {
+            shares: vec![1.0 / n.max(1) as f64; n],
+            reference: 0.0,
+            cooldown_until: None,
+            allocations: 0,
+        }
+    }
+
+    fn uniform(&mut self) {
+        let n = self.shares.len().max(1) as f64;
+        for s in self.shares.iter_mut() {
+            *s = 1.0 / n;
+        }
+    }
+
+    /// 一次观测调整。返回是否处于冷却（供上层跳过自动覆盖）。
+    ///
+    /// `rates`：每出口近期容量 EMA；`total_rate`：当前总吞吐基准；
+    /// `now`：调用时刻。样本不齐或全零时回退均分。
+    pub fn observe(&mut self, rates: &[Option<f64>], total_rate: f64, now: Instant) -> bool {
+        if self.shares.len() < 2 {
+            return false;
+        }
+        if rates.len() != self.shares.len() || rates.iter().any(Option::is_none) || total_rate <= 0.0
+        {
+            self.uniform();
+            self.reference = 0.0;
+            return false;
+        }
+        if self.cooldown_until.is_some_and(|t| t > now) {
+            self.uniform();
+            return true;
+        }
+        self.cooldown_until = None;
+
+        // 吞吐守卫：先建立基准，之后跌幅超过阈值即回退 + 冷却。
+        if self.reference <= 0.0 {
+            self.reference = total_rate;
+        } else if total_rate < self.reference * THROUGHPUT_GUARD_RATIO {
+            self.uniform();
+            self.cooldown_until = Some(now + THROUGHPUT_COOLDOWN);
+            self.reference = 0.0;
+            return true;
+        } else {
+            // 基准慢跟随上升，避免一次突增抬高门槛。
+            self.reference += 0.2 * (total_rate - self.reference);
+        }
+
+        let Some(target) = auto_weights(rates) else {
+            self.uniform();
+            return false;
+        };
+        let max_change = self
+            .shares
+            .iter()
+            .zip(&target)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        if max_change < 0.02 {
+            return false;
+        }
+        let step = (MAX_WEIGHT_STEP / max_change).min(1.0);
+        for (a, b) in self.shares.iter_mut().zip(&target) {
+            *a += step * (b - *a);
+        }
+        self.allocations += 1;
+        false
+    }
+
+    /// 归一化到"最快者=1.0"的相对权重，供 SWRR 消费。
+    pub fn weights(&self) -> Vec<f64> {
+        let max = self.shares.iter().copied().fold(0.0, f64::max);
+        if max <= 0.0 {
+            return vec![1.0; self.shares.len()];
+        }
+        self.shares
+            .iter()
+            .map(|s| (s / max).clamp(AUTO_WEIGHT_MIN, 1.0))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn shares_for_test(&self) -> &[f64] {
+        &self.shares
+    }
 }
 
 /// 自动权重线程（P1）：周期性把容量估计写入调度器权重。
@@ -459,6 +624,7 @@ impl AutoWeighter {
             .spawn(move || {
                 let n = pool.adapters().len();
                 let mut ema: Vec<Option<f64>> = vec![None; n];
+                let mut allocator = AdaptiveAllocator::new(n);
                 loop {
                     if stop_flag.load(Ordering::Relaxed) {
                         return;
@@ -479,15 +645,24 @@ impl AutoWeighter {
                         if tput < MIN_CAPACITY_SAMPLE_BPS {
                             continue;
                         }
+                        // 快涨慢 decay：上升用 τ=2s，下降用 τ=30s。
                         ema[i] = Some(match ema[i] {
-                            Some(e) => CAPACITY_EMA_ALPHA * tput + (1.0 - CAPACITY_EMA_ALPHA) * e,
+                            Some(e) if tput < e => {
+                                CAPACITY_EMA_ALPHA_FALL * tput
+                                    + (1.0 - CAPACITY_EMA_ALPHA_FALL) * e
+                            }
+                            Some(e) => {
+                                CAPACITY_EMA_ALPHA_RISE * tput
+                                    + (1.0 - CAPACITY_EMA_ALPHA_RISE) * e
+                            }
                             None => tput,
                         });
                     }
-                    if let Some(w) = auto_weights(&ema) {
-                        for (i, weight) in w.iter().enumerate() {
-                            pool.scheduler().set_weight_auto(i, *weight);
-                        }
+                    let total: f64 = ema.iter().map(|v| v.unwrap_or(0.0)).sum();
+                    // observe 内部已处理吞吐守卫（回退均分 + 冷却）与步长封顶。
+                    allocator.observe(&ema, total, Instant::now());
+                    for (i, weight) in allocator.weights().iter().enumerate() {
+                        pool.scheduler().set_weight_auto(i, *weight);
                     }
                 }
             })
