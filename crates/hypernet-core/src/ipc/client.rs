@@ -325,3 +325,10 @@ pub fn tunnel_status(pipe_path: &str) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&r)?);
     Ok(())
 }
+
+/// `--download-list`：列出全部接管任务（含每出口字节贡献，诊断/回归用）。
+pub fn download_list(pipe_path: &str) -> Result<()> {
+    let r = rpc_call(pipe_path, proto::methods::DOWNLOAD_LIST, serde_json::Value::Null)?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}

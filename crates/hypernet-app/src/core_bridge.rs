@@ -28,6 +28,9 @@ pub struct CoreProbe {
     /// `TunnelStatusResult`（原样透传给前端）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<serde_json::Value>,
+    /// 真实接管任务列表（download.list），UI 任务卡数据源。
+    #[serde(default)]
+    pub downloads: Vec<proto::DownloadStatusResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -185,10 +188,14 @@ pub async fn core_probe() -> CoreProbe {
                     rpc_call(proto::methods::TUNNEL_STATUS, serde_json::Value::Null)
                 })
                 .ok();
+                // 下载任务是 UI 任务卡的唯一真实数据源；失败时给空列表，
+                // 由前端保留演示卡而非误判 Core 离线。
+                let downloads = fetch_downloads().unwrap_or_default();
                 CoreProbe {
                     running: true,
                     status: Some(status),
                     tunnel,
+                    downloads,
                     error: None,
                 }
             }
@@ -196,6 +203,7 @@ pub async fn core_probe() -> CoreProbe {
                 running: true,
                 status: None,
                 tunnel: None,
+                downloads: Vec::new(),
                 error: Some(format!("状态字段解析失败: {e}")),
             },
         },
@@ -203,9 +211,20 @@ pub async fn core_probe() -> CoreProbe {
             running: false,
             status: None,
             tunnel: None,
+            downloads: Vec::new(),
             error: Some(e),
         },
     }
+}
+
+/// 读取全部接管任务（download.list）。单独封装以便超时/解析失败时降级为空。
+fn fetch_downloads() -> Result<Vec<proto::DownloadStatusResult>, String> {
+    let v = run_with_timeout(FAST_TIMEOUT, || {
+        rpc_call(proto::methods::DOWNLOAD_LIST, serde_json::Value::Null)
+    })?;
+    let list: proto::DownloadListResult =
+        serde_json::from_value(v).map_err(|e| format!("download.list 解析失败: {e}"))?;
+    Ok(list.tasks)
 }
 
 /// 启动数据面。

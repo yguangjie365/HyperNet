@@ -50,12 +50,25 @@ pub enum TaskState {
 
 #[derive(Debug, Clone)]
 pub struct TaskStatus {
+    pub task_id: String,
     pub state: TaskState,
     pub downloaded: u64,
     pub total: Option<u64>,
     pub speed_bps: u64,
     pub path: Option<String>,
     pub error: Option<String>,
+    /// 原始文件名（UI 任务卡展示）。
+    pub filename: String,
+    /// 下载 URL（UI 诊断用）。
+    pub url: String,
+    /// 绑定出口源 IP 列表；空 = 默认路由直连。
+    pub egress: Vec<String>,
+    /// 每出口已交付字节（按出口 IP 聚合的分块进度），聚合加速的直接证据。
+    pub per_egress_bytes: Vec<(String, u64)>,
+    /// 分块总数；0 = 单流。
+    pub chunks_total: usize,
+    /// 已完成分块数。
+    pub chunks_done: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +115,14 @@ pub struct DownloadTask {
     error: Arc<std::sync::Mutex<Option<String>>>,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    /// 任务元信息（UI 任务卡展示）。
+    filename: String,
+    url: String,
+    egress: Vec<String>,
+    /// 每出口 + 每块已交付字节。由 run_download 的后台线程实时写入，
+    /// status() 读取聚合值作为聚合加速证据。
+    progress: Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
+    chunks_total: Arc<std::sync::Mutex<usize>>,
 }
 
 impl DownloadTask {
@@ -117,13 +138,38 @@ impl DownloadTask {
         } else {
             0
         };
+        // 按出口聚合已交付字节：进度表键为出口 IP（空串=默认路由），
+        // 值为各块字节向量。求和即该出口的累计贡献。
+        let progress_guard = self.progress.lock().expect("progress lock");
+        let mut per_egress_bytes: Vec<(String, u64)> = progress_guard
+            .iter()
+            .map(|(ip, blocks)| (ip.clone(), blocks.iter().copied().sum::<u64>()))
+            .filter(|(_, bytes)| *bytes > 0)
+            .collect();
+        per_egress_bytes.sort_by(|a, b| b.1.cmp(&a.1));
+        // 已完成块数：幂等累加保证每个块只被一个出口记入进度表，
+        // 统计所有块的非零条目即已完成块数。
+        let chunks_done = progress_guard
+            .values()
+            .flat_map(|blocks| blocks.iter())
+            .filter(|&&b| b > 0)
+            .count();
+        drop(progress_guard);
+        let chunks_total = *self.chunks_total.lock().expect("chunks_total lock");
         TaskStatus {
+            task_id: self.id.clone(),
             state,
             downloaded,
             total,
             speed_bps: speed,
             path,
             error,
+            filename: self.filename.clone(),
+            url: self.url.clone(),
+            egress: self.egress.clone(),
+            per_egress_bytes,
+            chunks_total,
+            chunks_done,
         }
     }
 
@@ -182,6 +228,14 @@ impl DownloadManager {
         let path = Arc::new(std::sync::Mutex::new(None));
         let error = Arc::new(std::sync::Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
+        let progress: Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>> =
+            Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let chunks_total = Arc::new(std::sync::Mutex::new(0usize));
+
+        // 元信息在 move request 进后台线程前先提取，供 UI 查询。
+        let filename = request.filename.clone();
+        let url = request.url.clone();
+        let egress = request.egress.clone().unwrap_or_default();
 
         let task = Arc::new(DownloadTask {
             id: id.clone(),
@@ -192,12 +246,25 @@ impl DownloadManager {
             error: Arc::clone(&error),
             cancel: Arc::clone(&cancel),
             started: Instant::now(),
+            filename,
+            url,
+            egress,
+            progress: Arc::clone(&progress),
+            chunks_total: Arc::clone(&chunks_total),
         });
 
         // 后台线程执行真实下载；状态通过 Arc 共享给查询方。
         let task_for_thread = Arc::clone(&task);
         let handle = thread::spawn(move || {
-            let result = run_download(&request, &curl, &cancel, &downloaded, &total);
+            let result = run_download(
+                &request,
+                &curl,
+                &cancel,
+                &downloaded,
+                &total,
+                &progress,
+                &chunks_total,
+            );
             match result {
                 Ok(final_path) => {
                     *path.lock().expect("path lock") = Some(final_path.to_string_lossy().to_string());
@@ -255,6 +322,17 @@ impl DownloadManager {
             .map(|t| t.status())
     }
 
+    /// 列出全部接管任务的实时状态（供 UI `download.list` 查询）。
+    /// 返回顺序为创建顺序；UI 侧按需倒序展示最新任务在前。
+    pub fn list(&self) -> Vec<TaskStatus> {
+        self.tasks
+            .lock()
+            .expect("tasks lock")
+            .iter()
+            .map(|t| t.status())
+            .collect()
+    }
+
     pub fn cancel(&self, id: &str) -> bool {
         self.tasks
             .lock()
@@ -276,6 +354,8 @@ fn run_download(
     cancel: &Arc<AtomicBool>,
     downloaded: &Arc<AtomicU64>,
     total_out: &Arc<std::sync::Mutex<Option<u64>>>,
+    progress: &Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
+    chunks_total_out: &Arc<std::sync::Mutex<usize>>,
 ) -> anyhow::Result<PathBuf> {
     // 1) 探测（GET Range 优先，HEAD 兜底），得到最终 URL 与元信息。
     //    Cookie 按「原始 URL → 最终 URL」两次过滤，重定向不泄漏登录态。
@@ -361,8 +441,9 @@ fn run_download(
 
     // 按出口 + 块索引记录已交付字节（Plexo savedProgress 等价物）。
     // 键为空串表示默认路由（未绑定出口）；续传时先用旧 meta 的进度初始化。
-    let progress: Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>> =
-        Arc::new(std::sync::Mutex::new(resume_progress));
+    // 进度表由 DownloadTask 持有，UI 通过 download.list 读取以展示每出口贡献。
+    *progress.lock().expect("progress lock") = resume_progress;
+    *chunks_total_out.lock().expect("chunks_total lock") = plan.chunk_count();
     let egress = request.egress.clone().unwrap_or_default();
     let total_connections = DEFAULT_CONCURRENCY * egress.len().max(1);
 
@@ -380,13 +461,13 @@ fn run_download(
                 &egress,
                 total_connections,
                 &dl_ctx,
-                &progress,
+                progress,
                 &resume_set,
                 if_range.as_deref(),
                 &validator_changed,
             );
             // 无论成败都落盘进度：取消/超时后下次只重下未完成块。
-            write_progress_meta(&meta_path, &head.final_url, total, &validator, &progress);
+            write_progress_meta(&meta_path, &head.final_url, total, &validator, progress);
             let mut ok = ranged?;
             if validator_changed.load(Ordering::Acquire) {
                 // P2-03：续传途中服务端校验器变更。探测阶段的 If-Range 已通过，
@@ -409,12 +490,12 @@ fn run_download(
                     &egress,
                     total_connections,
                     &dl_ctx,
-                    &progress,
+                    progress,
                     &std::collections::HashSet::new(),
                     None,
                     &Arc::new(AtomicBool::new(false)),
                 )?;
-                write_progress_meta(&meta_path, &head.final_url, total, &validator, &progress);
+                write_progress_meta(&meta_path, &head.final_url, total, &validator, progress);
                 ok = retry;
             }
             if !ok {

@@ -834,22 +834,7 @@ fn dispatch(
             };
             match state.downloads.status(&params.task_id) {
                 Some(st) => {
-                    let state_code = match st.state {
-                        hypernet_downloader::engine::TaskState::Pending => proto::DownloadState::Pending,
-                        hypernet_downloader::engine::TaskState::Running => proto::DownloadState::Running,
-                        hypernet_downloader::engine::TaskState::Completed => proto::DownloadState::Completed,
-                        hypernet_downloader::engine::TaskState::Canceled => proto::DownloadState::Canceled,
-                        hypernet_downloader::engine::TaskState::Failed => proto::DownloadState::Failed,
-                    };
-                    let result = proto::DownloadStatusResult {
-                        task_id: params.task_id.clone(),
-                        state: state_code,
-                        downloaded: st.downloaded,
-                        total: st.total,
-                        speed_bps: st.speed_bps,
-                        path: st.path,
-                        error: st.error,
-                    };
+                    let result = task_status_to_proto(params.task_id.clone(), st);
                     proto::Response::ok(
                         req.id.clone(),
                         serde_json::to_value(result).unwrap_or_default(),
@@ -883,6 +868,12 @@ fn dispatch(
                     speed_bps: 0,
                     path: None,
                     error: None,
+                    filename: String::new(),
+                    url: String::new(),
+                    egress: Vec::new(),
+                    per_egress_bytes: Vec::new(),
+                    chunks_total: 0,
+                    chunks_done: 0,
                 };
                 proto::Response::ok(
                     req.id.clone(),
@@ -897,11 +888,55 @@ fn dispatch(
             }
         }
 
+        DOWNLOAD_LIST => {
+            // UI 任务卡数据源：返回全部接管任务（含每出口字节贡献）。
+            let tasks = state
+                .downloads
+                .list()
+                .into_iter()
+                .map(|st| task_status_to_proto(st.task_id.clone(), st))
+                .collect();
+            let result = proto::DownloadListResult { tasks };
+            proto::Response::ok(
+                req.id.clone(),
+                serde_json::to_value(result).unwrap_or_default(),
+            )
+        }
+
         other => proto::Response::err(
             req.id.clone(),
             proto::errors::UNKNOWN_METHOD,
             format!("未知方法: {other}"),
         ),
+    }
+}
+
+/// 下载引擎 TaskStatus → 协议 DownloadStatusResult 的统一映射。
+fn task_status_to_proto(
+    task_id: String,
+    st: hypernet_downloader::engine::TaskStatus,
+) -> proto::DownloadStatusResult {
+    let state_code = match st.state {
+        hypernet_downloader::engine::TaskState::Pending => proto::DownloadState::Pending,
+        hypernet_downloader::engine::TaskState::Running => proto::DownloadState::Running,
+        hypernet_downloader::engine::TaskState::Completed => proto::DownloadState::Completed,
+        hypernet_downloader::engine::TaskState::Canceled => proto::DownloadState::Canceled,
+        hypernet_downloader::engine::TaskState::Failed => proto::DownloadState::Failed,
+    };
+    proto::DownloadStatusResult {
+        task_id,
+        state: state_code,
+        downloaded: st.downloaded,
+        total: st.total,
+        speed_bps: st.speed_bps,
+        path: st.path,
+        error: st.error,
+        filename: st.filename,
+        url: st.url,
+        egress: st.egress,
+        per_egress_bytes: st.per_egress_bytes,
+        chunks_total: st.chunks_total,
+        chunks_done: st.chunks_done,
     }
 }
 

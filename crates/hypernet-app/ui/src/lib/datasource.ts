@@ -12,9 +12,11 @@ import type {
   AppRule,
   AppTask,
   Chunk,
+  DownloadStatus,
   DownloadTask,
   Link,
   LinkId,
+  LinkShare,
   Snapshot,
   StreamRow,
 } from './types'
@@ -70,6 +72,23 @@ export interface CoreStatusProbe {
         }[]
       | null
   } | null
+  /** 真实接管任务列表（download.list），驱动任务卡。 */
+  downloads?: {
+    task_id: string
+    state: 'pending' | 'running' | 'completed' | 'canceled' | 'failed'
+    downloaded: number
+    total: number | null
+    speed_bps: number
+    path: string | null
+    error: string | null
+    filename: string
+    url: string
+    egress: string[]
+    /** 每出口已交付字节 [[ip, bytes]]，聚合加速证据。 */
+    per_egress_bytes: [string, number][]
+    chunks_total: number
+    chunks_done: number
+  }[]
   error?: string
 }
 
@@ -178,6 +197,82 @@ function baseSpeed(kind: Link['kind']): number {
   return 8
 }
 
+/**
+ * 把 Core 上报的真实接管任务转成 UI 的 DownloadTask。
+ *
+ * 聚合证据：per_egress_bytes 是「每出口源 IP 已交付字节」。按出口 IP 匹配
+ * 链路（ipv4 相等）映射到 LinkId；匹配不到的出口用 `other` 中性展示，
+ * 绝不借用某条链路的 accent 冒充——这是实机观测而非演示数据。
+ */
+function realDownloadTask(
+  t: NonNullable<CoreStatusProbe['downloads']>[number],
+  links: Link[],
+): DownloadTask {
+  const stateToStatus: Record<string, DownloadStatus> = {
+    pending: 'active',
+    running: 'active',
+    completed: 'complete',
+    canceled: 'error',
+    failed: 'error',
+  }
+  const totalBytes = t.total ?? 0
+  const doneBytes = t.downloaded
+  const speed = t.speed_bps / (1024 * 1024)
+
+  // 每出口字节 → LinkShare（按 IP 匹配链路）。
+  const shares: LinkShare[] = t.per_egress_bytes.map(([ip, bytes]) => {
+    const link = links.find((l) => l.ipv4 === ip)
+    const shareSpeed = t.speed_bps > 0 && doneBytes > 0
+      ? (bytes / doneBytes) * speed
+      : 0
+    return {
+      id: link?.id ?? ('other' as LinkId),
+      bytes,
+      speed: shareSpeed,
+      // 引擎未逐个上报连接数；按块数均摊作近似展示。
+      streams: t.chunks_total > 0 ? Math.max(1, Math.round(t.chunks_total / Math.max(1, t.per_egress_bytes.length))) : 1,
+    }
+  })
+
+  // 分块状态：已完成块 → done，其余按是否处于运行中标记 active/pending。
+  const chunks: Chunk[] = Array.from({ length: t.chunks_total }, (_, i) => {
+    const n = i + 1
+    const status: Chunk['status'] =
+      n <= t.chunks_done ? 'done' : t.state === 'running' || t.state === 'pending' ? 'active' : 'pending'
+    const sh = shares[i % Math.max(1, shares.length)]
+    return { n, status, link: sh?.id ?? null }
+  })
+
+  const streams: StreamRow[] = shares.map((sh, idx) => ({
+    id: idx + 1,
+    link: sh.id,
+    chunk: idx + 1,
+    rangeStart: 0,
+    speed: sh.speed,
+  }))
+
+  const name = t.filename || (t.url.split('/').pop()?.split('?')[0] || t.task_id)
+  const savePath = t.path
+    ? t.path.replace(/[\\/][^\\/]+$/, '')
+    : 'HyPerNet 接管下载'
+
+  return {
+    kind: 'download',
+    id: t.task_id,
+    name,
+    ext: extBadge(name),
+    totalBytes,
+    doneBytes,
+    speed,
+    status: stateToStatus[t.state] ?? 'active',
+    savePath,
+    resumable: true,
+    shares,
+    chunks,
+    streams,
+  }
+}
+
 function buildChunks(ratio: number, total: number, links: LinkId[]): Chunk[] {
   const out: Chunk[] = []
   for (let n = 1; n <= total; n++) {
@@ -221,6 +316,8 @@ class MockSource implements DataSource {
   private tauri: boolean
   /** Core 出口吞吐已接入：接入后停止模拟链路速率，避免覆盖真实值 */
   private liveEgress = false
+  /** 已用真实接管任务替换演示下载卡；此后 tick 不再推进演示进度 */
+  private liveDownloads = false
 
   constructor(links: Link[], coreAvailable: boolean, tauri = false) {
     const chunks = buildChunks(0.58, 14, ['a', 'b'])
@@ -367,26 +464,28 @@ class MockSource implements DataSource {
     // 平均速率取窗口均值（避免展示写死的假数据）
     s.avgSpeed = s.history.total.reduce((x, y) => x + y, 0) / s.history.total.length
 
-    // 下载推进
-    const dl = this.download
-    if (dl.status === 'active' && s.totalSpeed > 0) {
-      dl.doneBytes = Math.min(dl.totalBytes, dl.doneBytes + s.totalSpeed * MB)
-      dl.speed = s.totalSpeed
-      const ratio = dl.doneBytes / dl.totalBytes
-      dl.chunks = buildChunks(ratio, 14, ['a', 'b'])
+    // 下载推进：真实接管任务由 applyCoreStatus 全量刷新，tick 不推进演示进度。
+    if (!this.liveDownloads) {
+      const dl = this.download
+      if (dl.status === 'active' && s.totalSpeed > 0) {
+        dl.doneBytes = Math.min(dl.totalBytes, dl.doneBytes + s.totalSpeed * MB)
+        dl.speed = s.totalSpeed
+        const ratio = dl.doneBytes / dl.totalBytes
+        dl.chunks = buildChunks(ratio, 14, ['a', 'b'])
 
-      // 贡献按链路权重分摊
-      const share = enabled.map((l) => ({ id: l.id, speed: l.speed }))
-      const sum = share.reduce((a, b) => a + b.speed, 0) || 1
-      dl.shares = share.map((x) => ({
-        id: x.id,
-        speed: x.speed,
-        bytes: dl.doneBytes * (x.speed / sum),
-        streams: 4,
-      }))
-      dl.streams = buildStreams(dl)
-    } else {
-      dl.speed = 0
+        // 贡献按链路权重分摊
+        const share = enabled.map((l) => ({ id: l.id, speed: l.speed }))
+        const sum = share.reduce((a, b) => a + b.speed, 0) || 1
+        dl.shares = share.map((x) => ({
+          id: x.id,
+          speed: x.speed,
+          bytes: dl.doneBytes * (x.speed / sum),
+          streams: 4,
+        }))
+        dl.streams = buildStreams(dl)
+      } else {
+        dl.speed = 0
+      }
     }
 
     // 应用加速随总带宽小幅波动
@@ -439,6 +538,22 @@ class MockSource implements DataSource {
 
   applyCoreStatus(probe: CoreStatusProbe): void {
     const c = this.state.core
+    // 真实接管任务：用 download.list 替换演示下载卡。
+    // 每出口字节贡献来自引擎分块进度，是聚合加速是否生效的直接证据。
+    const realTasks = probe.downloads ?? []
+    if (realTasks.length > 0) {
+      this.liveDownloads = true
+      const realDownloads = realTasks.map((t) => realDownloadTask(t, this.state.links))
+      const appTasks = this.state.tasks.filter((t) => t.kind === 'app')
+      // 最新任务在前；同一任务下次轮询用新对象整体替换，避免旧进度残留。
+      this.state.tasks = [...realDownloads.reverse(), ...appTasks]
+      const allSpeed = realDownloads.reduce((sum, d) => sum + d.speed, 0)
+      if (allSpeed > this.state.peakSpeed) this.state.peakSpeed = allSpeed
+    } else if (this.liveDownloads) {
+      // Core 一度有任务、现在列表为空（全部 task 被清理）：退回演示卡。
+      this.liveDownloads = false
+      this.state.tasks = [this.download, ...this.state.tasks.filter((t) => t.kind === 'app')]
+    }
     // 真实出口吞吐（Core 内置代理的流式记账）：按 ifIndex 回填链路速率。
     // 有任一匹配出口即切换到真实数据模式，tick 不再模拟速率。
     const egress = probe.tunnel?.egress ?? null

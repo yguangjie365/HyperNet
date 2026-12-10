@@ -40,6 +40,13 @@ fn main() {
         Some("--proxy-start") => run_proxy_start(&args),
         Some("--proxy-stop") => run_proxy_stop(),
         Some("--proxy-status") => run_proxy_status(),
+        Some("--download-list") => match ipc::client::download_list(proto::CORE_PIPE_PATH) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("download-list 失败: {e:#}");
+                1
+            }
+        },
         Some("--install") => run_install(),
         Some("--uninstall") => run_uninstall(),
         Some("--status") => run_status(),
@@ -77,6 +84,7 @@ fn print_help() {
            hypernet-core --proxy-start [port] 仅启动内置代理（系统代理 E1，不建 TUN）\n\
            hypernet-core --proxy-stop   停止内置代理\n\
            hypernet-core --proxy-status 查询内置代理状态\n\
+           hypernet-core --download-list 列出接管任务（含每出口字节贡献）\n\
            hypernet-core --install    安装服务（需管理员，走 Service API 不用 sc.exe）\n\
            hypernet-core --uninstall  卸载服务（需管理员）\n\
            hypernet-core --status     查询服务状态\n\

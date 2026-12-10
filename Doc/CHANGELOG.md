@@ -540,3 +540,12 @@ P1 剩余核心项一次做完，单测 20→28：
 - **根因二**：本机 WebView2 158.0.4370.61 在默认沙箱下渲染进程不导航（CDP 页面目标 `url` 与 `title` 均为空、初始化脚本不执行）；加 `--no-sandbox` 后页面立即加载。已在 `WebviewWindowBuilder::additional_browser_args` 中固定 `--no-sandbox` 并保留原有 disable-features 参数。安全权衡：UI 只加载本地内嵌资源、经命名管道访问 Core，攻击面有限；如后续 WebView2 修复该行为，应移除该参数。
 - **验证**：release 客户端 CDP 目标由 `http://127.0.0.1:1420/` 变为 `http://tauri.localhost/`、标题 `HyPerNet`；窗口像素采样从单一 `#FFFFFF` 变为 12 种主题色（含浅绿/浅黄/深灰等控件色），确认界面真实绘制。最终实例为 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target/release/hypernet-app.exe`，已置前。
 - **注意**：移除 `devUrl` 后 debug/release 均加载内嵌资源；观察最终表现仍建议使用 release 客户端。
+
+## v4.25 UI 接入真实接管任务与每出口聚合证据（2026-12-10 下午）
+
+- **问题**：用户实测浏览器扩展接管下载成功（火绒 72MB，扩展日志 `接管成功 task=dl-3`），但桌面 UI 无任何显示，无法确认聚合加速是否生效。两个原因叠加：① 接管下载由引擎用 curl `--interface` 直连分块，不经 8080 代理，UI 的 `bytes_per_sec` 出口曲线天然不反映它；② UI 任务卡来自 `MockSource` 演示数据，`core_probe` 没有下载任务查询通道。
+- **引擎/协议**：`TaskStatus` 新增 `task_id`/`filename`/`url`/`egress`/`per_egress_bytes`/`chunks_total`/`chunks_done`；`DownloadTask` 持有按出口+块记录的进度 `Arc<BTreeMap<IP, Vec<u64>>>`，`status()` 聚合为每出口已交付字节（即聚合直接证据）；`DownloadManager::list()` 列出全部任务。协议新增 `DOWNLOAD_LIST = download.list` 与 `DownloadListResult`，`DownloadStatusResult` 增上述字段（`serde(default)`，旧客户端兼容）。
+- **Core/App**：Core IPC 实现 `download.list`，抽出 `task_status_to_proto()` 统一映射（status/list 共用）；新增 CLI 子命令 `--download-list` 便于诊断回归。`core_bridge::core_probe` 合并 `download.list` 到 `CoreProbe.downloads`，失败降级空列表不影响状态探测。
+- **UI**：`realDownloadTask()` 把每出口字节按出口 IP 匹配链路映射为 `LinkShare`（匹配不到用中性 `other`，不借用 accent），生成真实文件名/进度/速度/分块/连接明细；`applyCoreStatus()` 用真实任务整体替换演示下载卡，`tick()` 进入真实模式后不再推进演示进度；Core 端列表清空时自动回退演示卡。
+- **验证**：`cargo test --workspace` 131 passed / 0 failed；`tsc --noEmit` 通过。实机：重启 Core（PID 2380）恢复 8080/出口 [11,14]，`--download-list` 实测 dl-0（python 26.5MB，26 块）与 dl-1（火绒 72MB，49 块）均返回双出口字节贡献——火绒完成态 `192.168.1.2` 与 `10.44.148.209` 各有贡献、峰值 7.1MB/s；窗口截图确认 UI 任务列表显示 `sysdiag-live-verify.exe · 已完成 · 100%` 与 `hypernet-ui-verify-python.exe · 下载中`，演示 ubuntu ISO 已消失。
+- **边界**：接管下载的每出口证据在「下载任务卡/下载页的链路贡献」中观察，顶部聚合曲线仍只反映 8080 代理流量（两条数据通路，不合并）；UI 应用任务卡（Steam/WeGame）仍为演示数据。

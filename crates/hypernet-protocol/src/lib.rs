@@ -107,6 +107,8 @@ pub mod methods {
     pub const DOWNLOAD_CANCEL: &str = "download.cancel";
     /// 查询接管任务进度。
     pub const DOWNLOAD_STATUS: &str = "download.status";
+    /// 列出全部接管任务（UI 任务卡数据源）。
+    pub const DOWNLOAD_LIST: &str = "download.list";
 }
 
 /// 扩展 ↔ Bridge（Native Messaging）消息类型常量（设计 §3.2）。
@@ -480,6 +482,30 @@ pub struct DownloadStatusResult {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 文件名（UI 任务卡展示；旧 Core 缺字段默认空）。
+    #[serde(default)]
+    pub filename: String,
+    /// 原始下载 URL。
+    #[serde(default)]
+    pub url: String,
+    /// 绑定出口源 IP 列表。
+    #[serde(default)]
+    pub egress: Vec<String>,
+    /// 每出口已交付字节 [(ip, bytes)]，聚合加速的直接证据。
+    #[serde(default)]
+    pub per_egress_bytes: Vec<(String, u64)>,
+    /// 分块总数（0=单流）。
+    #[serde(default)]
+    pub chunks_total: usize,
+    /// 已完成分块数。
+    #[serde(default)]
+    pub chunks_done: usize,
+}
+
+/// `download.list` 结果：全部接管任务状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadListResult {
+    pub tasks: Vec<DownloadStatusResult>,
 }
 
 // ---------------------------------------------------------------------------
