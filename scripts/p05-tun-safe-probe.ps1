@@ -10,28 +10,34 @@
 #   3. 不做崩溃测试（p04 才做）；结束后验证无路由/适配器残留。
 #
 # 需要管理员；建议在无进行中任务、可接受 ~30s 网络抖动的窗口执行。
+# 用法：powershell -ExecutionPolicy Bypass -File scripts/p05-tun-safe-probe.ps1 `
+#           -Core "C:\path\to\hypernet-core.exe"
 
 param(
     # N-27：默认取脚本所在目录的父目录（仓库根），不再硬编码某台机器的路径。
     [string]$Root      = (Split-Path -Parent $PSScriptRoot),
+    [string]$Core      = "",
     [string]$Tun2socks = "",
     [int]$ProbeCount   = 6,     # 探针轮数（每轮 ~3s，TUN 挂载期）
     [int]$FailLimit    = 2      # 连续失败阈值，达到即回滚
 )
 
 $ErrorActionPreference = 'Continue'
-$Core = Join-Path $Root "target\release\hypernet-core.exe"
+if ($Core -eq "") { $Core = Join-Path $Root "target\release\hypernet-core.exe" }
 
 function Say($m) { Write-Host "`n=== $m ===" -ForegroundColor Cyan }
 function Ok($m)  { Write-Host $m -ForegroundColor Green }
 function Bad($m) { Write-Host $m -ForegroundColor Red }
+
+if (-not (Test-Path $Core)) { Bad "找不到 hypernet-core.exe: $Core（用 -Core 指定）"; exit 2 }
 
 # ---- 0. 前置 ----
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) { Bad "请以管理员运行（服务模式下需要）"; exit 2 }
 
 # v4.8 部署要求：tun2socks.exe 必须在 Core 同目录
-$coreT2s = Join-Path $Root "target\release\tun2socks.exe"
+$coreDir = Split-Path -Parent $Core
+$coreT2s = Join-Path $coreDir "tun2socks.exe"
 if (-not $Tun2socks) {
     if (Test-Path $coreT2s) { $Tun2socks = $coreT2s }
     else {
