@@ -81,12 +81,32 @@ async function decide(downloadId, totalBytes) {
     if (decided.has(downloadId))
         return;
     decided.add(downloadId);
-    const item = pending.get(downloadId);
-    pending.delete(downloadId);
-    if (!item) {
+    const cached = pending.get(downloadId);
+    if (!cached) {
         await diag("DECIDE", `id=${downloadId} 跳过：pending 已清空`);
         return;
     }
+    let item = cached;
+    // QiYouInstaller 实测：onCreated 的 filename 为空字符串，但 URL 与大小有效。
+    // 决策前再查一次下载项，尽量拿到浏览器已确定的文件名；Bridge 侧另有 URL 兜底。
+    if (!item.filename) {
+        try {
+            const [latest] = await chrome.downloads.search({ id: downloadId });
+            if (latest) {
+                item = {
+                    ...item,
+                    url: latest.url || item.url,
+                    filename: latest.filename || item.filename,
+                    referrer: latest.referrer ?? item.referrer,
+                };
+                await diag("DECIDE", `id=${downloadId} 补全 filename=${item.filename || "<empty>"}`);
+            }
+        }
+        catch (error) {
+            await diag("DECIDE", `id=${downloadId} search 补全失败：${String(error)}`);
+        }
+    }
+    pending.delete(downloadId);
     const settings = await loadSettings();
     const takeOver = settings.enabled && shouldTakeOver(totalBytes, settings.thresholdBytes);
     await diag("DECIDE", `id=${downloadId} bytes=${totalBytes} threshold=${settings.thresholdBytes} enabled=${settings.enabled} → ${takeOver ? "接管" : "放行"}`);

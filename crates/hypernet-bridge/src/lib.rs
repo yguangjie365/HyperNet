@@ -175,6 +175,64 @@ fn downloads_dir() -> Option<String> {
     None
 }
 
+/// 将 URL 中的百分号编码还原为可读字符。
+/// 不引入额外依赖；非法序列原样保留，UTF-8 无效字节按替换字符处理。
+fn percent_decode(input: &str) -> String {
+    fn hex_value(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从 URL 路径末段推导文件名。
+///
+/// `chrome.downloads.onCreated` 阶段的 `filename` 可能为空（QiYouInstaller
+/// 实测：`filename=` 但 URL 与 totalBytes 均有效），Core 会因此以
+/// `security_policy_rejected` 拒绝。此处在 Bridge 侧补一个安全文件名，
+/// 不信任扩展传入的路径，只取 URL 的最后一段并清洗 Windows 非法字符。
+fn filename_from_url(url: &str) -> Option<String> {
+    let no_fragment = url.split('#').next().unwrap_or(url);
+    let no_query = no_fragment.split('?').next().unwrap_or(no_fragment);
+    let tail = no_query.rsplit('/').next().unwrap_or("");
+    if tail.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(tail);
+    let cleaned: String = decoded
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/' | '\0'..='\u{1f}' => '_',
+            _ => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    // 限制长度，避免超长文件名导致 CreateFile 失败。
+    Some(cleaned.chars().take(180).collect())
+}
+
 /// 扩展侧 camelCase → Core RPC 的 snake_case 字段归一。
 ///
 /// 只做字段名转换，不改值；`type` 字段保留（Core 忽略未知字段）。
@@ -208,11 +266,16 @@ pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
         return rejection(native_messages::REJECTED, "unknown_type", msg_type);
     };
 
-    // Core 的 download.start 需要落盘目录；扩展消息不带该字段，
-    // 由 Bridge（用户会话）按当前用户的 Downloads 目录补齐。
+    // Core 的 download.start 需要落盘目录与文件名；扩展在 onCreated 阶段
+    // 可能两者都不带（QiYouInstaller 实测 filename 为空），由 Bridge 补齐。
     let params = if msg_type == native_messages::TAKE_OVER {
         let mut p = incoming.clone();
-        if p.get("targetDir").and_then(Value::as_str).is_none() {
+        let dir_missing = p
+            .get("targetDir")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if dir_missing {
             match downloads_dir() {
                 Some(dir) => {
                     p["targetDir"] = Value::String(dir);
@@ -224,6 +287,26 @@ pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
                         native_messages::REJECTED,
                         "no_downloads_dir",
                         "无法确定用户下载目录（USERPROFILE/LOCALAPPDATA 缺失）",
+                    );
+                }
+            }
+        }
+        let name_missing = p
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if name_missing {
+            let url = p.get("url").and_then(Value::as_str).unwrap_or("");
+            match filename_from_url(url) {
+                Some(name) => {
+                    p["filename"] = Value::String(name);
+                }
+                None => {
+                    return rejection(
+                        native_messages::REJECTED,
+                        "no_filename",
+                        "无法确定下载文件名（URL 中无可用的路径段）",
                     );
                 }
             }
@@ -251,6 +334,7 @@ mod tests {
     #[derive(Clone)]
     struct MockCoreClient {
         last_method: Option<String>,
+        last_params: Option<Value>,
         reply: Result<Value, CoreError>,
     }
 
@@ -258,6 +342,7 @@ mod tests {
         fn ok(value: Value) -> Self {
             Self {
                 last_method: None,
+                last_params: None,
                 reply: Ok(value),
             }
         }
@@ -265,6 +350,7 @@ mod tests {
         fn fail(code: &str) -> Self {
             Self {
                 last_method: None,
+                last_params: None,
                 reply: Err(CoreError {
                     code: code.into(),
                     message: "mock failure".into(),
@@ -274,8 +360,9 @@ mod tests {
     }
 
     impl CoreClient for MockCoreClient {
-        fn call(&mut self, method: &str, _params: Value) -> Result<Value, CoreError> {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, CoreError> {
             self.last_method = Some(method.into());
+            self.last_params = Some(params);
             self.reply.clone()
         }
     }
@@ -407,6 +494,46 @@ mod tests {
         );
         assert_eq!(reply["type"], "failed");
         assert_eq!(reply["code"], "task_not_found");
+    }
+
+    #[test]
+    fn filename_from_url_decodes_and_sanitizes() {
+        assert_eq!(
+            filename_from_url("https://static.qiyou.cn/upload/20261126150845/client_channel/QiYouInstaller_7.4.1_337_channel10.exe?x=1#frag"),
+            Some("QiYouInstaller_7.4.1_337_channel10.exe".to_string())
+        );
+        assert_eq!(
+            filename_from_url("https://example.com/dir/My%20Setup%20(1).exe"),
+            Some("My Setup (1).exe".to_string())
+        );
+        assert_eq!(filename_from_url("https://example.com/"), None);
+    }
+
+    #[test]
+    fn route_fills_empty_filename_and_target_dir() {
+        let mut client = MockCoreClient::ok(serde_json::json!({"task_id": "t-qiyou"}));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({
+                "type": "takeOver",
+                "url": "https://static.qiyou.cn/upload/20261126150845/client_channel/QiYouInstaller_7.4.1_337_channel10.exe",
+                "filename": "",
+                "referrer": "",
+                "totalBytes": 110614056,
+            }),
+        );
+        assert_eq!(reply["type"], "accepted");
+        let params = client.last_params.expect("params captured");
+        assert_eq!(
+            params["filename"],
+            "QiYouInstaller_7.4.1_337_channel10.exe"
+        );
+        assert!(
+            params["target_dir"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        );
+        assert_eq!(params["total_bytes"], 110614056);
     }
 
     #[test]

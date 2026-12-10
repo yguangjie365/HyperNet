@@ -23,6 +23,8 @@ declare namespace chrome {
     }
 
     function cancel(downloadId: number): Promise<boolean>;
+    /** 按 id 查询下载项；onCreated 阶段 filename 可能尚未确定，用于二次补全。 */
+    function search(query: { id: number }): Promise<DownloadItem[]>;
 
     const onCreated: { addListener(callback: (item: DownloadItem) => void): void };
     const onChanged: { addListener(callback: (delta: DownloadDelta) => void): void };

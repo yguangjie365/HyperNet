@@ -460,3 +460,15 @@ P1 剩余核心项一次做完，单测 20→28：
   3. 扩展诊断日志"被拒绝"能显示具体 reason（进度展示版本的收益）。
 - **待定位**：浏览器侧两次 NVIDIA takeOver 的 `target_dir/filename 为空`（bash 环境无法复现，同 URL 在 02:08:09 又成功受理）——新版 bridge 日志已就位，等用户下一次重试的 `recv` 记录即可定案。
 - git 提交：fc7eace。
+
+## v4.17.3 QiYou 空文件名拒绝定案与修复（2026-12-10 上午续）
+
+> 根因定案：Bridge 日志 `recv type=takeOver url=https://static.qiyou.cn/.../QiYouInstaller_7.4.1_337_channel10.exe filename= targetDir=<missing>` 显示扩展在 `chrome.downloads.onCreated` 阶段拿到的 `filename` 是**空字符串**（不是缺失），Core 因此在 `download.start` 校验 `filename.trim().is_empty()` 时返回 `security_policy_rejected`。`targetDir` 的 `<missing>` 是日志记录原始 incoming 的正常表现，Bridge 已负责补齐，不是本次拒绝原因。
+
+- **Bridge 兜底**（`crates/hypernet-bridge/src/lib.rs`）：`targetDir` 缺失**或空串**都补 `%USERPROFILE%\Downloads`；`filename` 缺失或空串时从 URL 路径末段推导——去掉 query/fragment、百分号解码、清洗 Windows 非法字符与控制字符、限制 180 字符；URL 无可用路径段时显式返回 `no_filename` 拒绝，不注入空值。
+- **扩展二次补全**（`extension/src/service_worker.ts`）：决策前若 `filename` 为空，调用 `chrome.downloads.search({ id })` 再取一次最新下载项；手写 `chrome.d.ts` 补 `search` 声明。Bridge 兜底仍是最终防线。
+- **单测**：`filename_from_url_decodes_and_sanitizes`、`route_fills_empty_filename_and_target_dir` 锁定 URL 推导与参数补齐；Bridge crate 11 项单测全过。
+- **端到端实机验证**：用 `examples/send.exe` 复现原始空 filename 消息（`filename:""`、URL 与 totalBytes 原样），返回 `accepted taskId=dl-10`；`queryStatus` 观察到 96,787,302 → 110,614,056 字节完成，落盘 `%USERPROFILE%\Downloads\QiYouInstaller_7.4.1_337_channel10.exe` 大小与 HEAD 一致（110,614,056 字节）。此前同一请求必被 `security_policy_rejected` 拒绝。
+- **实测速度**：峰值约 37 MB/s（双出口 Range 分块聚合生效）。
+- **验证**：`cargo test --workspace` 97 passed / 0 failed（3 ignored），`cargo check --workspace` 零警告，`tsc --noEmit` 与 `tsc -p tsconfig.build.json` 均通过。
+- **注意**：`cargo test --workspace 2>&1 | tail -25` 在 Bash 中曾挂住——测试启动的子进程继承 stdout 导致管道收不到 EOF；改为重定向到文件后正常退出。调试同类问题时优先用文件重定向而非管道。
