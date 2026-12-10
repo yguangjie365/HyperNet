@@ -514,5 +514,13 @@ P1 剩余核心项一次做完，单测 20→28：
 - **② P2-08 客户端请求 ID 幂等**（设计 §3.0）：protocol `DownloadStartParams` 增可选 `request_id`；`DownloadManager` 增 `by_request` 映射与 `start_with_id()`/`get_by_request()`，同 ID 恒返回首次任务，空 ID 不参与幂等。Core `download.start` 在消费一次性 handoff token **之前**判定幂等命中——避免 reply 丢失重试因令牌已消费被误拒；Bridge `normalize_params` 增 `requestId → request_id`；扩展按下载项生成稳定 UUID（`crypto.randomUUID()`，带时间+随机兜底），跨 onCreated/onChanged 重入复用，onComplete/onErased 清理。
 - **③ P2-10 回退路径实测**（`scripts/verify-fallback.mjs`，加载真实 `extension/js/` 编译产物 + mock Chrome API）：probeSize 成功 → takeOver 被拒 → `chrome.downloads.download()` 回退一次且带 `uniquify`/原 URL，诊断记录 `FALLBACK`；同 URL 回退重入调用 `suggest()` 放行、不重复 takeOver 也不产生第二次回退下载（无死循环）。11 项断言全通过。另用 Bridge 诊断工具发无效令牌 takeOver，实机得到 `rejected / handoff_expired` 结构化回复（bridge.log 已落盘），确认扩展收到的回退触发条件真实成立。
 - **验证**：`cargo test --workspace` 130 passed / 0 failed（新增 2 项单测：弱 ETag 不续传、请求 ID 幂等；Bridge 既有测试内嵌字段归一断言），`cargo check --workspace` 零警告；`tsc --noEmit` 与 `tsc -p tsconfig.build.json` 均通过。
-- **边界说明**：P2-03 的 200-响应全量重下分支由单元测试与代码路径保证；本机 Wi-Fi/热点链路本轮无真实断点续传触发，未做跨会话实机续传复验。P2-08 幂等映射已在进程内单测验证，未重启 Core（避免中断当前代理）做跨进程实机复验。
+- **边界说明**：P2-03 的 200-响应全量重下分支由单元测试与代码路径保证；本机 Wi-Fi/热点链路本轮无真实断点续传触发，未做跨会话实机续传复验。P2-08 幂等映射当时仅进程内单测验证，跨进程实机复验已于 v4.22 补齐。
 - **仍未完成**：重解析点运行时检测；P3 产品化与 Steam 场景 E1 聚合效率实测；稳定网络下吞吐复测。
+
+## v4.22 P2-08 跨进程实机验证（2026-12-10 中午）
+
+- **验证方式**：重启 Core 加载 v4.21 二进制（确认旧进程 11:25 启动早于二进制 11:59 更新），用 `--proxy-start 8080 11 14` 恢复内置代理与双出口监听；新增 `scripts/verify-idempotency.mjs`，每次通过独立 `send.exe` → `hypernet-bridge.exe` 进程发送原生消息，模拟 reply 丢失后 Bridge 重启重发的真实场景。
+- **断言结果**：12 项全通过——probeSize 签发一次性令牌；同一 `requestId` 连续两次 takeOver（第二次携带**已消费过的令牌**）均被受理且返回同一 `taskId`，证明幂等判定先于令牌消费；既有任务可查询；不同 `requestId` 配新令牌创建新任务（对照任务随后取消，排除全局去重误判）。
+- **Core 日志证据**：同一 `requestId=rq-crossproc-1796875654947` 仅出现一次 `下载任务已受理 id=dl-0`，第二次为 `download.start 幂等命中 ... → 既有任务 id=dl-0`，`dl-0` 完成 537/537 字节；不同 `requestId=rq-crossproc-other-1796875654947` 另建 `dl-1`。
+- **状态恢复**：验证后 127.0.0.1:8080 仍由新 Core（PID 23360）监听，出口 [11,14] 不变；系统代理设置未改动。
+- **仍未完成**：重解析点运行时检测；P2-03 跨会话断点续传实机复验；P3 产品化、Steam E1 聚合效率与稳定网络吞吐复测。
