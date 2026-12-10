@@ -24,6 +24,9 @@ const MAX_PIPE_INSTANCES: u32 = 32;
 /// 会话空闲超时（N-17）：同步 ReadFile 无法设超时，用 PeekNamedPipe 轮询，
 /// 超过该时长无数据即视为死连接并关闭，释放实例。
 const SESSION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// 握手阶段超时（N-17）：连接后未在 10s 内完成 hello/auth 即关闭。
+/// 若只靠 300s 会话超时，32 个空闲连接可占满实例数长达 5 分钟。
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const SDDL_REVISION_1: u32 = 1;
@@ -185,7 +188,7 @@ impl PipeInstance {
             read_buf: vec![0u8; hypernet_protocol::MAX_MESSAGE_BYTES + 2],
             read_pos: 0,
             read_len: 0,
-            idle: SESSION_IDLE_TIMEOUT,
+            idle: HANDSHAKE_TIMEOUT,
         })
     }
 
@@ -226,6 +229,11 @@ impl PipeInstance {
         } else {
             None
         }
+    }
+
+    /// 认证完成后放宽空闲超时（N-17）：握手阶段 10s，正常会话 300s。
+    pub fn mark_established(&mut self) {
+        self.idle = SESSION_IDLE_TIMEOUT;
     }
 
     /// 读一行（\n 结尾，自动去掉 \r）。EOF 返回 None。

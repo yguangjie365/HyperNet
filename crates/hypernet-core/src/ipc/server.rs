@@ -71,6 +71,8 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
 
     let mut authed = false;
     let mut auth_ok = false;
+    // N-17：认证完成后把管道空闲超时从握手期（10s）放宽到会话期（300s）。
+    let mut established = false;
     let mut session_id = String::new();
     let mut challenge = String::new();
 
@@ -142,6 +144,12 @@ fn handle_session(mut pipe: PipeInstance, state: Arc<CoreState>) {
                 format!("帧解析失败: {e}"),
             ),
         };
+
+        // N-17：认证完成后放宽空闲超时（握手 10s → 会话 300s）。
+        if auth_ok && !established {
+            pipe.mark_established();
+            established = true;
+        }
 
         let encoded = match serde_json::to_string(&response) {
             Ok(s) => s,

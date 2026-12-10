@@ -600,7 +600,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **N-07（重定向 SSRF）**：`run_download` 在 probe 后、使用 `head.final_url` 前复检 `check_url`，**仅在发生重定向（final ≠ 原始）时执行**——原始 URL 已由入口校验，未重定向不重复，避免误伤本地夹具。
 - **N-15（代理重建回滚）**：`ensure_proxy` 把最容易失败的 `EgressPool::new(if_indices)` 移到停旧代理之前；无效/已下线 if_index 不再导致"旧代理已停、新代理没起"。同端口重建仍需先停旧代理才能 bind，已在注释中说明。
 - **N-16（tun_name 撞物理网卡）**：`tunnel.start` 在字符白名单之外，用 `enumerate_adapters` 拒绝与现有**物理**网卡同名的 `tun_name`（允许同名 `looks_virtual` 的残留 TUN），防止 /24 地址与 /1 路由被叠加到物理网卡。
-- **N-17（IPC 连接上限与超时）**：`PIPE_UNLIMITED_INSTANCES`（255）改为 `MAX_PIPE_INSTANCES=32`；`PipeInstance` 增加 `SESSION_IDLE_TIMEOUT=300s`，`read_line` 在阻塞读前用 `PeekNamedPipe` 轮询，超时返回 `None` 关闭会话；`accept_loop` 对 `ERROR_PIPE_BUSY` 静默退避而非报错。
+- **N-17（IPC 连接上限与超时）**：`PIPE_UNLIMITED_INSTANCES`（255）改为 `MAX_PIPE_INSTANCES=32`；`PipeInstance` 增加 `SESSION_IDLE_TIMEOUT=300s` 与 `HANDSHAKE_TIMEOUT=10s`，`read_line` 在阻塞读前用 `PeekNamedPipe` 轮询，超时返回 `None` 关闭会话；认证完成后 `mark_established()` 把超时从 10s 放宽到 300s；`accept_loop` 对 `ERROR_PIPE_BUSY` 静默退避而非报错。实机：40 个空闲连接下 T+2s 时 32 实例占满、`--ping` 被拒（os error 231），T+13s 握手超时释放后 `--ping` 恢复。
 - **N-18（出口重试与冷却）**：`Scheduler` 新增 `pick_excluding`（排除已试出口，排除为空回退全部），`EgressPool::pick_excluding`；SOCKS5/HTTP 重试循环记录 `tried` 并排除，避免高权重坏出口被反复命中；`tcp_connect` 的健康归因从"仅超时"扩展到超时/网络不可达(10051)/主机不可达(10065)/地址不可用(10049)，`ConnectionRefused/Reset` 仍不计冷却。
 - **验证**：`cargo test --workspace` **139 passed / 0 failed / 3 ignored**（新增 3 项：`pick_excluding` 排除与高权重坏出口、取消 kill 在飞 curl）；`tsc --noEmit` 通过。
-- **状态**：代码已提交；**release 二进制尚未重建**——当前 Core 正在执行 `dl-0`/`dl-1`（python zip 测试任务，约 13KB/s），未擅自终止。待任务结束后重建 release 并复验 N-06/N-15/N-16/N-17 的运行时行为。
+- **状态**：release 已重建并实机复验：N-15（无效 if_index 重建失败，旧代理 8080/11/14 保留）、N-16（`tun_name=LAN` 被拒，IfIndex 11）、N-17（40 空闲连接下 T+2s 满 32 实例 `--ping` 被拒，T+13s 握手超时释放后恢复）均通过；N-06 由 e2e 取消测试覆盖。测试首次在并发压测干扰下偶发 1 项失败，单独复跑 e2e 4/4 通过。
