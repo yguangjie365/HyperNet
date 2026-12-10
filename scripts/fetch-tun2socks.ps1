@@ -1,4 +1,4 @@
-# 拉取并校验 tun2socks（TUN 全局分流的必需组件）。
+﻿# 拉取并校验 tun2socks（TUN 全局分流的必需组件）。
 #
 # 为什么要这个脚本：Core 的 TUN 路径（`tunnel.start`）依赖外部 tun2socks.exe
 # 创建 Wintun 适配器。二进制不入库（体积 + 供应链），改为按需拉取并强制校验

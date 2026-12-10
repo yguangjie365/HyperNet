@@ -1,4 +1,4 @@
-# 以管理员权限启动 Core，并开启 TUN 全局分流（Steam / WeGame 等自带网络栈的程序
+﻿# 以管理员权限启动 Core，并开启 TUN 全局分流（Steam / WeGame 等自带网络栈的程序
 # 只有走 TUN 才会被代理分流）。
 #
 # 脚本会自行请求 UAC 提权；如果 Core 已在运行会先停止它（停止前会检查活动下载）。
@@ -23,11 +23,17 @@ function Test-Admin {
 }
 
 # 1) 自提权：UAC 弹窗由用户确认，脚本在新进程里继续。
+# 用 -EncodedCommand 传参，避免 -File 的引号嵌套把含空格的路径拆开；
+# 也不要写 $args（PowerShell 自动变量，覆盖后子进程的实参会丢）。
 if (-not (Test-Admin)) {
-    $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
-    if ($Core -ne "") { $args += @("-Core", "`"$Core`"") }
+    $cmd = "& '" + $PSCommandPath.Replace("'", "''") + "'"
+    if ($Core -ne "") {
+        $cmd += " -Core '" + $Core.Replace("'", "''") + "'"
+    }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
     Write-Host "请求管理员权限以创建 TUN 适配器与系统路由..."
-    Start-Process -FilePath "powershell.exe" -ArgumentList $args -Verb RunAs -Wait
+    Start-Process -FilePath "powershell.exe" `
+        -ArgumentList @("-NoProfile", "-EncodedCommand", $encoded) -Verb RunAs -Wait
     exit 0
 }
 
