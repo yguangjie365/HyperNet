@@ -5,6 +5,15 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
+/// 探测 Core 命名管道是否可连接（Windows 命名管道按文件路径打开）。
+fn core_pipe_available() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(hypernet_protocol::CORE_PIPE_PATH)
+        .is_ok()
+}
+
 #[test]
 fn native_host_round_trip_over_stdio() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_hypernet-bridge"))
@@ -94,6 +103,14 @@ fn probe_size_against_running_core() {
 /// 模糊失败）。
 #[test]
 fn take_over_without_target_dir_gets_explicit_reply() {
+    // Core 未运行时跳过（集成验证，CI/离线环境不阻塞）。
+    if !std::path::Path::new(hypernet_protocol::CORE_PIPE_PATH.replace("\\\\.\\pipe\\", "").as_str()).exists()
+        && !core_pipe_available()
+    {
+        eprintln!("[skip] Core 管道不可用，跳过集成验证");
+        return;
+    }
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_hypernet-bridge"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
