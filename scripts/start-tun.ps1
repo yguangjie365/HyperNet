@@ -16,6 +16,10 @@ param([string]$Core = "")
 
 $ErrorActionPreference = "Stop"
 
+# PowerShell 5.1 默认用 OEM 代码页解码 native stdout，会把 Rust CLI 的 UTF-8
+# 中文变成乱码（"全部检查通过" → "鍏ㄩ儴..."）。统一强制 UTF-8，保证提示可读。
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+
 # PowerShell 5.1 会把 native 命令写到 stderr 的内容包装成 ErrorRecord；
 # 在 $ErrorActionPreference='Stop' 下，即使做了 2>&1 也会抛 NativeCommandError。
 # Core CLI 的诊断日志走 stderr，因此统一在这里临时降级并转成纯文本，
@@ -99,10 +103,11 @@ $proc = Start-Process -FilePath $Core -ArgumentList "--console" -PassThru
 Write-Host "Core 已启动 PID=$($proc.Id)，等待管道就绪..."
 for ($i = 0; $i -lt 20; $i++) {
     $out = Invoke-CoreText @('--ping')
-    if ($out -match "全部检查通过") { break }
+    # 用 ASCII 的 ping 结果做判据，不依赖中文文案（即使编码设置失效也不会误判）。
+    if ($out -match '"pong"\s*:\s*true') { break }
     Start-Sleep -Milliseconds 500
 }
-if ($out -notmatch "全部检查通过") {
+if ($out -notmatch '"pong"\s*:\s*true') {
     throw "Core 管道未就绪：$out"
 }
 

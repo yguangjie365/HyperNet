@@ -51,6 +51,8 @@ TUN 需要管理员权限，但 N-03 收紧后：console 模式的 Core 若以�
 
 PowerShell 5.1 下曾因 Core CLI 把诊断日志写到 stderr，被 `$ErrorActionPreference = "Stop"` 当作 `NativeCommandError` 中断（报错指向 `start-tun.ps1:59`）。脚本已统一处理 native stderr，保留输出与退出码，不再误抛异常。
 
+另一次实机现象是「Core 已启动、但 TUN 没开始」：等待管道就绪的循环原本匹配中文 `全部检查通过`，而 PowerShell 5.1 默认用 OEM 代码页解码 Rust CLI 的 UTF-8 输出，中文变成乱码导致判据永远不命中。脚本现在强制 UTF-8 输出编码，并改用 ASCII 的 `"pong":true` 作为就绪判据。
+
 ## 安全约束
 
 - tun2socks 只接受固定版本 + 固定 SHA256，哈希不匹配立即删除下载文件并失败；
