@@ -1,0 +1,707 @@
+﻿
+===== 0. 环境快照 =====
+时间: 2026-12-10 20:12:02
+用户: BLUESKY\BlueSky
+Core : C:\Users\BlueSky\AppData\Local\Temp\hypernet-target\release\hypernet-core.exe
+tun2socks 存在: True  wintun.dll 存在: True
+HKCU 代理(before): ProxyEnable=0; ProxyServer=127.0.0.1:7890
+-- 网卡 --
+
+Name                       InterfaceIndex Status       LinkSpeed
+----                       -------------- ------       ---------
+WLAN 5                                 22 Not Present  0 bps    
+WLAN                                   14 Up           1.2 Gbps 
+LAN                                    11 Up           1 Gbps   
+vEthernet (Default Switch)             24 Up           10 Gbps  
+BTLAN                                   8 Disconnected 3 Mbps   
+WLAN 3                                  3 Disconnected 0 bps    
+
+
+
+-- 服务 --
+Name=HyperNetCore State=Stopped StartMode=Auto
+PathName=D:\MyProject\Rust\HyPerNet\target\release\hypernet-core.exe
+-- Core 版本/服务查询 --
+SERVICE_NAME   : HyperNetCore
+DISPLAY_NAME   : HyPerNet Core
+STATE          : STOPPED
+PID            : -
+WIN32_EXIT_CODE: Win32(0)
+START_TYPE     : AutoStart
+EXECUTABLE     : D:\MyProject\Rust\HyPerNet\target\release\hypernet-core.exe
+BRIDGE_TRUST   : 缺失（下载接管将被拒，见 --install 指引）
+
+===== 1. 启动 Core 控制台实例（提权） =====
+启动 Core PID=28556
+ping: [OK] 未握手调用被正确拒绝: not_authenticated
+[OK] 握手+认证 session=s-199c-8 protocol=1 mode=console server=0.1.0
+[OK] ping -> {"pong":true,"session_id":"s-199c-8","uptime_seconds":0}
+[OK] status uptime=0s sessions=1 requests=11 adapters=8
+[OK] 未知方法被正确拒绝: unknown_method
+
+全部检查通过。
+
+===== 2. E1 系统代理状态采集 =====
+[cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 engine.proxy.start…
+[cli] engine.proxy.start 已发送，等待响应…
+[cli] 收到响应
+[OK] {
+  "egress": [
+    {
+      "busy": 1,
+      "bytes_per_sec": 0.0,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 11,
+      "ipv4": "192.168.1.2",
+      "name": "LAN"
+    }
+  ],
+  "port": 8080,
+  "running": true
+}
+proxy-status: [cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 engine.proxy.status…
+[cli] engine.proxy.status 已发送，等待响应…
+[cli] 收到响应
+{
+  "egress": [
+    {
+      "busy": 0,
+      "bytes_per_sec": 0.0,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 11,
+      "ipv4": "192.168.1.2",
+      "name": "LAN"
+    }
+  ],
+  "port": 8080,
+  "running": true
+}
+HKCU 代理(E1): ProxyEnable=0; ProxyServer=127.0.0.1:7890
+
+===== 3. E2 TUN 启动 + 互斥验证 =====
+切到 E2 前 HKCU 代理: ProxyEnable=0; ProxyServer=127.0.0.1:7890
+tunnel-start: 正在启动数据面（等适配器 + DAD，约 5~8 秒）…
+[cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 engine.tunnel.start…
+[cli] engine.tunnel.start 已发送，等待响应…
+[cli] 收到响应
+[OK] {
+  "egress": [
+    {
+      "busy": 0,
+      "bytes_per_sec": 136.0,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 11,
+      "ipv4": "192.168.1.2",
+      "name": "LAN"
+    },
+    {
+      "busy": 0,
+      "bytes_per_sec": 68.0,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 14,
+      "ipv4": "10.44.148.209",
+      "name": "WLAN"
+    }
+  ],
+  "error": null,
+  "if_index": 7,
+  "proxy_port": 8080,
+  "running": true,
+  "tun2socks_pid": 35240,
+  "tun_name": "HyPerNet"
+}
+tunnel-status: [cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 engine.tunnel.status…
+[cli] engine.tunnel.status 已发送，等待响应…
+[cli] 收到响应
+{
+  "egress": [
+    {
+      "busy": 2,
+      "bytes_per_sec": 1258.7142857142858,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 11,
+      "ipv4": "192.168.1.2",
+      "name": "LAN"
+    },
+    {
+      "busy": 2,
+      "bytes_per_sec": 1387.142857142857,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 14,
+      "ipv4": "10.44.148.209",
+      "name": "WLAN"
+    }
+  ],
+  "error": null,
+  "if_index": 7,
+  "proxy_port": 8080,
+  "running": true,
+  "tun2socks_pid": 35240,
+  "tun_name": "HyPerNet"
+}
+HKCU 代理(E2 应还原): ProxyEnable=0; ProxyServer=127.0.0.1:7890
+-- TUN 期间 /1 路由 --
+0.0.0.0          0.0.0.0      192.168.1.1      192.168.1.2     25
+0.0.0.0          0.0.0.0    10.44.148.229    10.44.148.209     45
+128.0.0.0        128.0.0.0         On-link         10.99.0.1      6
+-- TUN 适配进程 --
+
+Name     InterfaceIndex Status
+----     -------------- ------
+HyPerNet              7 Up    
+
+
+
+
+===== 4. TUN 短窗探针（安全阀，<=30s） =====
+直连基线出口: 111.163.141.206
+  round 1 OK egress=111.163.141.206
+  round 2 OK egress=111.163.141.206
+  round 3 OK egress=111.163.141.206
+  round 4 FAIL (1/2)
+  round 5 OK egress=111.163.141.206
+  round 6 OK egress=111.163.141.206
+探针结束，正常回滚
+回滚后 tunnel-status: [cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 engine.tunnel.status…
+[cli] engine.tunnel.status 已发送，等待响应…
+[cli] 收到响应
+{
+  "egress": [
+    {
+      "busy": 1,
+      "bytes_per_sec": 512.3333333333334,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 11,
+      "ipv4": "192.168.1.2",
+      "name": "LAN"
+    },
+    {
+      "busy": 0,
+      "bytes_per_sec": 3930.8888888888887,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 14,
+      "ipv4": "10.44.148.209",
+      "name": "WLAN"
+    }
+  ],
+  "error": null,
+  "if_index": null,
+  "proxy_port": 8080,
+  "running": false,
+  "tun2socks_pid": null,
+  "tun_name": "HyPerNet"
+}
+
+===== 5. 回滚残留检查 =====
+残留 /1 路由: NO
+残留 HyPerNet 适配器: NO
+TUN 探针结果: 5/6 轮 OK
+结论: PASS - E2 短窗通过，回滚干净
+
+===== 6. 反向切回 E1 =====
+proxy-status: [cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 engine.proxy.status…
+[cli] engine.proxy.status 已发送，等待响应…
+{
+  "egress": [
+    {
+      "busy": 1,
+      "bytes_per_sec": 439.1428571428572,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 11,
+      "ipv4": "192.168.1.2",
+      "name": "LAN"
+    },
+    {
+      "busy": 0,
+      "bytes_per_sec": 3537.8,
+      "consec_fail": 0,
+      "cooldown_left_ms": 0,
+      "cooling": false,
+      "if_index": 14,
+      "ipv4": "10.44.148.209",
+      "name": "WLAN"
+    }
+  ],
+  "port": 8080,
+  "running": true
+}
+[cli] 收到响应
+HKCU 代理: ProxyEnable=0; ProxyServer=127.0.0.1:7890
+
+===== 7. 诊断包 / 进程统计 =====
+[cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 diagnostic.run…
+[cli] diagnostic.run 已发送，等待响应…
+[cli] 收到响应
+{
+  "adapters": [
+    {
+      "healthy": false,
+      "if_index": 24,
+      "ipv4": "172.30.32.1",
+      "kind": "virtual",
+      "mtu": 1500,
+      "name": "vEthernet (Default Switch)"
+    },
+    {
+      "healthy": true,
+      "if_index": 11,
+      "ipv4": "192.168.1.2",
+      "kind": "physical",
+      "mtu": 1500,
+      "name": "LAN"
+    },
+    {
+      "healthy": false,
+      "if_index": 15,
+      "ipv4": "169.254.39.20",
+      "kind": "physical",
+      "mtu": 1500,
+      "name": "WLAN 2"
+    },
+    {
+      "healthy": false,
+      "if_index": 3,
+      "ipv4": "169.254.152.182",
+      "kind": "physical",
+      "mtu": 1500,
+      "name": "WLAN 3"
+    },
+    {
+      "healthy": false,
+      "if_index": 17,
+      "ipv4": "169.254.19.166",
+      "kind": "physical",
+      "mtu": 1500,
+      "name": "WLAN 4"
+    },
+    {
+      "healthy": true,
+      "if_index": 14,
+      "ipv4": "10.44.148.209",
+      "kind": "physical",
+      "mtu": 1500,
+      "name": "WLAN"
+    },
+    {
+      "healthy": false,
+      "if_index": 8,
+      "ipv4": "169.254.134.119",
+      "kind": "physical",
+      "mtu": 1500,
+      "name": "BTLAN"
+    },
+    {
+      "healthy": true,
+      "if_index": 1,
+      "ipv4": "127.0.0.1",
+      "kind": "physical",
+      "mtu": 4294967295,
+      "name": "Loopback Pseudo-Interface 1"
+    }
+  ],
+  "data_plane": {
+    "egress": [
+      {
+        "busy": 1,
+        "bytes_per_sec": 439.1428571428572,
+        "consec_fail": 0,
+        "cooldown_left_ms": 0,
+        "cooling": false,
+        "if_index": 11,
+        "ipv4": "192.168.1.2",
+        "name": "LAN"
+      },
+      {
+        "busy": 0,
+        "bytes_per_sec": 3537.8,
+        "consec_fail": 0,
+        "cooldown_left_ms": 0,
+        "cooling": false,
+        "if_index": 14,
+        "ipv4": "10.44.148.209",
+        "name": "WLAN"
+      }
+    ],
+    "proxy_port": 8080,
+    "proxy_running": true,
+    "tunnel_running": false
+  },
+  "download_tasks": 0,
+  "mode": "console",
+  "protocol": 1,
+  "routes": [
+    {
+      "destination": "0.0.0.0",
+      "interface_index": 11,
+      "metric": 0,
+      "next_hop": "192.168.1.1",
+      "prefix_length": 0
+    },
+    {
+      "destination": "0.0.0.0",
+      "interface_index": 14,
+      "metric": 0,
+      "next_hop": "10.44.148.229",
+      "prefix_length": 0
+    },
+    {
+      "destination": "10.44.148.0",
+      "interface_index": 14,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 24
+    },
+    {
+      "destination": "10.44.148.209",
+      "interface_index": 14,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "10.44.148.255",
+      "interface_index": 14,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "127.0.0.0",
+      "interface_index": 1,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 8
+    },
+    {
+      "destination": "127.0.0.1",
+      "interface_index": 1,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "127.255.255.255",
+      "interface_index": 1,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "172.30.32.0",
+      "interface_index": 24,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 20
+    },
+    {
+      "destination": "172.30.32.1",
+      "interface_index": 24,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "172.30.47.255",
+      "interface_index": 24,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "192.168.1.0",
+      "interface_index": 11,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 24
+    },
+    {
+      "destination": "192.168.1.2",
+      "interface_index": 11,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "192.168.1.255",
+      "interface_index": 11,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 1,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 8,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 24,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 11,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 14,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 3,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 15,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "224.0.0.0",
+      "interface_index": 17,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 4
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 1,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 8,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 24,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 11,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 14,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 3,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 15,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    },
+    {
+      "destination": "255.255.255.255",
+      "interface_index": 17,
+      "metric": 256,
+      "next_hop": "0.0.0.0",
+      "prefix_length": 32
+    }
+  ],
+  "timestamp": 1796904766,
+  "unverified": [
+    "调度权重快照：scheduler 内部状态未暴露给诊断 RPC",
+    "WFP 过滤器状态与命中计数：尚未接入诊断 RPC",
+    "出口三级验证 L3（远端回显源地址）：需对端探测能力，当前未验证",
+    "最近安全事件日志：结构化事件流尚未接入诊断包"
+  ]
+}
+-- app-stats --
+[cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 app.stats…
+[cli] app.stats 已发送，等待响应…
+[cli] 收到响应
+{
+  "apps": [
+    {
+      "bytes_per_sec": 0,
+      "connections": 5,
+      "exe": "asus_framework.exe",
+      "pid": 16872,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 3,
+      "exe": "armourysocketserver.exe",
+      "pid": 14968,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 3,
+      "exe": "workbuddy-app.exe",
+      "pid": 6552,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 2,
+      "exe": "workbuddy-app.exe",
+      "pid": 20348,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 2,
+      "exe": "armourycrate.usersessionhelper.exe",
+      "pid": 12044,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 1,
+      "exe": "svchost.exe",
+      "pid": 2692,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 1,
+      "exe": "workbuddy-app.exe",
+      "pid": 19228,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 1,
+      "exe": "node.exe",
+      "pid": 27124,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 1,
+      "exe": "acpowernotification.exe",
+      "pid": 9136,
+      "proxied": 0,
+      "proxied_bytes": 0
+    },
+    {
+      "bytes_per_sec": 0,
+      "connections": 1,
+      "exe": "armourycrate.service.exe",
+      "pid": 4668,
+      "proxied": 0,
+      "proxied_bytes": 0
+    }
+  ],
+  "proxy_port": 8080,
+  "proxy_running": true
+}
+-- download-list --
+[cli] 连接管道…
+[cli] 已连接
+[cli] 握手+认证完成，发送 download.list…
+[cli] download.list 已发送，等待响应…
+[cli] 收到响应
+{
+  "tasks": []
+}
+
+===== 8. 收尾 =====
+core.log tail:
+2026-12-09T15:55:53Z [INFO] 握手成功（等待 auth） session=s-11dc-928 client=Ui version=0.1.0
+2026-12-09T15:55:53Z [INFO] 两阶段认证完成 session=s-11dc-928 pid=4572 trusted=true
+2026-12-09T15:55:53Z [INFO] 会话结束 pid=4572 image=hypernet-app.exe 时长=0ms 请求=3
+2026-12-09T15:55:58Z [INFO] 握手成功（等待 auth） session=s-11dc-92b client=Ui version=0.1.0
+2026-12-09T15:55:58Z [INFO] 两阶段认证完成 session=s-11dc-92b pid=4572 trusted=true
+2026-12-09T15:55:59Z [INFO] 会话结束 pid=4572 image=hypernet-app.exe 时长=9ms 请求=3
+2026-12-09T15:55:59Z [INFO] 握手成功（等待 auth） session=s-11dc-92e client=Ui version=0.1.0
+2026-12-09T15:55:59Z [INFO] 两阶段认证完成 session=s-11dc-92e pid=4572 trusted=true
+2026-12-09T15:55:59Z [INFO] 会话结束 pid=4572 image=hypernet-app.exe 时长=0ms 请求=3
+2026-12-09T15:59:59Z [INFO] [127.0.0.1:52068] HTTP CONNECT telemetry.visualstudio.microsoft.com:443 -> 出口 LAN (IfIdx=11, src=Some(192.168.1.2)) 转发 11132 字节
+2026-12-09T16:00:03Z [INFO] [127.0.0.1:52066] HTTP CONNECT telemetry.visualstudio.microsoft.com:443 -> 出口 WLAN (IfIdx=14, src=Some(10.44.148.209)) 转发 11133 字节
+2026-12-09T16:04:35Z [INFO] 握手成功（等待 auth） session=s-2448-931 client=Bridge version=0.1.0
+2026-12-09T16:04:35Z [INFO] 两阶段认证完成 session=s-2448-931 pid=9288 trusted=true
+2026-12-09T16:04:35Z [INFO] 会话结束 pid=9288 image=hypernet-bridge.exe 时长=0ms 请求=3
+2026-12-09T16:04:44Z [INFO] 握手成功（等待 auth） session=s-69b8-934 client=Bridge version=0.1.0
+2026-12-09T16:04:44Z [INFO] 两阶段认证完成 session=s-69b8-934 pid=27064 trusted=true
+2026-12-09T16:04:44Z [INFO] 会话结束 pid=27064 image=hypernet-bridge.exe 时长=0ms 请求=3
+2026-12-09T16:05:02Z [INFO] 收到停止请求
+2026-12-09T16:05:02Z [INFO] accept 循环已退出
+2026-12-09T16:05:03Z [INFO] Core 服务已停止

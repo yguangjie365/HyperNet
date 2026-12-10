@@ -14,6 +14,7 @@ node_modules/
 
 # 运行时状态与缓存
 *.log
+!Doc/evidence/*.log
 .cache/
 .tmp/
 *.part
