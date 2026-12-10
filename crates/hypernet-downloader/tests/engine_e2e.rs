@@ -186,3 +186,56 @@ fn full_download_writes_exact_bytes() {
     let _ = TcpStream::connect(&host);
     let _ = server.join();
 }
+
+/// 出口绑定路径 E2E：绑定回环源 IP（127.0.0.1）访问本地夹具，
+/// 无外网即可验证 `--interface` 真正传导到 curl（host:port 中 host
+/// 也是 127.0.0.1，回环自连合法）。
+#[test]
+fn download_with_egress_binding_writes_exact_bytes() {
+    let data = Arc::new(payload());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (url, host, server) = spawn_fixture(Arc::clone(&data), Arc::clone(&stop));
+    let curl = http::find_curl().expect("curl.exe required");
+    let dir = temp_dir("egress");
+    let expected = dir.join("fixture.bin");
+
+    let mgr = DownloadManager::new();
+    let task = mgr
+        .start(
+            DownloadRequest {
+                url,
+                filename: "fixture.bin".into(),
+                target_dir: dir.clone(),
+                total_bytes: None,
+                egress: Some(vec![host.split(':').next().unwrap_or("127.0.0.1").to_string()]),
+            },
+            curl,
+        )
+        .expect("start");
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        let st = task.status();
+        if matches!(st.state, TaskState::Completed | TaskState::Failed | TaskState::Canceled) {
+            break st;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            panic!("download timeout: {:?}", st);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    assert_eq!(
+        status.state,
+        TaskState::Completed,
+        "egress-bound download failed: {:?}",
+        status.error
+    );
+    let written = std::fs::read(&expected).expect("read downloaded file");
+    assert_eq!(written.as_slice(), data.as_slice(), "content mismatch");
+
+    let _ = std::fs::remove_file(&expected);
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(&host);
+    let _ = server.join();
+}
