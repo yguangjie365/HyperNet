@@ -20,6 +20,49 @@ const pending = new Map();
 const decided = new Set();
 const inflight = new Set();
 const hasDetermining = typeof chrome.downloads.onDeterminingFilename !== "undefined";
+/**
+ * P2-10 回退标记：接管失败后由浏览器重新发起的下载，必须放行，
+ * 否则会再次进入 capture → 再次失败 → 死循环。
+ * 用 URL + 时间窗而非下载 id：download() 返回 id 前事件就可能到达。
+ */
+const fallbackUrls = new Map();
+const FALLBACK_WINDOW_MS = 60_000;
+function markFallback(url) {
+    fallbackUrls.set(url, Date.now());
+    if (fallbackUrls.size > 64) {
+        const cutoff = Date.now() - FALLBACK_WINDOW_MS;
+        for (const [key, at] of fallbackUrls) {
+            if (at < cutoff)
+                fallbackUrls.delete(key);
+        }
+    }
+}
+function consumeFallback(url) {
+    const at = fallbackUrls.get(url);
+    if (at === undefined)
+        return false;
+    fallbackUrls.delete(url);
+    return Date.now() - at < FALLBACK_WINDOW_MS;
+}
+/**
+ * 接管失败且浏览器副本已取消/擦除时的最后手段：重新发起原生下载。
+ * filename 沿用浏览器给的相对路径，conflictAction=uniquify 避免覆盖既有文件。
+ */
+async function fallbackToBrowser(item, url, filename, referrer, reason) {
+    markFallback(url);
+    try {
+        const newId = await chrome.downloads.download({
+            url,
+            filename: filename || undefined,
+            referrer: referrer || undefined,
+            conflictAction: "uniquify",
+        });
+        await diag("FALLBACK", `id=${item.id} 接管失败(${reason})，已回退浏览器下载 id=${newId}`);
+    }
+    catch (error) {
+        await diag("FALLBACK", `id=${item.id} 回退下载也失败(${reason})：${String(error)}`);
+    }
+}
 /** 从 URL 推导文件名：仅作 Core 兜底前的二次保险，Bridge 侧另有同款清洗。 */
 function filenameFromUrl(url) {
     try {
@@ -137,6 +180,10 @@ async function capture(item) {
     inflight.add(item.id);
     try {
         const url = item.finalUrl || item.url;
+        if (consumeFallback(url)) {
+            await diag("FALLBACK", `id=${item.id} 回退下载重入，放行浏览器原生路径`);
+            return false;
+        }
         if (!/^https?:\/\//i.test(url)) {
             await diag("CAPTURE", `id=${item.id} 非 HTTP(S)，放行`);
             return false;
@@ -212,13 +259,16 @@ async function capture(item) {
                 await diag("BRIDGE", `id=${item.id} 接管成功 task=${reply["taskId"]}`);
                 return true;
             }
-            await diag("BRIDGE", `id=${item.id} 被拒绝：${String(reply["reason"] ?? "未知原因")}`);
-            return false;
+            const reason = String(reply["reason"] ?? "未知原因");
+            await diag("BRIDGE", `id=${item.id} 被拒绝：${reason}`);
+            await fallbackToBrowser(item, url, filename, item.referrer ?? "", reason);
+            return true;
         }
         catch (error) {
             await diag("BRIDGE", `id=${item.id} 发送失败：${String(error)}`);
             console.warn("[HyPerNet] native host unavailable:", error);
-            return false;
+            await fallbackToBrowser(item, url, filename, item.referrer ?? "", String(error));
+            return true;
         }
     }
     finally {

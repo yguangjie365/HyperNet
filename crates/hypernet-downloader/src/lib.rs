@@ -13,5 +13,6 @@ pub mod chunks;
 pub mod engine;
 pub mod http;
 pub mod integrity;
+pub mod policy;
 pub mod scheduler;
 pub mod window;

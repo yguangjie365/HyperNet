@@ -6,8 +6,17 @@
 //!
 //! 时间用逻辑 tick 而非 `Instant`，使退避与恢复可完全单测；接入运行时时
 //! 由调度器按固定间隔推进 tick。
+//!
+//! [`DownloadGate`] 是把窗口接入下载器的准入闸门：固定 worker 池作为硬上限，
+//! 每次 Range 请求前 `admit()`、完成后 `release()` 并回报流信号。这样窗口
+//! current 是**动态软上限**，worker 池只是永不超出的硬边界。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+use crate::http::HttpError;
 
 /// 连续成功多少次提升一级。
 const PROMOTE_AFTER: u32 = 4;
@@ -99,6 +108,102 @@ impl HostWindow {
 
     pub fn tick(&mut self) {
         self.tick = self.tick.saturating_add(1);
+    }
+}
+
+/// 从 curl 错误推断流信号：429 / 503 / 403 视为限流，立即回退并冷却；
+/// 其余失败只打断提升证据，不缩窗口（避免把偶发网络抖动误判为服务端限流）。
+pub fn flow_signal_from_error(err: &HttpError) -> FlowSignal {
+    match err {
+        HttpError::CurlFailed { stderr, .. } => {
+            let s = stderr.to_ascii_lowercase();
+            if s.contains("429") || s.contains("503") || s.contains("403") {
+                FlowSignal::Throttled
+            } else {
+                FlowSignal::Failed
+            }
+        }
+        _ => FlowSignal::Failed,
+    }
+}
+
+/// 下载器准入闸门：把单个 [`HostWindow`] 的 current 作为在飞请求软上限。
+///
+/// worker 池按硬上限创建，但只有在 `admit()` 成功时才真正发起 Range 请求。
+/// 冷却期间 available()=0，所有 worker 阻塞等待；ticker 线程按固定间隔推进
+/// 逻辑 tick 并唤醒等待者，冷却到期后自动恢复。
+pub struct DownloadGate {
+    inner: Mutex<GateState>,
+    wake: Condvar,
+}
+
+struct GateState {
+    window: HostWindow,
+    in_flight: usize,
+}
+
+impl DownloadGate {
+    pub fn new(host: impl Into<String>, hard_cap: usize, initial: usize) -> Self {
+        Self {
+            inner: Mutex::new(GateState {
+                window: HostWindow::new(host, hard_cap, initial),
+                in_flight: 0,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// 等待并获得一个在飞配额；取消时返回 false。
+    /// 超时唤醒是为了周期性检查 cancel，不影响窗口语义。
+    pub fn admit(&self, cancel: &AtomicBool) -> bool {
+        let mut state = self.inner.lock().expect("gate lock");
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            if state.in_flight < state.window.available() {
+                state.in_flight += 1;
+                return true;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(state, Duration::from_millis(50))
+                .expect("gate condvar");
+            state = guard;
+        }
+    }
+
+    pub fn release(&self) {
+        {
+            let mut state = self.inner.lock().expect("gate lock");
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        self.wake.notify_all();
+    }
+
+    pub fn signal(&self, signal: FlowSignal, cooldown_ticks: u64) {
+        {
+            let mut state = self.inner.lock().expect("gate lock");
+            state.window.on_signal(signal, cooldown_ticks);
+        }
+        self.wake.notify_all();
+    }
+
+    pub fn tick(&self) {
+        {
+            let mut state = self.inner.lock().expect("gate lock");
+            state.window.tick();
+        }
+        self.wake.notify_all();
+    }
+
+    pub fn snapshot(&self) -> (usize, usize, bool) {
+        let state = self.inner.lock().expect("gate lock");
+        (
+            state.window.current(),
+            state.in_flight,
+            state.window.is_cooling(),
+        )
     }
 }
 
@@ -205,6 +310,75 @@ mod tests {
         assert_eq!(table.get("a.com").expect("a").current(), 2);
         assert_eq!(table.get("b.com").expect("b").current(), 4);
         assert!(table.get("missing.com").is_none());
+    }
+
+    #[test]
+    fn gate_blocks_during_cooldown_and_recovers_on_tick() {
+        use std::sync::Arc;
+        let gate = Arc::new(DownloadGate::new("example.com", 8, 4));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        assert!(gate.admit(&cancel));
+        assert!(gate.admit(&cancel));
+        assert_eq!(gate.snapshot(), (4, 2, false));
+
+        // 限流：回退到 2 并冷却，已发出的两个请求仍可正常释放。
+        gate.signal(FlowSignal::Throttled, 3);
+        assert_eq!(gate.snapshot(), (2, 2, true));
+
+        // 在独立线程尝试准入：冷却期间必须阻塞（用 cancel 终止以便断言）。
+        let g = Arc::clone(&gate);
+        let c = Arc::clone(&cancel);
+        let probe = std::thread::spawn(move || g.admit(&c));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!probe.is_finished(), "冷却期间不得准入新请求");
+        cancel.store(true, Ordering::Release);
+        assert!(!probe.join().expect("probe thread"), "cancel 应终止等待");
+        cancel.store(false, Ordering::Release);
+
+        gate.release();
+        gate.release();
+        for _ in 0..3 {
+            gate.tick();
+        }
+        assert_eq!(gate.snapshot(), (2, 0, false));
+        assert!(gate.admit(&cancel), "冷却结束后恢复准入");
+    }
+
+    #[test]
+    fn gate_respects_cancel_without_holding_slot() {
+        use std::sync::Arc;
+        let gate = DownloadGate::new("example.com", 2, 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(gate.admit(&cancel));
+        cancel.store(true, Ordering::Release);
+        assert!(!gate.admit(&cancel));
+        assert_eq!(gate.snapshot(), (1, 1, false));
+    }
+
+    #[test]
+    fn throttling_signals_detected_from_curl_stderr() {
+        assert_eq!(
+            flow_signal_from_error(&HttpError::CurlFailed {
+                code: 22,
+                stderr: "curl: (22) The requested URL returned error: 429".into(),
+            }),
+            FlowSignal::Throttled
+        );
+        assert_eq!(
+            flow_signal_from_error(&HttpError::CurlFailed {
+                code: 22,
+                stderr: "curl: (22) HTTP 503 service unavailable".into(),
+            }),
+            FlowSignal::Throttled
+        );
+        assert_eq!(
+            flow_signal_from_error(&HttpError::CurlFailed {
+                code: 28,
+                stderr: "curl: (28) Operation timed out".into(),
+            }),
+            FlowSignal::Failed
+        );
     }
 
     #[test]

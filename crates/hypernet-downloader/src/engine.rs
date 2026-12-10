@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,6 +20,7 @@ use crate::integrity::{Validator, PartMetadata};
 use crate::scheduler::{
     hedge_target, AttemptView as HedgeAttempt, DiskWatch, TailPolicy, DISK_PATIENCE_MS,
 };
+use crate::window::{flow_signal_from_error, DownloadGate, FlowSignal};
 
 /// 每主机并发硬上限（设计 §3.4：每卡 8 / 全局 32）。
 /// 注意语义是【每出口】的连接数：总并发 = 每出口并发 × 出口数，
@@ -30,6 +31,12 @@ const DEFAULT_CONCURRENCY: usize = 8;
 const SLOW_BLOCK_MS: u64 = 15_000;
 /// 每块最多 3 次尝试（首次 + 2 次换出口重试），与 Plexo 的 2 次刷新对齐。
 const MAX_CHUNK_ATTEMPTS: usize = 3;
+/// 动态并发窗口起步值（设计 §3.4：2~4 起步）。
+const WINDOW_INITIAL: usize = 3;
+/// 窗口 tick 间隔：500ms × 6 = 3s 冷却，与 §3.4 限流冷却量级一致。
+const WINDOW_TICK: Duration = Duration::from_millis(500);
+/// 限流后的冷却 tick 数。
+const WINDOW_COOLDOWN_TICKS: u64 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -397,7 +404,15 @@ fn write_progress_meta(
         progress: pg,
         complete: false,
     };
-    let _ = std::fs::write(path, serde_json::to_vec(&meta).unwrap_or_default());
+    // P2-05：旁车元数据必须原子落盘，否则进程在 write 中途退出会留下
+    // 半截 JSON，下次续传误判为无进度并重下。write → rename 两步提交。
+    let bytes = serde_json::to_vec(&meta).unwrap_or_default();
+    let tmp = path.with_extension("hypernet.meta.tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        // Windows 下 rename 不覆盖已存在目标；先移除旧 meta。
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 /// 恢复意图：发布前一旦崩溃，可由 part + intent 判定未完成，避免误当正式文件。
@@ -542,9 +557,29 @@ fn run_ranged(
     let policy = TailPolicy::default();
     let mut handles = Vec::new();
 
+    // —— 按主机动态并发窗口（v4.20，设计 §3.4）——
+    // 起步 2~4，连续 206 逐步提升到硬上限；429/503/403 回退并冷却。
+    // worker 池仍按硬上限创建，但只有 admit() 成功才真正发请求。
+    let host = http::host_of(&url).unwrap_or("").to_string();
+    let gate = Arc::new(DownloadGate::new(
+        host,
+        total_connections.max(1),
+        WINDOW_INITIAL.min(total_connections.max(1)),
+    ));
+    let gate_stop = Arc::new(AtomicBool::new(false));
+    let ticker_gate = Arc::clone(&gate);
+    let ticker_stop = Arc::clone(&gate_stop);
+    let ticker = thread::spawn(move || {
+        while !ticker_stop.load(Ordering::Acquire) {
+            thread::sleep(WINDOW_TICK);
+            ticker_gate.tick();
+        }
+    });
+
     // worker 数 = 每出口并发 × 出口数（总连接数）；上限仍受块数约束。
     for _ in 0..total_connections.min(chunks.len()) {
         let queue = Arc::clone(&queue);
+        let gate = Arc::clone(&gate);
         let cancel = Arc::clone(cancel);
         let downloaded = Arc::clone(downloaded);
         let chunks = chunks.to_vec();
@@ -673,6 +708,11 @@ fn run_ranged(
                     (idx + rotation) % n_egress
                 };
                 let bind = pick_egress(&egress, if is_hedge { rotation + 1 } else { idx + rotation });
+                // 准入：窗口 current 是软上限，冷却期间 available()=0 会阻塞在此，
+                // 由 ticker 推进冷却后唤醒；取消时立即退出。
+                if !gate.admit(&cancel) {
+                    return Err(HttpError::Io("已取消".into()));
+                }
                 let req_started_ms = started.elapsed().as_millis() as u64;
                 in_flight.lock().expect("in_flight lock").push(HedgeAttempt {
                     block: idx,
@@ -687,6 +727,14 @@ fn run_ranged(
                 let t0 = Instant::now();
                 let result = http::download_chunk_ctx(&url, chunk, &file, &curl, bind, &ctx);
                 let elapsed = t0.elapsed();
+
+                // 窗口反馈：206 积累提升证据；429/503/403 回退并冷却。
+                let signal = match &result {
+                    Ok(()) => FlowSignal::PartialContent,
+                    Err(e) => flow_signal_from_error(e),
+                };
+                gate.signal(signal, WINDOW_COOLDOWN_TICKS);
+                gate.release();
 
                 // 请求结束即移出在飞表（无论成败）。
                 {
@@ -761,6 +809,11 @@ fn run_ranged(
             Ok(())
         }));
     }
+
+    // worker 全部退出后停 ticker；注意必须在 join 之后，否则冷却期 worker
+    // 会永久阻塞在 admit()。若 worker 因限流冷却卡住，ticker 仍在推进保证可恢复。
+    gate_stop.store(true, Ordering::Release);
+    let _ = ticker.join();
 
     // 收集结果：块失败不直接报错，而是标记需降级单流（设计 §3.4
     // 「一致性/Range 不可靠即降级」）。其余线程继续跑完再统一判断。

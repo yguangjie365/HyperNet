@@ -566,6 +566,15 @@ fn dispatch(
                     )
                 }
             };
+            // P2-07 SSRF 防护：初始 URL 必须为公网 HTTP(S) 且非私有地址。
+            if let Err(reason) = hypernet_downloader::policy::check_url(&params.url) {
+                logging::warn(format!("download.probe 拒绝: {reason} url={}", params.url));
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::SECURITY_POLICY_REJECTED,
+                    format!("URL 被安全策略拒绝: {reason}"),
+                );
+            }
             let curl = hypernet_downloader::http::find_curl().unwrap_or_else(|| "curl.exe".into());
             let ctx = hypernet_downloader::http::RequestContext {
                 referrer: Some(params.referrer.trim())
@@ -591,6 +600,18 @@ fn dispatch(
             };
             match hypernet_downloader::http::probe(&params.url, &curl, &ctx.for_url(&params.url)) {
                 Ok(info) => {
+                    // 重定向后必须重新校验：初始 URL 合法不代表最终 URL 合法。
+                    if let Err(reason) = hypernet_downloader::policy::check_url(&info.final_url) {
+                        logging::warn(format!(
+                            "download.probe 拒绝重定向目标: {reason} final={}",
+                            info.final_url
+                        ));
+                        return proto::Response::err(
+                            req.id.clone(),
+                            proto::errors::SECURITY_POLICY_REJECTED,
+                            format!("重定向目标被安全策略拒绝: {reason}"),
+                        );
+                    }
                     // 两阶段交接：先确认能接住并登记一次性令牌，扩展才取消浏览器副本。
                     let token = state.issue_handoff(&params.url);
                     let result = proto::DownloadProbeResult {
@@ -625,6 +646,15 @@ fn dispatch(
                     )
                 }
             };
+            // P2-07：URL 策略（每个 RPC 独立校验，不信任 probe 结果）。
+            if let Err(reason) = hypernet_downloader::policy::check_url(&params.url) {
+                logging::warn(format!("download.start 拒绝: {reason} url={}", params.url));
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::SECURITY_POLICY_REJECTED,
+                    format!("URL 被安全策略拒绝: {reason}"),
+                );
+            }
             // 目标目录白名单：仅允许浏览器默认下载目录（由 Bridge 传入），
             // 此处拒绝空目录与明显非法路径，防止任意路径写盘。
             if params.target_dir.trim().is_empty() || params.filename.trim().is_empty() {
@@ -635,6 +665,30 @@ fn dispatch(
                     req.id.clone(),
                     proto::errors::SECURITY_POLICY_REJECTED,
                     "target_dir 与 filename 不得为空",
+                );
+            }
+            // 路径策略：拒绝穿越/盘符/UNC/ADS/保留名，并保证落在授权目录内。
+            let safe_relative = match hypernet_downloader::policy::sanitize_relative_path(&params.filename) {
+                Ok(p) => p,
+                Err(reason) => {
+                    logging::warn(format!("download.start 拒绝路径: {reason} filename={}", params.filename));
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::SECURITY_POLICY_REJECTED,
+                        format!("文件名被安全策略拒绝: {reason}"),
+                    );
+                }
+            };
+            let target_dir = std::path::PathBuf::from(&params.target_dir);
+            if let Err(reason) = hypernet_downloader::policy::ensure_within(
+                &target_dir,
+                &target_dir.join(&safe_relative),
+            ) {
+                logging::warn(format!("download.start 拒绝越界路径: {reason}"));
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::SECURITY_POLICY_REJECTED,
+                    format!("目标路径被安全策略拒绝: {reason}"),
                 );
             }
             // 两阶段交接：令牌绑定 probe 时的 URL，15 秒内一次性消费。
@@ -665,8 +719,8 @@ fn dispatch(
             }
             let request = hypernet_downloader::engine::DownloadRequest {
                 url: params.url.clone(),
-                filename: params.filename.clone(),
-                target_dir: std::path::PathBuf::from(&params.target_dir),
+                filename: safe_relative,
+                target_dir,
                 total_bytes: params.total_bytes,
                 egress,
                 referrer: if params.referrer.trim().is_empty() {

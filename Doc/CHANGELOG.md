@@ -496,3 +496,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **④ 生产授信**（HypoMux `service_policy_windows.go`）：新增 `policy.rs`——HKLM `SOFTWARE\HyPerNet\BridgeTrustPolicy` 存 Bridge 路径 + SHA256，两阶段提交（先写 SchemaVersion=0 失效，写值后写 1 生效），`sha256_file()` 实算校验。`is_trusted_client()` 改为策略优先且 fail-closed（策略不可读/路径不符/哈希不符均拒绝变更操作），未安装策略时回退同目录/环境变量/提权规则。CLI 新增 `--install-policy <bridge.exe>` / `--remove-policy` / `--policy-status`（均需管理员，除查询）。
 - **验证**：`cargo test --workspace` 117 passed / 0 failed（新增 16 项单测），`cargo check --workspace` 零警告；实机重建重启 Core（PID 14456）恢复双出口代理 8080，`--policy-status` 显示未安装（开发期行为不变），probe→token→takeOver→`Completed 110614056/110614056` 闭环通过，落盘原文件名。
 - **注意**：本轮实机约 2.5MB/s（45s），与 v4.18 同热点链路质量一致；轮询中 34.5MB 处停滞约 12s（尾块竞速有界等待窗口叠加多 worker），最终结果正确，速度问题仍待稳定网络复测。
+
+## v4.20 设计差距四项清零 + 设计文档状态校准（2026-12-10 下午）
+
+> 来源：对照 `Doc/HyPerNet开发方案.md` v1.9 与 `Doc/架构整改清单.md` 的进度核查结果，按优先级逐项实施；同步修正两份设计文档的滞后状态栏。
+
+- **① P2-10 接管失败回退 + P2-02 编码一致性**：扩展在 Bridge 拒绝/不可达时调用 `chrome.downloads.download()` 重新发起浏览器原生下载，不再出现"取消后无文件"；用 URL + 60s 时间窗的 `fallbackUrls` 标记防止回退下载重入接管死循环（事件可能早于 `download()` 返回 id）。类型声明补 `download()`。curl 公共参数固定注入 `Accept-Encoding: identity`，并把 `accept-encoding` 加入扩展头黑名单；顺带修复 `is_hop_by_header()` 未 trim 导致带空格的同名头绕过过滤的既有缺陷。
+- **② 动态并发窗口接入**（设计 §3.4 第 2 条）：`window.rs` 新增 `DownloadGate`——以 `HostWindow` current 为在飞请求软上限，`admit()` 阻塞式准入、`release()` 释放、`signal()` 回报流信号、`tick()` 推进冷却；`run_ranged` 在每次 Range 请求前准入、结束后按 206/错误回报（429/503/403 判定为限流并冷却 3s），独立 ticker 线程按 500ms 推进。worker 池仍为硬上限，起步 3 并发，连续 4 次 206 提升一级直至每出口 8；新增 3 项闸门单测（冷却阻塞/恢复、取消、curl stderr 限流识别）。
+- **③ 设计文档状态栏校准**：`HyPerNet开发方案.md` 升 v2.0（修正"P2 未开始"为"主链路完成"并列出 P2 安全基线完成度与待执行项）；`详细设计.md` 升 v0.8（移除"尚未编码"表述，标注 §3.4/§9.4 落地偏差与待办）。
+- **④ P2 安全基线补齐**：新增 `hypernet_downloader::policy` 纯函数模块——`check_url()` 仅允许 http/https、拒绝 localhost/环回/私有/链路本地/文档/保留地址与异常端口、支持十进制整数 IP 写法拦截；`sanitize_relative_path()` 拒绝绝对路径、盘符、UNC、父目录穿越、NTFS ADS 与 Windows 保留名；`ensure_within()` 词法保证落盘在授权目录内。Core 的 `download.probe` 对初始 URL 与重定向最终 URL 双重校验，`download.start` 独立复检并把清洗后的相对路径传给引擎。旁车 meta 改为 temp + rename 原子写，避免半截 JSON 导致续传误判。7 项策略单测覆盖上述场景。
+- **验证**：`cargo test --workspace` 128 passed / 0 failed（本轮新增 12 项单测），`cargo check --workspace` 零警告；`tsc -p tsconfig.build.json` 与 `tsc --noEmit` 均通过。
+- **仍未完成**：P2-03 `If-Range` 请求头（当前以校验器比对判定续传一致性，语义等价但未发该头）、P2-08 客户端请求 ID 幂等去重、重解析点运行时检测；P3 产品化与 Steam 场景 E1 聚合效率实测仍未启动。

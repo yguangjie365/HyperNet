@@ -123,7 +123,8 @@ pub struct Cookie {
 }
 
 /// 从 URL 提取小写主机名；不引入 url crate，只取 authority 中的 host 部分。
-fn host_of(url: &str) -> Option<&str> {
+/// 公开给下载引擎用于按主机动态并发窗口的键。
+pub fn host_of(url: &str) -> Option<&str> {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let without_user = authority.rsplit('@').next().unwrap_or(authority);
@@ -141,16 +142,19 @@ fn host_of(url: &str) -> Option<&str> {
 /// 这些头由 curl 自己管理或属于 hop-by-hop，扩展传入时一律忽略。
 fn is_hop_by_header(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name.trim().to_ascii_lowercase().as_str(),
         "host"
             | "connection"
             | "content-length"
             | "transfer-encoding"
-            | "range"
+            |         "range"
             | "cookie"
             | "proxy-authorization"
             | "expect"
             | "upgrade"
+            // P2-02：内容编码由本模块固定为 identity，禁止外部头覆盖，
+            // 否则 curl 可能自动解压导致 Range 分块字节数与磁盘偏移不一致。
+            | "accept-encoding"
     )
 }
 
@@ -172,6 +176,10 @@ fn base_args(cmd: &mut Command, ctx: &RequestContext) {
         "10",
         "-A",
         ua,
+        // P2-02：强制 identity。curl 默认不自动解压，但显式声明可防止
+        // 服务端/中间层按浏览器头返回 gzip 后分块拼接损坏。
+        "-H",
+        "Accept-Encoding: identity",
     ]);
     if let Some(r) = ctx.referrer.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.arg("-e").arg(r);
@@ -544,6 +552,15 @@ pub fn find_curl() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_encoding_header_is_never_forwarded() {
+        // P2-02：扩展若传入 gzip，必须被过滤；identity 由 base_args 固定注入。
+        assert!(is_hop_by_header("Accept-Encoding"));
+        assert!(is_hop_by_header("accept-encoding"));
+        assert!(is_hop_by_header("  ACCEPT-ENCODING  "));
+        assert!(!is_hop_by_header("X-Request-Id"));
+    }
 
     #[test]
     fn parse_probe_headers_prefers_content_range_total() {

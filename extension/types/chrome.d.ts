@@ -28,6 +28,14 @@ declare namespace chrome {
     function search(query: { id: number }): Promise<DownloadItem[]>;
     /** 取消后清理浏览器下载记录，避免"浏览器副本还在"的误判。 */
     function erase(query: { id: number }): Promise<void>;
+    /** 接管失败回退：重新发起浏览器原生下载，返回新下载项 id。 */
+    function download(options: {
+      url: string;
+      filename?: string;
+      referrer?: string;
+      conflictAction?: string;
+      saveAs?: boolean;
+    }): Promise<number>;
 
     /** Chromium 专有：返回 true 并暂不调用 suggest 可挂起另存为对话框。 */
     const onDeterminingFilename:
