@@ -204,10 +204,13 @@ export function createOverview(): View {
     badge.textContent = gain > 1.05 ? `${gain.toFixed(1)}× 单链路最优` : '单链路运行中'
 
     // 任务
-    replace(tasksWrap, ...s.tasks.map(taskRow))
-    const dl = s.tasks.filter((t) => t.kind === 'download').length
-    const app = s.tasks.filter((t) => t.kind === 'app').length
-    taskMeta.textContent = `${s.tasks.length} 项 · ${dl} 下载 / ${app} 应用`
+    // 应用卡只在真正运行时进入"活跃任务"列表，否则总览会被未启动的
+    // Steam/WeGame 占位行填满（它们的真实数据在"应用加速"页）。
+    const visible = s.tasks.filter((t) => t.kind !== 'app' || t.running)
+    replace(tasksWrap, ...visible.map(taskRow))
+    const dl = visible.filter((t) => t.kind === 'download').length
+    const app = visible.filter((t) => t.kind === 'app').length
+    taskMeta.textContent = `${visible.length} 项 · ${dl} 下载 / ${app} 应用`
 
     // 链路卡
     const [l0, l1] = s.links

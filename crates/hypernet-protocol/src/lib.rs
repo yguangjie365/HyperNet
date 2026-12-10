@@ -109,6 +109,8 @@ pub mod methods {
     pub const DOWNLOAD_STATUS: &str = "download.status";
     /// 列出全部接管任务（UI 任务卡数据源）。
     pub const DOWNLOAD_LIST: &str = "download.list";
+    /// 进程级连接与速率统计（应用加速页数据源，只读）。
+    pub const APP_STATS: &str = "app.stats";
 }
 
 /// 扩展 ↔ Bridge（Native Messaging）消息类型常量（设计 §3.2）。
@@ -506,6 +508,32 @@ pub struct DownloadStatusResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadListResult {
     pub tasks: Vec<DownloadStatusResult>,
+}
+
+/// `app.stats` 结果：进程级连接与速率（应用加速页的真实数据源）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStatsResult {
+    pub apps: Vec<AppStatEntry>,
+    /// 本机系统代理端口（用于判定进程连接是否真的走了代理）。
+    pub proxy_port: u16,
+    /// 采样时刻的系统代理是否在运行；未运行时 `via_proxy` 恒为 false。
+    pub proxy_running: bool,
+}
+
+/// 单个进程的连接与吞吐快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStatEntry {
+    pub pid: u32,
+    /// 进程可执行文件名（小写，如 `steam.exe`）。
+    pub exe: String,
+    /// 该进程当前 TCP 连接数（ESTABLISHED）。
+    pub connections: usize,
+    /// 其中经由系统代理（127.0.0.1:proxy_port）的连接数。
+    pub proxied: usize,
+    /// 经本代理的累计字节（仅加速流量；直连流量系统无用户态计数）。
+    pub proxied_bytes: u64,
+    /// 经本代理的瞬时速率（字节/秒，按两次采样差值计算）。
+    pub bytes_per_sec: u64,
 }
 
 // ---------------------------------------------------------------------------

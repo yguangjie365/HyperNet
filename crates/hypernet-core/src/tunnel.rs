@@ -467,6 +467,24 @@ impl TunnelManager {
         }
     }
 
+    /// 代理是否在运行及其端口（应用加速统计的口径来源）。
+    pub fn proxy_snapshot(&self) -> (bool, u16) {
+        let g = self.inner.state.lock().unwrap();
+        match g.proxy.as_ref() {
+            Some(p) => (true, p.port),
+            None => (false, 0),
+        }
+    }
+
+    /// 各客户端进程经代理转发的累计字节（PID → 字节）。
+    pub fn app_totals(&self) -> std::collections::HashMap<u32, u64> {
+        let g = self.inner.state.lock().unwrap();
+        g.proxy
+            .as_ref()
+            .map(|p| p.pool.app_totals())
+            .unwrap_or_default()
+    }
+
     /// 仅启动内置代理（E1 系统代理模式）：不创建 TUN、不修改路由。
     ///
     /// 与 TUN 模式共用预检：代理必须真的能 CONNECT 成功才对外宣告可用，

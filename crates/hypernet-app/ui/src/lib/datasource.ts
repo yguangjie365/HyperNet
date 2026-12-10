@@ -89,6 +89,22 @@ export interface CoreStatusProbe {
     chunks_total: number
     chunks_done: number
   }[]
+  /**
+   * 进程级连接与经代理吞吐（app.stats）。`proxied > 0` 才是真的被加速；
+   * `connections > 0 && proxied === 0` 说明该进程在直连。
+   */
+  apps?: {
+    proxy_port: number
+    proxy_running: boolean
+    apps: {
+      pid: number
+      exe: string
+      connections: number
+      proxied: number
+      proxied_bytes: number
+      bytes_per_sec: number
+    }[]
+  } | null
   error?: string
 }
 
@@ -399,6 +415,13 @@ class MockSource implements DataSource {
     const demo = !tauri
     if (tauri) {
       for (const l of links) l.speed = 0
+      // 应用卡在首帧不能带演示数字：进程是否在跑由 app.stats 决定。
+      for (const a of apps) {
+        a.running = false
+        a.connections = 0
+        a.speed = 0
+        a.rules = 0
+      }
     }
     const enabled = links.filter((l) => l.enabled && l.up)
     const total = enabled.reduce((s, l) => s + l.speed, 0)
@@ -408,9 +431,11 @@ class MockSource implements DataSource {
     if (tauri) this.liveDownloads = true
     this.state = {
       links,
-      // 应用加速卡（Steam/WeGame）目前无 Core 数据源，真实客户端不展示演示卡。
-      tasks: tauri ? [] : [this.download, ...apps],
-      rules: RULES.map((r) => ({ ...r })),
+      // 应用加速卡在真实客户端也保留：数据来自 Core 的 app.stats（真实进程
+      // 连接/速率），进程不在时显示"未运行"，不再是演示数据。
+      tasks: tauri ? [...apps] : [this.download, ...apps],
+      // 真实客户端的连接数必须来自 app.stats，不能用演示常量（24/12）。
+      rules: RULES.map((r) => ({ ...r, connections: demo ? r.connections : 0 })),
       totalSpeed: total,
       avgSpeed: demo ? 31.4 : 0,
       peakSpeed: demo ? 39.4 : 0,
@@ -524,8 +549,8 @@ class MockSource implements DataSource {
       }
     }
 
-    // 应用加速随总带宽小幅波动
-    for (const t of s.tasks) {
+    // 应用加速随总带宽小幅波动（仅浏览器预览；真实客户端用 app.stats）
+    for (const t of this.tauri ? [] : s.tasks) {
       if (t.kind === 'app' && t.running) {
         t.speed = clamp(t.speed + (Math.random() - 0.5) * 0.8, 0.4, 14)
         t.connections = Math.max(1, t.connections + (Math.random() > 0.7 ? (Math.random() > 0.5 ? 1 : -1) : 0))
@@ -698,6 +723,50 @@ class MockSource implements DataSource {
       for (const l of this.state.links) l.speed = 0
     } else {
       this.liveEgress = false
+    }
+    // 应用加速：真实进程级数据（app.stats）。
+    // 口径：proxied > 0 才算真的被加速；connections > 0 但 proxied === 0
+    // 说明该进程在直连——Steam/WeGame 自带网络栈、不读系统代理，就是这种状态。
+    const appsProbe = probe.apps ?? null
+    if (appsProbe) {
+      const byExe = new Map<string, NonNullable<CoreStatusProbe['apps']>['apps'][number]>()
+      for (const a of appsProbe.apps ?? []) {
+        if (!a.exe) continue
+        // 同一 exe 可能有多个进程（Steam 有 steamwebhelper 等），合并统计。
+        const prev = byExe.get(a.exe)
+        if (prev) {
+          prev.connections += a.connections
+          prev.proxied += a.proxied
+          prev.proxied_bytes += a.proxied_bytes
+          prev.bytes_per_sec += a.bytes_per_sec
+        } else {
+          byExe.set(a.exe, { ...a })
+        }
+      }
+      for (const r of this.state.rules) {
+        const hit = byExe.get(r.exe.toLowerCase())
+        r.running = !!hit
+        r.connections = hit?.connections ?? 0
+        r.proxied = hit?.proxied ?? 0
+        r.speed = (hit?.bytes_per_sec ?? 0) / MB
+      }
+      // 应用卡：Steam / WeGame 用真实进程数据；进程不在则显示未运行。
+      const appTasks = this.state.tasks.filter((t) => t.kind === 'app') as AppTask[]
+      for (const t of appTasks) {
+        const hit = byExe.get(t.exe.toLowerCase())
+        t.running = !!hit
+        t.connections = hit?.connections ?? 0
+        t.speed = (hit?.bytes_per_sec ?? 0) / MB
+        // 「命中规则」= 真正经代理的连接数（0 表示规则没起作用）。
+        t.rules = hit?.proxied ?? 0
+      }
+      this.state.appConnections = appTasks.reduce((n, t) => n + t.connections, 0)
+      this.state.rulesHit = this.state.rules.filter((r) => (r.proxied ?? 0) > 0).length
+      // 「经代理流量」= 代理侧按 PID 累计字节（Core 启动至今，非"今日"）。
+      this.state.todayAppBytes = (appsProbe.apps ?? []).reduce(
+        (n, a) => n + (a.proxied_bytes ?? 0),
+        0,
+      )
     }
     // 数据面状态（真实值，来自 Core 的 TunnelManager）
     c.tunnel = probe.tunnel ?? null

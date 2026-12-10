@@ -29,6 +29,9 @@ pub struct CoreState {
     pub requests: AtomicU64,
     /// 置位后，accept 循环退出、会话线程读完当前请求即关闭
     pub shutdown: AtomicBool,
+    /// 应用加速速率采样基线：(采样时刻, PID → 累计字节)。
+    /// 每次 `app.stats` 调用计算与上次的差值得到瞬时速率。
+    pub app_sample: Mutex<(Instant, HashMap<u32, u64>)>,
 }
 
 impl CoreState {
@@ -45,6 +48,7 @@ impl CoreState {
             sessions: AtomicUsize::new(0),
             requests: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            app_sample: Mutex::new((Instant::now(), HashMap::new())),
         }
     }
 

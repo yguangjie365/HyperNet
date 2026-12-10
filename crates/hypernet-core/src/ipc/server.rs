@@ -279,7 +279,7 @@ fn dispatch(
     }
     // 只读敏感方法（download.list/status）：允许安装用户（UI 只读探测），
     // 但仍要求两阶段认证。变更方法不受此放行（N-04）。
-    if matches!(req.method.as_str(), DOWNLOAD_LIST | DOWNLOAD_STATUS) {
+    if matches!(req.method.as_str(), DOWNLOAD_LIST | DOWNLOAD_STATUS | APP_STATS) {
         if !trusted_read {
             logging::warn(format!(
                 "拒绝未受信客户端的只读敏感请求 pid={pid} method={}",
@@ -1041,6 +1041,44 @@ fn dispatch(
                     format!("任务不存在: {}", params.task_id),
                 )
             }
+        }
+
+        APP_STATS => {
+            // 应用加速页数据源：进程级连接数 + 经代理字节/速率。
+            // 口径：proxied>0 才是真的被加速；connections>0 且 proxied==0
+            // 说明该进程在直连（Steam/WeGame 自带网络栈的典型状态）。
+            let (proxy_running, proxy_port) = state.tunnel.proxy_snapshot();
+            let totals = state.tunnel.app_totals();
+            let rates = {
+                let mut guard = state.app_sample.lock().expect("app_sample lock");
+                let (last_at, last_totals) = &*guard;
+                let dt = last_at.elapsed().as_secs_f64();
+                let mut rates = std::collections::HashMap::new();
+                if dt > 0.2 {
+                    for (pid, now) in totals.iter() {
+                        let prev = last_totals.get(pid).copied().unwrap_or(0);
+                        if *now > prev {
+                            rates.insert(*pid, ((*now - prev) as f64 / dt) as u64);
+                        }
+                    }
+                    *guard = (std::time::Instant::now(), totals.clone());
+                } else {
+                    // 采样过密（UI 误并发）：沿用上次基线，避免速率被除成 0。
+                    for (pid, now) in totals.iter() {
+                        let prev = last_totals.get(pid).copied().unwrap_or(0);
+                        if *now > prev {
+                            rates.insert(*pid, 0);
+                        }
+                    }
+                }
+                rates
+            };
+            let result =
+                crate::appstats::build_result(proxy_port, proxy_running, &totals, &rates);
+            proto::Response::ok(
+                req.id.clone(),
+                serde_json::to_value(result).unwrap_or_default(),
+            )
         }
 
         DOWNLOAD_LIST => {

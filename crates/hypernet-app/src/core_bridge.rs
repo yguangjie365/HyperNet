@@ -31,6 +31,9 @@ pub struct CoreProbe {
     /// 真实接管任务列表（download.list），UI 任务卡数据源。
     #[serde(default)]
     pub downloads: Vec<proto::DownloadStatusResult>,
+    /// 进程级连接与经代理吞吐（app.stats），应用加速页数据源。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<proto::AppStatsResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -191,11 +194,18 @@ pub async fn core_probe() -> CoreProbe {
                 // 下载任务是 UI 任务卡的唯一真实数据源；失败时给空列表，
                 // 由前端保留演示卡而非误判 Core 离线。
                 let downloads = fetch_downloads().unwrap_or_default();
+                // 应用加速统计：失败时给 None，前端保留"未接入"而非显示 0。
+                let apps = run_with_timeout(FAST_TIMEOUT, || {
+                    rpc_call(proto::methods::APP_STATS, serde_json::Value::Null)
+                })
+                .ok()
+                .and_then(|v| serde_json::from_value::<proto::AppStatsResult>(v).ok());
                 CoreProbe {
                     running: true,
                     status: Some(status),
                     tunnel,
                     downloads,
+                    apps,
                     error: None,
                 }
             }
@@ -204,6 +214,7 @@ pub async fn core_probe() -> CoreProbe {
                 status: None,
                 tunnel: None,
                 downloads: Vec::new(),
+                apps: None,
                 error: Some(format!("状态字段解析失败: {e}")),
             },
         },
@@ -212,6 +223,7 @@ pub async fn core_probe() -> CoreProbe {
             status: None,
             tunnel: None,
             downloads: Vec::new(),
+            apps: None,
             error: Some(e),
         },
     }

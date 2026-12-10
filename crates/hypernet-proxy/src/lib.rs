@@ -23,6 +23,7 @@
 //! - UDP 路径的域名目标显式拒绝（DNS 解析自身走 UDP，会绕回递归）
 //! - 无认证、无连接池、无缓存
 
+pub mod clientid;
 pub mod egress;
 pub mod scheduler;
 pub mod http;

@@ -140,6 +140,8 @@ pub fn handle(mut client: TcpStream, pool: Arc<EgressPool>) {
 }
 
 fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
+    // 应用加速记账：由客户端地址反查 PID（与 SOCKS5 路径一致）。
+    let client_pid = client.peer_addr().ok().and_then(crate::clientid::pid_of_peer);
     let raw = client.try_clone().context("clone 连接失败")?;
     let mut reader = BufReader::new(raw);
     let mut line = String::new();
@@ -210,7 +212,12 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
                 buffered.len()
             ));
         }
-        let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
+        let bytes = egress::relay(client, &mut upstream, &|n| {
+        pool.record_bytes(idx, n);
+        if let Some(pid) = client_pid {
+            pool.record_app_bytes(pid, n);
+        }
+    })?;
         crate::log(format!(
             "[{peer}] HTTP CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
             adapter.name, adapter.if_index, adapter.ipv4
@@ -268,7 +275,12 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
         upstream.write_all(&buffered)?;
     }
 
-    let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
+    let bytes = egress::relay(client, &mut upstream, &|n| {
+        pool.record_bytes(idx, n);
+        if let Some(pid) = client_pid {
+            pool.record_app_bytes(pid, n);
+        }
+    })?;
     crate::log(format!(
         "[{peer}] HTTP {} {}://{}{} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         req.method,

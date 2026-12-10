@@ -682,3 +682,16 @@ P1 剩余核心项一次做完，单测 20→28：
   - `cargo test --workspace` **145 passed / 0 failed**（新增 2 单测：`pick_live_slot` 跳过死出口、`is_link_failure` 区分连接/传输超时；新增 2 e2e：`failed_chunk_is_requeued_instead_of_degrading`（每个 Range 首次请求断开，断言全部块完成且内容一致）、`single_stream_reports_intermediate_progress`（慢速单流，断言可观测到 0 < downloaded < total））。
   - 实机：新增 `scripts/verify-egress-eviction.mjs`，在 WLAN 真实断开的双出口环境接管 NVIDIA_app（184,718,176 B）：预检后 `egress` 由 `["192.168.1.2","10.44.148.209"]` 收敛为 `["192.168.1.2"]`，**25/25 块全部完成、未降级**，`per_egress_bytes` 之和等于 total，**约 10 秒完成**（旧版同文件 64 秒且 39/49 块后降级单流）。
 - **行为变化**：不可达链路不再参与分块（原先会让每块白等 30s 超时）；降级单流期间 UI 能看到真实进度。
+
+## v4.35 应用加速实装进程级真实统计（2026-12-10 下午）
+
+- **问题**：用户实测发现「应用加速」页的数字全是假的——`datasource.ts` 的 `RULES` 硬编码 `steam.exe 24 连接`、`wegame.exe 12 连接`，状态标签恒为「加速中」。同时背景里 Steam 正以 31.8 MB/s 下载、而 HyPerNet 聚合速率为 0，说明 Steam 根本没经过代理。此前该页属「界面先行、后端未接」。
+- **根因**：① Core 里没有任何进程级统计能力（无 `GetExtendedTcpTable`/WFP/ETW）；② 页面直接用演示常量渲染；③ Steam/WeGame 自带网络栈、不读 WinINET 系统代理，而能覆盖它们的 TUN 路径（`tun2socks.exe`）未随构建分发，`tunnel-status` 长期 `running=false`。
+- **实装（代理侧按 PID 记账）**：新增 `hypernet-proxy/src/clientid.rs`，用 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` 按「客户端本地端口」反查 `dwOwningPid`；`EgressPool` 增加 `app_bytes`/`record_app_bytes`/`app_totals`；SOCKS5 与 HTTP CONNECT 两条转发路径在 relay 记账时同步累加该 PID 的字节。这是「加速流量」的唯一真实口径——走了代理才算被加速。
+- **实装（Core 统计与 RPC）**：新增 `hypernet-core/src/appstats.rs`，枚举系统 TCP 连接表按 PID 聚合，`proxied` 定义为「对端是 127.0.0.1:proxy_port」的连接数；`exe_of` 带 PID→名称缓存，保证短命进程（一次 curl 传输）退出后其已发生的流量仍可归因。新 RPC `app.stats`（只读，纳入 N-04 的只读敏感方法放行集）返回 `AppStatsResult{apps, proxy_port, proxy_running}`；速率由 `CoreState.app_sample` 的两次采样差值计算。Core CLI 新增 `--app-stats` 诊断。
+- **UI**：`CoreProbe` 增加 `apps`；`applyCoreStatus` 按 exe 合并同名多进程（steam.exe + steamwebhelper.exe）后回填 `rules`（`running/connections/proxied/speed`）与 Steam/WeGame 应用卡。规则状态改为三分：未运行 / **直连 · 未加速**（connections>0 且 proxied==0）/ 加速中（proxied>0）。真实客户端不再使用 24/12 演示连接数、`tick()` 的应用加速模拟只在浏览器预览生效、统计项「今日加速流量」改为「经代理流量」（累计真实字节）。总览页「活跃任务」过滤掉未运行的应用卡。
+- **文案纠正**：页面说明由「Steam / WeGame 通过系统代理入口进入」改为如实描述——只有遵循系统代理的程序（浏览器）会被加速；Steam/WeGame 需 TUN 全局分流，在此之前显示「直连 · 未加速」。
+- **验证**：
+  - 实机：`--app-stats` 在经代理传输时返回 `curl.exe conn=2 proxied=2 rate=1.95 MB/s`，传输结束后保留 `conn=0 proxied_bytes=100335236`（缓存归因生效）；同机 `steam.exe conn=3 proxied=0`、`wegame.exe conn=5 proxied=0` —— 如实反映「在跑但直连」。
+  - `cargo test --workspace` **148 passed / 0 failed**（新增：PID 反查自测、连接聚合一致性、空结果过滤）；`tsc --noEmit` 通过；UI 回归 13+6+14+16=**49 项**全通过（新增 `scripts/verify-ui-appstats.ts` 16 项，覆盖直连/走代理两种状态与多进程合并）。
+- **仍未实装**：TUN 全局分流（需分发 `tun2socks.exe` 并接入安装流程），因此 Steam/WeGame 目前只能如实显示「直连 · 未加速」，要真正加速它们需单独实施该路径。

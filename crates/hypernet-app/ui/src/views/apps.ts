@@ -39,8 +39,8 @@ function appCard(variant: 'a' | 'b', name: string, app: 'steam' | 'wegame') {
   )
 
   function update(t: AppTask | undefined): void {
-    if (!t) {
-      exe.textContent = '未运行'
+    if (!t || !t.running) {
+      exe.textContent = t ? `${t.exe} · 未运行` : '未运行'
       conn.textContent = '0'
       replace(speed, '—')
       rules.textContent = '0'
@@ -48,9 +48,12 @@ function appCard(variant: 'a' | 'b', name: string, app: 'steam' | 'wegame') {
       return
     }
     el.style.opacity = '1'
-    exe.textContent = `${t.exe} · ${t.running ? '已运行' : '未运行'}`
+    // 连接数真实，但要区分是否真的走了代理：Steam/WeGame 自带网络栈，
+    // 不读系统代理时会显示「直连」——这是如实状态，不是故障。
+    const proxied = t.rules > 0
+    exe.textContent = `${t.exe} · 已运行${proxied ? '' : '（直连）'}`
     conn.textContent = String(t.connections)
-    const sp = splitSpeed(t.speed)
+    const sp = splitSpeed(proxied ? t.speed : 0)
     replace(speed, sp.v, h('small', null, sp.u))
     rules.textContent = String(t.rules)
   }
@@ -109,7 +112,7 @@ export function createApps(): View {
         'div',
         null,
         h('b', null, '应用加速只做连接级出口分流'),
-        '，不解析、不接管应用自身的文件下载。Steam / WeGame 通过系统代理入口进入，每条新建连接按加权轮询分配到链路 A / B，由应用自己完成分片与校验。',
+        '，不解析、不接管应用自身的文件下载。**只有遵循系统代理的程序（如浏览器）会被加速**；Steam / WeGame 自带网络栈、默认不读系统代理，需开启 TUN 全局分流才能覆盖——在此之前它们会如实显示为「直连 · 未加速」。',
       ),
     ),
     h(
@@ -166,7 +169,7 @@ export function createApps(): View {
     h(
       'div',
       { class: 'stats' },
-      h('div', { class: 's' }, h('div', { class: 'k' }, '今日加速流量'), stat.bytes),
+      h('div', { class: 's' }, h('div', { class: 'k' }, '经代理流量'), stat.bytes),
       h('div', { class: 's' }, h('div', { class: 'k' }, '当前连接'), stat.conn),
       h('div', { class: 's' }, h('div', { class: 'k' }, '平均速率'), stat.avg),
       h('div', { class: 's' }, h('div', { class: 'k' }, '命中规则'), stat.hit),
@@ -184,8 +187,16 @@ export function createApps(): View {
 
     replace(
       ruleBody,
-      ...s.rules.map((r) =>
-        h(
+      ...s.rules.map((r) => {
+        // 状态判定用真实数据：未运行 / 在跑但直连（未走代理）/ 已加速。
+        const running = r.running === true
+        const proxied = (r.proxied ?? 0) > 0
+        const tag = !running
+          ? h('span', { class: 'tag' }, '未运行')
+          : proxied
+            ? h('span', { class: 'tag ' + (r.link === 'b' ? 'b' : 'a') }, '加速中')
+            : h('span', { class: 'tag' }, '直连 · 未加速')
+        return h(
           'div',
           { class: 'trow cols-rules' },
           h(
@@ -197,15 +208,9 @@ export function createApps(): View {
           ),
           h('div', { class: 'cell-left' }, r.strategy),
           h('div', { class: 'cell-left' }, String(r.connections)),
-          h(
-            'div',
-            { style: { textAlign: 'right' } },
-            r.enabled
-              ? h('span', { class: 'tag ' + (r.link === 'b' ? 'b' : 'a') }, '加速中')
-              : h('span', { class: 'tag' }, '未加速'),
-          ),
-        ),
-      ),
+          h('div', { style: { textAlign: 'right' } }, tag),
+        )
+      }),
     )
 
     // 扩展通道（当前 Mock：都已就绪）

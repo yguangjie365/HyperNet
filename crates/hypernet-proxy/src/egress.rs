@@ -32,6 +32,11 @@ pub struct EgressPool {
     meter: ThroughputMeter,
     /// 池创建时刻（meter 时间轴原点）。
     started: Instant,
+    /// 按客户端进程累计的代理字节（应用加速的真实数据源）。
+    ///
+    /// 只有经过本代理的流量才在用户态可见——这正是「应用加速」的口径：
+    /// 走了代理 = 被加速，没走 = 直连。键为客户端 PID。
+    app_bytes: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 impl EgressPool {
@@ -56,7 +61,24 @@ impl EgressPool {
             scheduler: Scheduler::new(n),
             meter: ThroughputMeter::new(n),
             started: Instant::now(),
+            app_bytes: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    /// 记录某个客户端进程经本代理转发的字节（应用加速记账）。
+    pub fn record_app_bytes(&self, pid: u32, bytes: u64) {
+        if let Ok(mut m) = self.app_bytes.lock() {
+            let e = m.entry(pid).or_insert(0);
+            *e = e.saturating_add(bytes);
+        }
+    }
+
+    /// 各客户端进程的累计代理字节（PID → 字节）。
+    pub fn app_totals(&self) -> std::collections::HashMap<u32, u64> {
+        self.app_bytes
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     pub fn adapters(&self) -> &[Adapter] {

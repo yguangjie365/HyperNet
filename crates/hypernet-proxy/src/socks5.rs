@@ -47,8 +47,7 @@ pub fn handle(mut client: TcpStream, pool: Arc<EgressPool>) {
     }
 }
 
-fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
-    negotiate(client)?;
+fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {    negotiate(client)?;
 
     // ---- 请求头：VER CMD RSV ATYP ----
     let mut head = [0u8; 4];
@@ -151,6 +150,9 @@ fn do_connect(
     host: &str,
     port: u16,
 ) -> Result<()> {
+    // 应用加速记账：由客户端地址反查 PID。查不到（非 Windows/连接表竞态）
+    // 只记出口总量，不影响转发。
+    let client_pid = client.peer_addr().ok().and_then(crate::clientid::pid_of_peer);
     let ip = match egress::resolve_ipv4(host, port) {
         Ok(v) => v,
         Err(e) => {
@@ -206,7 +208,12 @@ fn do_connect(
     // 进入转发前清除握手超时（MN-10）：长连接转发不能带读超时
     let _ = client.set_read_timeout(None);
     // 流式记账：每段字节进吞吐窗口（长连接语义正确性依赖流式，见 pump 注释）
-    let bytes = egress::relay(client, &mut upstream, &|n| pool.record_bytes(idx, n))?;
+    let bytes = egress::relay(client, &mut upstream, &|n| {
+        pool.record_bytes(idx, n);
+        if let Some(pid) = client_pid {
+            pool.record_app_bytes(pid, n);
+        }
+    })?;
     crate::log(format!(
         "[{peer}] SOCKS5 CONNECT {host}:{port} -> 出口 {} (IfIdx={}, src={:?}) 转发 {bytes} 字节",
         adapter.name, adapter.if_index, adapter.ipv4

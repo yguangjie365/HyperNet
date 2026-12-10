@@ -333,6 +333,13 @@ pub fn download_list(pipe_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// `--app-stats`：进程级连接数与经代理吞吐（应用加速诊断）。
+pub fn app_stats(pipe_path: &str) -> Result<()> {
+    let r = rpc_call(pipe_path, proto::methods::APP_STATS, serde_json::Value::Null)?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
 /// `--download-cancel <task_id>`：取消接管任务（诊断/回归用，与 UI 取消按钮同 RPC）。
 pub fn download_cancel(pipe_path: &str, task_id: &str) -> Result<()> {
     let params = serde_json::json!({ "task_id": task_id });

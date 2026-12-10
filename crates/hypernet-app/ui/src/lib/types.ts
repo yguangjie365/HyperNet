@@ -102,6 +102,12 @@ export interface AppRule {
   connections: number
   enabled: boolean
   link: LinkId | null
+  /** 进程是否在运行（来自 Core 的 app.stats；undefined = 未接入统计） */
+  running?: boolean
+  /** 其中经本代理的连接数：>0 才算真的被加速 */
+  proxied?: number
+  /** 经代理的瞬时速率（MB/s） */
+  speed?: number
 }
 
 export interface Snapshot {
