@@ -808,3 +808,13 @@ P1 剩余核心项一次做完，单测 20→28：
 - **修复 4（升级防复发）**：`register-native-host.ps1` 新增 `-SyncPath`（只更新已存在 manifest 的 path、保留 allowed_origins，未注册则安全 SKIP）；`hypernet.iss` 的 `[Run]` 在装完调用它，避免每次升级后 bridge 路径失效。
 - **验证**：TS 类型检查 + 编译通过（bundle 由 UI 的 tsc 5.9.3 生成）；SyncPath 实测幂等；v4.45 安装包 `HyPerNet-0.1.0-v4.45-setup.exe`（7.51 MB，SHA256 `A7A7504A...`）编译成功。
 - **仍待用户**：在浏览器 `chrome://extensions` 确认扩展 ID 与 manifest 的 `allowed_origins`（`ihdfhdghfecnkhpelkdponhdidmgmfom`）一致；重新加载扩展后复测接管。
+
+## v4.46 自动发现浏览器扩展 ID（2026-12-10 晚）
+
+- **背景**：用户从源码目录加载改为从安装包目录加载后，扩展 ID 由 `ihdfhdghfecnkhpelkdponhdidmgmfom` 变成 `bcgpdeelnbeplhipjhlbgkbcgmbkpllf`，native host 的 `allowed_origins` 仍是旧 ID，浏览器报 `forbidden`。
+- **根因已证实**：未打包扩展 ID = 加载目录绝对路径 UTF-16LE 字节的 SHA256 前 16 字节，每个 nibble 映射 `a`–`p`。实测 `D:\MyProject\Rust\HyPerNet\extension` → 旧 ID，`C:\Program Files\HyPerNet\extension` → 新 ID，与 Edge `Secure Preferences` 中记录的 `path` 完全吻合。
+- **方案选择**：参考了 `SourceCode/plexo`：Plexo 完全不用 Native Messaging，改走 127.0.0.1 HTTP 桥并用 `chrome-extension://[a-z0-9-]+` 正则接受任意扩展来源，因此不绑定 ID。HyPerNet 的设计目标明确要求 `allowed_origins` 精确到扩展 ID、不使用通配，故不采用该方案；改为保留 Native Messaging 并自动发现 ID。
+- **实现**：`scripts/register-native-host.ps1` 新增 `-ExtensionDir`，按上述算法推算 ID；同时从 Chrome/Edge 各 profile 的 `Secure Preferences` / `Preferences` 回读名称含 `HyPerNet` 或路径含 `HyPerNet\extension` 的扩展 ID。`-SyncPath` 保留旧 ID 并追加所有发现到的新 ID（去重、幂等），避免用户切回旧目录后再次失联；仍支持 `-ExtensionId` 手工指定。
+- **安装器**：`hypernet.iss` 的 `[Run]` 调用改为 `-SyncPath -BridgeExe "{app}\hypernet-bridge.exe" -ExtensionDir "{app}\extension"`，升级后自动同步。
+- **本机修复**：已对当前机器执行同步，manifest 的 `allowed_origins` 现同时包含新旧两个 ID，桥接注册表键重新写入。
+- **验证**：PowerShell 解析器校验通过、UTF-8 BOM 保持；本机连续执行两次，ID 列表无重复；v4.46 安装包 `HyPerNet-0.1.0-v4.46-setup.exe` 编译成功。

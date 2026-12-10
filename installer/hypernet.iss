@@ -60,11 +60,12 @@ Name: desktopicon; Description: "创建桌面快捷方式"; GroupDescription: "�
 Filename: "{app}\hypernet-core.exe"; Parameters: "--install"; Flags: runhidden waituntilterminated; StatusMsg: "正在注册 HyperNetCore 服务..."
 ; 启动服务：不加 runhidden，让启动输出可见，失败时用户能看到真实错误。
 Filename: "{app}\hypernet-core.exe"; Parameters: "--svc-start"; Flags: waituntilterminated; StatusMsg: "正在启动 HyperNetCore 服务..."
-; 同步 Native Messaging host 的 bridge 路径：升级时旧 manifest 可能仍指向已清空的
-; target\debug，浏览器会报 "Access to the specified native messaging host is forbidden"。
-; -SyncPath 只改 path、保留 allowed_origins（扩展 ID 由用户加载时分配）。
-; 用 runhidden 隐藏窗口；未注册过则脚本安全 SKIP，不阻断安装。
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\register-native-host.ps1"" -SyncPath -BridgeExe ""{app}\hypernet-bridge.exe"""; Flags: runhidden waituntilterminated; StatusMsg: "正在同步浏览器桥接路径..."
+; 同步 Native Messaging host 的 bridge path 与扩展 ID：升级时旧 manifest 可能仍指向已清空的
+; target\debug，浏览器会报 "Access to the specified native messaging host is forbidden"；
+; 扩展从源码目录换到 {app}\extension 加载后 ID 也会变（未打包 ID 由目录路径决定）。
+; -SyncPath 保留旧 ID、追加 -ExtensionDir 推算及浏览器配置回读到的新 ID，双向兼容。
+; 用 runhidden 隐藏窗口；未注册过且未发现 ID 时脚本安全 SKIP，不阻断安装。
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\register-native-host.ps1"" -SyncPath -BridgeExe ""{app}\hypernet-bridge.exe"" -ExtensionDir ""{app}\extension"""; Flags: runhidden waituntilterminated; StatusMsg: "正在同步浏览器桥接与扩展 ID..."
 
 [UninstallRun]
 ; 卸载顺序：先停服务并卸载，再删文件（Inno 默认先执行 UninstallRun 再删文件）。
