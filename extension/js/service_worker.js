@@ -63,13 +63,15 @@ function consumeFallback(url) {
  * 接管失败且浏览器副本已取消/擦除时的最后手段：重新发起原生下载。
  * filename 沿用浏览器给的相对路径，conflictAction=uniquify 避免覆盖既有文件。
  */
-async function fallbackToBrowser(item, url, filename, referrer, reason) {
+async function fallbackToBrowser(item, url, filename, reason) {
     markFallback(url);
     try {
+        // referrer 在部分 Chromium/Edge 版本的 downloads.download() 中不被接受
+        // （空串或非法 URL 时报 "Unexpected property: 'referrer'"），会让回退下载
+        // 也失败。回退的首要目标是保住文件，故不传 referrer。
         const newId = await chrome.downloads.download({
             url,
             filename: filename || undefined,
-            referrer: referrer || undefined,
             conflictAction: "uniquify",
         });
         await diag("FALLBACK", `id=${item.id} 接管失败(${reason})，已回退浏览器下载 id=${newId}`);
@@ -230,6 +232,13 @@ async function capture(item) {
         await diag("DECIDE", `id=${item.id} bytes=${bytes} threshold=${settings.thresholdBytes} token=${handoffToken ? "yes" : "no"} → ${takeOver ? "接管" : "放行"}`);
         if (!takeOver)
             return false;
+        // 安全闸：两阶段交接的前提是 Core 探测成功（拿到令牌）。Core 不可用时
+        // 绝不能取消原生下载——否则 Bridge 发送必然失败、回退又可能失败，
+        // 用户的下载就彻底丢了。探测失败一律放行浏览器原生路径。
+        if (!handoffToken) {
+            await diag("GUARD", `id=${item.id} Core 探测失败无令牌，放行浏览器原生下载（避免取消后丢失）`);
+            return false;
+        }
         // 两阶段交接：Core 已探测成功（令牌存在）才先取消浏览器副本。
         try {
             await chrome.downloads.cancel(item.id);
@@ -277,13 +286,13 @@ async function capture(item) {
             }
             const reason = String(reply["reason"] ?? "未知原因");
             await diag("BRIDGE", `id=${item.id} 被拒绝：${reason}`);
-            await fallbackToBrowser(item, url, filename, item.referrer ?? "", reason);
+            await fallbackToBrowser(item, url, filename, reason);
             return true;
         }
         catch (error) {
             await diag("BRIDGE", `id=${item.id} 发送失败：${String(error)}`);
             console.warn("[HyPerNet] native host unavailable:", error);
-            await fallbackToBrowser(item, url, filename, item.referrer ?? "", String(error));
+            await fallbackToBrowser(item, url, filename, String(error));
             return true;
         }
     }

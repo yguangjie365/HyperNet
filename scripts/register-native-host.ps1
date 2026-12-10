@@ -15,7 +15,9 @@ param(
 
     [string]$ExtensionId = "REPLACE_WITH_EXTENSION_ID",
 
-    [switch]$Unregister
+    [switch]$Unregister,
+
+    [switch]$SyncPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,6 +56,46 @@ if ($Unregister) {
         }
     }
     Write-Output "Native Messaging host 已注销。"
+    exit 0
+}
+
+# P3 安装/升级路径：只把已存在 manifest 的 path 指向新安装的 bridge，
+# 保留原有 allowed_origins（扩展 ID 由用户加载扩展时分配，安装器无从得知）。
+# 若 manifest 尚不存在则不创建，提示用户按选项页获取 ID 后手动完整注册。
+if ($SyncPath) {
+    if ([string]::IsNullOrWhiteSpace($BridgeExe)) {
+        throw "SyncPath 模式需要 -BridgeExe 参数。"
+    }
+    if (-not (Test-Path -LiteralPath $BridgeExe -PathType Leaf)) {
+        throw "找不到 Bridge 可执行文件: $BridgeExe"
+    }
+    $newPath = (Resolve-Path -LiteralPath $BridgeExe).Path
+    $la = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($la) -and $env:USERPROFILE) {
+        $la = Join-Path $env:USERPROFILE "AppData\Local"
+    }
+    if ([string]::IsNullOrWhiteSpace($la)) {
+        throw "无法确定 LOCALAPPDATA，请在普通用户会话中运行本脚本。"
+    }
+    $manifestPath = Join-Path $la "HyPerNet\native-host\com.hypernet.bridge.json"
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        Write-Output "SKIP: native host 尚未注册（无 manifest），请在扩展选项页获取 ID 后手动注册。"
+        exit 0
+    }
+    $existing = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $oldPath = $existing.path
+    $existing.path = $newPath
+    $json = $existing | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($manifestPath, $json, [System.Text.UTF8Encoding]::new($false))
+    foreach ($root in $roots) {
+        $hostKey = Join-Path $root "com.hypernet.bridge"
+        if (Test-Path -LiteralPath $hostKey) {
+            Set-ItemProperty -LiteralPath $hostKey -Name '(default)' -Value $manifestPath -Type String
+        }
+    }
+    Write-Output "SYNCED: $oldPath"
+    Write-Output "     -> $newPath"
+    Write-Output "ORIGIN (保留): $($existing.allowed_origins -join ', ')"
     exit 0
 }
 

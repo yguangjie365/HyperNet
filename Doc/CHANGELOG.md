@@ -798,3 +798,13 @@ P1 剩余核心项一次做完，单测 20→28：
 - **根因 2（观测误导）**：`svc_api.rs` 的 `--status` 用 SCM 返回的 `ImagePath` 判 Bridge 同目录部署，该路径带包裹引号，经 `Path::parent()` 后残留前导引号，拼接的 bridge 路径永远不匹配，`BRIDGE_TRUST` 误报「缺失」。修复：新增 `unquote_service_path` 去掉首尾引号，补单测覆盖带引号/残留前导引号/纯路径三种情况。
 - **排除项**：诊断确认 `--install` 本身成功（退出码 0）、`DeleteFlag` 为空（非 pending-delete 竞态）、无 7046 服务删除事件、`--svc-stop` 只停不删。用户 20:50 装上的服务随后消失，是 `pre-install-cleanup.ps1` 中 `sc.exe delete HyperNetCore` 所致，非安装包缺陷。
 - **验证**：`cargo test --workspace` **161 passed / 0 failed**（新增 1 项）；release 重建；v4.44 安装包 `HyPerNet-0.1.0-v4.44-setup.exe` 编译成功（7.51 MB，SHA256 `9F94A604...`）。UI 侧管道实测：`--ping` 5/5 通过、`mode=service`、握手认证正常。
+
+## v4.45 修复扩展接管链路丢下载 + native host forbidden（2026-12-10 晚）
+
+- **问题链**：用户实机日志显示 `PROBE Core 不可用(forbidden)` → `DECIDE token=no → 接管` → `CANCEL 原生下载已取消` → `BRIDGE 发送失败(forbidden)` → `FALLBACK 也失败(Unexpected property: 'referrer')`，最终 72 MB 下载彻底丢失。
+- **修复 1（丢下载，最严重）**：`extension/src/service_worker.ts` 的 `capture()` 在决定接管后、取消原生下载前增加安全闸——无 `handoffToken`（Core 探测失败）时直接放行浏览器原生下载，绝不取消。消除"取消后 Bridge 失败 → 回退也失败 → 下载丢失"的路径。
+- **修复 2（回退失败）**：`fallbackToBrowser()` 移除 `chrome.downloads.download()` 的 `referrer` 属性；部分 Chromium/Edge 版本不接受该属性（空串或非法 URL 时报 `Unexpected property`），会让回退下载同样失败。同步更新两个调用点。
+- **修复 3（forbidden 根因）**：native host manifest 的 `path` 指向已清空的 `target\debug\hypernet-bridge.exe`，浏览器找不到 exe 判 forbidden。已将本机 manifest path 改到 `C:\Program Files\HyPerNet\hypernet-bridge.exe`。
+- **修复 4（升级防复发）**：`register-native-host.ps1` 新增 `-SyncPath`（只更新已存在 manifest 的 path、保留 allowed_origins，未注册则安全 SKIP）；`hypernet.iss` 的 `[Run]` 在装完调用它，避免每次升级后 bridge 路径失效。
+- **验证**：TS 类型检查 + 编译通过（bundle 由 UI 的 tsc 5.9.3 生成）；SyncPath 实测幂等；v4.45 安装包 `HyPerNet-0.1.0-v4.45-setup.exe`（7.51 MB，SHA256 `A7A7504A...`）编译成功。
+- **仍待用户**：在浏览器 `chrome://extensions` 确认扩展 ID 与 manifest 的 `allowed_origins`（`ihdfhdghfecnkhpelkdponhdidmgmfom`）一致；重新加载扩展后复测接管。
