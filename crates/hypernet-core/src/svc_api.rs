@@ -195,7 +195,7 @@ pub fn install(exe: &Path) -> Result<()> {
     println!("  可执行文件: {}", exe.display());
     println!("  启动类型: 自动（LocalSystem）");
     println!("  失败恢复: 5s / 10s / 30s 三次重启");
-    record_install_sid();
+    record_install_sid()?;
     warn_bridge_deployment(exe);
     Ok(())
 }
@@ -204,22 +204,55 @@ pub fn install(exe: &Path) -> Result<()> {
 ///
 /// 管道 DACL 据此只授予该用户读写，而非所有交互用户。写入失败不阻断安装，
 /// `installed_sddl()` 会回退为默认 IU，保持可用性。
-fn record_install_sid() {
+fn record_install_sid() -> anyhow::Result<()> {
     let Some(sid) = crate::process::current_user_sid() else {
-        eprintln!("警告：无法获取安装用户 SID，管道 DACL 将回退为交互用户可读写");
-        return;
+        anyhow::bail!("无法获取安装用户 SID，管道 DACL 将无法收紧");
     };
     let Some(dir) = std::env::var_os("ProgramData")
         .map(|p| std::path::PathBuf::from(p).join("HyPerNet"))
     else {
-        eprintln!("警告：缺少 ProgramData，无法记录安装 SID");
-        return;
+        anyhow::bail!("缺少 ProgramData，无法记录安装 SID");
     };
-    if let Err(e) = std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(dir.join("install.sid"), &sid))
-    {
-        eprintln!("警告：写入安装 SID 失败（DACL 将回退）: {e}");
+    std::fs::create_dir_all(&dir).context("创建 ProgramData\\HyPerNet 失败")?;
+
+    // T-21：安装以管理员运行，必须显式重置目录/文件 ACL。否则普通用户若
+    // 预先在 ProgramData\HyPerNet 放置带 Deny ACE 的 install.sid，会让服务
+    // 读不到 SID 或读到攻击者 SID，进而破坏管道 DACL。
+    let icacls = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(r"System32\icacls.exe");
+    let sec_args = [
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-18:(OI)(CI)F",
+        "*S-1-5-32-544:(OI)(CI)F",
+    ];
+    let st = std::process::Command::new(&icacls)
+        .arg(&dir)
+        .args(sec_args)
+        .status()
+        .context("调用 icacls 重置 ProgramData\\HyPerNet ACL 失败")?;
+    if !st.success() {
+        anyhow::bail!("重置 ProgramData\\HyPerNet ACL 失败: exit={st}");
     }
+
+    let file = dir.join("install.sid");
+    std::fs::write(&file, &sid).context("写入 install.sid 失败")?;
+    let st = std::process::Command::new(&icacls)
+        .arg(&file)
+        .args(["/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"])
+        .status()
+        .context("调用 icacls 重置 install.sid ACL 失败")?;
+    if !st.success() {
+        anyhow::bail!("重置 install.sid ACL 失败: exit={st}");
+    }
+    let written = std::fs::read_to_string(&file).context("复核 install.sid 失败")?;
+    if written != sid {
+        anyhow::bail!("install.sid 写入内容与安装用户 SID 不一致");
+    }
+    println!("安装用户 SID 已记录并收紧 ACL: {}", file.display());
+    Ok(())
 }
 
 pub fn uninstall() -> Result<()> {

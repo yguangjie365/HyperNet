@@ -86,7 +86,15 @@ export function createTitlebar(): HTMLElement {
   app.onSnapshot((s: Snapshot) => {
     const active = s.links.filter((l) => l.enabled && l.up)
     const n = active.length
-    if (n >= 2) {
+    // T-10：物理网卡 Up 不等于数据面已聚合。Core 未连或没有真实流量时，
+    // 不再显示「2 条链路已聚合」制造已生效的错觉。
+    const dataPlane = s.core.running && (s.core.tunnel?.running === true || s.totalSpeed > 0)
+    if (!dataPlane) {
+      pill.className = 'pill neutral'
+      pillDot.className = 'dot'
+      pillDot.style.background = 'var(--neutral)'
+      pillText.textContent = '未连接 · 数据面未运行'
+    } else if (n >= 2) {
       pill.className = 'pill'
       pillDot.style.background = ''
       pillDot.className = 'dot glow'

@@ -1,10 +1,10 @@
-# TUN 全局分流启用说明（v4.36）
+# TUN 全局分流启用说明（v4.41）
 
 ## 背景
 
 Steam / WeGame 等程序自带网络栈，**不读 WinINET 系统代理**，所以仅开启系统代理无法加速它们。要让这类程序的连接进入 HyPerNet 的出口分流代理，必须启用 TUN 全局分流：tun2socks 创建虚拟网卡，Core 添加 `/1` 路由把 IPv4 流量导向该网卡，tun2socks 再把流量经 SOCKS5 交给内置代理。
 
-## 组件状态（v4.36）
+## 组件状态（v4.41）
 
 | 能力 | 状态 |
 |---|---|
@@ -57,8 +57,9 @@ PowerShell 5.1 下曾因 Core CLI 把诊断日志写到 stderr，被 `$ErrorActi
 
 ## 安全约束
 
-- tun2socks 只接受固定版本 + 固定 SHA256，哈希不匹配立即删除下载文件并失败；
+- tun2socks 只接受固定版本 + 固定 SHA256；v4.41 起**已存在的 exe 也逐字节复核**（`076B3C3D…`），哈希不匹配会自动重新拉取，部署到 Core 目录后再次校验，防止提权 Core 执行被替换的二进制；
 - Wintun 只接受官网签名包 `0.14.1`（zip SHA256 `07c256…`）及其 `amd64/wintun.dll`（SHA256 `e5da84…`）双重校验，哈希不匹配即失败；
 - 二进制不入库（`.gitignore` 排除 `third_party/tun2socks/*.exe` 与 `*.dll`），避免供应链产物进版本库；
-- 启动脚本会先检查是否有 `running` 的下载任务，有则拒绝重启 Core，避免打断下载；
+- 启动脚本会先检查是否有 `running` 的下载任务，有则拒绝重启 Core，避免打断下载；v4.41 起服务模式下通过 SCM（`--svc-stop`）停止 Core，避免强杀触发 5s 自动重启形成双 Core；
+- 健康检查目标默认同时覆盖 443 与 53，可用 `HYPERNET_PROBE_TARGETS=ip:port,ip:port` 覆盖；「探测目标不可达」只告警，不再误判为代理损坏而拒绝启动或滚回 TUN；
 - `tun_name` 仍受既有校验：字符白名单、拒绝与现有物理网卡同名、枚举失败时 fail-closed。

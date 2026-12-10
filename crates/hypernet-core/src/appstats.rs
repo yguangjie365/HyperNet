@@ -165,10 +165,15 @@ pub fn aggregate(
     proxy_port: u16,
     proxy_running: bool,
     tun_ip: Option<Ipv4Addr>,
+    exclude_pid: Option<u32>,
 ) -> Vec<AppAgg> {
     let conns = win::established();
     let mut by_pid: HashMap<u32, (usize, usize)> = HashMap::new();
     for c in conns {
+        // tun2socks 自身持有大量 TUN 连接，不能算到任何应用名下。
+        if exclude_pid == Some(c.pid) {
+            continue;
+        }
         let e = by_pid.entry(c.pid).or_insert((0, 0));
         e.0 += 1;
         if connection_is_proxied(&c, proxy_port, proxy_running, tun_ip) {
@@ -225,19 +230,28 @@ pub fn exe_of(pid: u32) -> String {
 /// `totals` 是代理侧按 PID 的累计字节；`rates` 是调用方算好的瞬时速率。
 /// 只在连接表里出现的进程（直连、未加速）也会返回，`proxied_bytes=0`，
 /// 这样 UI 能明确区分「在跑但没被加速」与「没在跑」。
+/// T-06：只有 TUN 数据面确实 Running 时才启用 `tun_ip` 判据。
+/// TUN 已停止却仍用配置地址判定，会把碰巧绑定同地址的直连连接误报为加速。
+fn effective_tun_ip(tunnel_active: bool) -> Option<Ipv4Addr> {
+    if !tunnel_active {
+        return None;
+    }
+    hypernet_config::EngineConfig::load()
+        .tun_ip
+        .parse::<Ipv4Addr>()
+        .ok()
+}
+
 pub fn build_result(
     proxy_port: u16,
     proxy_running: bool,
+    tunnel_active: bool,
+    tun2socks_pid: Option<u32>,
     totals: &HashMap<u32, u64>,
     rates: &HashMap<u32, u64>,
 ) -> proto::AppStatsResult {
-    // TUN 地址来自配置：应用侧流量绑定到该地址即视为经加速通路。
-    // 与代理是否运行无关——tun2socks 会负责把包送入代理。
-    let tun_ip = hypernet_config::EngineConfig::load()
-        .tun_ip
-        .parse::<Ipv4Addr>()
-        .ok();
-    let mut aggs = aggregate(proxy_port, proxy_running, tun_ip);
+    let tun_ip = effective_tun_ip(tunnel_active);
+    let mut aggs = aggregate(proxy_port, proxy_running, tun_ip, tun2socks_pid);
     let mut seen: std::collections::HashSet<u32> = aggs.iter().map(|a| a.pid).collect();
 
     // 代理侧记过账、但连接已关闭的进程也保留一行（连接数 0，字节仍在）。
@@ -319,7 +333,7 @@ mod tests {
     fn aggregate_marks_loopback_proxy_connections() {
         // 直接验证聚合逻辑：用当前进程的真实连接表（至少本测试的回环连接
         // 可能存在），只断言不 panic 且字段自洽。
-        let aggs = aggregate(8080, true, Some(Ipv4Addr::new(10, 99, 0, 1)));
+        let aggs = aggregate(8080, true, Some(Ipv4Addr::new(10, 99, 0, 1)), None);
         for a in &aggs {
             assert!(a.connections >= a.proxied, "proxied 不应超过总连接数");
         }
@@ -329,12 +343,29 @@ mod tests {
     fn build_result_filters_idle_processes() {
         let totals = HashMap::new();
         let rates = HashMap::new();
-        let r = build_result(8080, false, &totals, &rates);
+        let r = build_result(8080, false, false, None, &totals, &rates);
         assert_eq!(r.proxy_port, 8080);
         assert!(!r.proxy_running);
         // 没有任何连接与字节时不应返回空 exe 的行。
         for a in &r.apps {
             assert!(a.connections > 0 || a.proxied_bytes > 0);
         }
+    }
+
+    #[test]
+    fn tun_ip_judgement_requires_running_tunnel() {
+        assert_eq!(effective_tun_ip(false), None);
+        // TUN 未启动时即便配置里有地址，也不能据本地地址判定 proxied。
+        assert!(!connection_is_proxied(
+            &Conn {
+                pid: 9,
+                local_ip: Ipv4Addr::new(10, 99, 0, 1),
+                remote_ip: Ipv4Addr::new(103, 28, 54, 101),
+                remote_port: 443,
+            },
+            8080,
+            false,
+            effective_tun_ip(false),
+        ));
     }
 }

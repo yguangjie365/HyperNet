@@ -99,8 +99,8 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
     h(
       'div',
       null,
-      h('div', { class: 'nm' }, h('span', { class: 'txt' }, `${t.name} · 加速中`), h('span', { class: 'tag b' }, '应用加速')),
-      h('div', { class: 'sub' }, `${t.connections} 条连接 · 规则 ${t.exe} · 出口轮询`),
+      h('div', { class: 'nm' }, h('span', { class: 'txt' }, `${t.name} · ${t.rules > 0 ? '加速中' : '直连'}`), h('span', { class: 'tag b' }, '应用加速')),
+      h('div', { class: 'sub' }, `${t.connections} 条连接 · ${t.exe} · ${t.rules > 0 ? '出口轮询' : '未走代理/未命中规则'}`),
     ),
     h('div', { class: 'val', style: { textAlign: 'left' } }, `${t.connections} 流`),
     h('div', null, h('div', { class: 'bar b' }, h('i', { style: { width: `${Math.round(share * 100)}%` } }))),
@@ -164,7 +164,7 @@ export function createOverview(): View {
         subEl,
         badge,
       ),
-      h('div', null, h('div', { class: 'lbl', style: { marginBottom: '6px' } }, '吞吐 · 最近 3 秒'), chart.el),
+      h('div', null, h('div', { class: 'lbl', style: { marginBottom: '6px' } }, '吞吐 · 最近 60 秒'), chart.el),
     ),
     h(
       'div',
@@ -212,7 +212,9 @@ export function createOverview(): View {
     // 任务
     // 应用卡只在真正运行时进入"活跃任务"列表，否则总览会被未启动的
     // Steam/WeGame 占位行填满（它们的真实数据在"应用加速"页）。
-    const visible = s.tasks.filter((t) => t.kind !== 'app' || t.running)
+    // T-09：`running` 只表示进程有 TCP 连接；只有 `rules>0`（app.stats.proxied）
+    // 才是真被加速。直连进程不进入活跃任务列表，避免与应用页状态矛盾。
+    const visible = s.tasks.filter((t) => t.kind !== 'app' || (t.running && t.rules > 0))
     const appConns = visible.reduce(
       (n, t) => n + (t.kind === 'app' ? t.connections : 0),
       0,

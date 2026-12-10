@@ -20,6 +20,21 @@ pub fn pid_of_peer(peer: SocketAddr) -> Option<u32> {
     }
 }
 
+/// 进程创建时间（FILETIME 100ns 刻度），用于把按 PID 的记账键升级为
+/// `(PID, 创建时间)`，避免 PID 复用后新进程继承旧进程的累计字节（T-07）。
+/// 查询失败返回 0；调用方仍可用超时淘汰控制无界增长。
+pub fn process_start_time(pid: u32) -> u64 {
+    #[cfg(windows)]
+    {
+        win::start_time(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
@@ -117,6 +132,55 @@ mod win {
             .into_iter()
             .find(|(p, _)| *p == port)
             .map(|(_, pid)| pid)
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn GetProcessTimes(
+            handle: isize,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    /// PROCESS_QUERY_LIMITED_INFORMATION，足够读取创建时间。
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    pub fn start_time(pid: u32) -> u64 {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 {
+                return 0;
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let ok = GetProcessTimes(
+                h,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ) != 0;
+            CloseHandle(h);
+            if ok {
+                ((creation.high as u64) << 32) | creation.low as u64
+            } else {
+                0
+            }
+        }
     }
 }
 

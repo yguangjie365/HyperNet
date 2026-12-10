@@ -75,6 +75,9 @@ foreach ($root in $roots) {
     # Chrome/Edge 要求 host 名是 NativeMessagingHosts 下的【子键】，
     # manifest 路径放在该子键的【默认值】。写成父键下的命名值会导致
     # 浏览器报 "Specified native messaging host not found."（本机实测）。
+    # T-05：先确保父键存在，再读它的命名值；干净机器上 NativeMessagingHosts
+    # 往往尚未创建，先 Get-Item 会直接抛错中断注册。
+    Ensure-RegistryKey -Path $root
     $hostKey = Join-Path $root "com.hypernet.bridge"
 
     # 清理早期误写的同名命名值（若存在）。

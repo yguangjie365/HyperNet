@@ -121,7 +121,7 @@ export function createApps(): View {
         'div',
         null,
         h('b', null, '应用加速只做连接级出口分流'),
-        '，不解析、不接管应用自身的文件下载。**只有遵循系统代理的程序（如浏览器）会被加速**；Steam / WeGame 自带网络栈、默认不读系统代理，需开启 TUN 全局分流才能覆盖——在此之前它们会如实显示为「直连 · 未加速」。',
+        '，不解析、不接管应用自身的文件下载。只有遵循系统代理的程序（如浏览器）会被加速；Steam / WeGame 自带网络栈、默认不读系统代理，需开启 TUN 全局分流才能覆盖——在此之前它们会如实显示为「直连 · 未加速」。',
       ),
     ),
     h(
@@ -227,14 +227,17 @@ export function createApps(): View {
     // 桌面端无法探测浏览器扩展自身是否启用，不再写死「v1.0.2 已启用」。
     const ext = s.extensions
     const hostState = (registered: boolean): string => {
+      if (ext.probeFailed) return `检测失败${ext.probeError ? `：${ext.probeError}` : ''}`
       if (!ext.probed) return '检测中…'
       if (!registered) return '未注册 host'
       return ext.originConfigured ? 'host 已注册 · 已配置扩展 ID' : 'host 已注册 · 待配置扩展 ID'
     }
     edgeSt.textContent = hostState(ext.edge)
     chromeSt.textContent = hostState(ext.chrome)
-    paintOk(edgeOk, ext.probed && ext.edge, ext.probed && ext.edge ? '就绪' : '未注册')
-    paintOk(chromeOk, ext.probed && ext.chrome, ext.probed && ext.chrome ? '就绪' : '未注册')
+    const okText = (registered: boolean): string =>
+      ext.probeFailed ? '检测失败' : ext.probed && registered ? '就绪' : ext.probed ? '未注册' : '检测中'
+    paintOk(edgeOk, ext.probed && ext.edge, okText(ext.edge))
+    paintOk(chromeOk, ext.probed && ext.chrome, okText(ext.chrome))
 
     const bytes = fmtBytes(s.todayAppBytes).split(' ')
     replace(stat.bytes, bytes[0], h('small', null, bytes[1]))

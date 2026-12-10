@@ -30,7 +30,7 @@ async function loadLinks(): Promise<Link[]> {
   try {
     const { invoke } = await import('@tauri-apps/api/core')
     const raw = await invoke<RawAdapter[]>('list_adapters')
-    const links = adaptersToLinks(raw ?? [])
+    const links = adaptersToLinks(raw ?? [], true)
     return links.length ? links : demoLinks()
   } catch (err) {
     console.warn('[HyPerNet] 网卡枚举失败，改用演示数据：', err)
@@ -79,15 +79,16 @@ async function boot(): Promise<void> {
     app.startCorePolling(() => invoke<CoreStatusProbe>('core_probe'), 1000)
 
     // Native Messaging 桥接注册状态：一次性探测（注册表/manifest 不会频繁变化）。
-    // 失败时保持 probed=false，UI 显示「未检测到注册」而非写死的「已启用」。
+    // T-14：命令失败必须标成「检测失败」，不能把不可知报告成「未注册」。
     void invoke<BridgeStatus>('bridge_status')
       .then((s) => app.source.applyBridgeStatus(s))
-      .catch(() => {
+      .catch((e) => {
         app.source.applyBridgeStatus({
           chrome_registered: false,
           edge_registered: false,
           origin_configured: false,
-          manifest_path: null,
+          probe_failed: true,
+          probe_error: e instanceof Error ? e.message : String(e),
         })
       })
   }

@@ -3,7 +3,7 @@
 import { h, replace } from '../lib/dom'
 import { app } from '../lib/app'
 import { fmtBytes, fmtSpeed, pct, splitSpeed } from '../lib/format'
-import { linkColor, linkText } from '../lib/link'
+import { linkColor, linkLabel, linkText } from '../lib/link'
 import type { DownloadTask, Snapshot } from '../lib/types'
 import { createBlockGrid } from '../components/blockGrid'
 import type { View } from './types'
@@ -187,7 +187,7 @@ export function createDownloads(): View {
           'div',
           { class: 'crow' },
           h('i', { style: { background: linkColor(sh.id) } }),
-          l?.name ?? sh.id,
+          l?.name ?? linkLabel(sh.id),
           h('span', { class: 'r' }, `${fmtBytes(sh.bytes)} · ${pct(sh.bytes, totalBytes)}%`),
         )
       }),
@@ -206,7 +206,7 @@ export function createDownloads(): View {
             'div',
             { class: 'cell-name' },
             h('i', { style: { background: linkColor(sh.id) } }),
-            h('span', { class: 'txt' }, l?.name ?? sh.id),
+            h('span', { class: 'txt' }, l?.name ?? linkLabel(sh.id)),
             h('span', { class: 'streampill' }, `${sh.streams} 流`),
           ),
           h(
@@ -237,7 +237,7 @@ export function createDownloads(): View {
             'div',
             { class: 'ln' },
             h('i', { style: { background: linkColor(st.link) } }),
-            s.links.find((x) => x.id === st.link)?.name ?? st.link,
+            s.links.find((x) => x.id === st.link)?.name ?? linkLabel(st.link),
           ),
           h('div', null, `Stream #${st.id}`),
           h('div', { class: 'd' }, `Chunk #${st.chunk} · 分块范围请求`),

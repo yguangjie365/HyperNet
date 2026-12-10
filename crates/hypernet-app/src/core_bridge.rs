@@ -241,11 +241,11 @@ fn fetch_downloads() -> Result<Vec<proto::DownloadStatusResult>, String> {
 
 /// 启动数据面。
 ///
-/// 不再把用户目录下的 tun2socks 路径传给服务（复审 R7）：服务以 LocalSystem
-/// 运行，只接受 Core 安装目录或 `HYPERNET_TUN2SOCKS_DIR` 内的受控路径。
-/// 显式参数仅用于控制台/开发场景；生产安装把 tun2socks.exe 放到 Core 同目录即可。
+/// T-18：桌面端**不接受**前端传入的 tun2socks 路径。服务模式以 LocalSystem
+/// 运行，若渲染进程被注入并传入受控目录下同名 exe，就会借 Core 提权执行任意
+/// 代码。生产/控制台统一由 Core 按安装目录或 `HYPERNET_TUN2SOCKS_DIR` 解析。
 #[tauri::command]
-pub async fn tunnel_start(tun2socks_path: Option<String>) -> TunnelRpc {
+pub async fn tunnel_start() -> TunnelRpc {
     let cfg = hypernet_config::EngineConfig::load();
     let if_indices = if cfg.if_indices.is_empty() {
         tunnel_if_indices()
@@ -257,7 +257,7 @@ pub async fn tunnel_start(tun2socks_path: Option<String>) -> TunnelRpc {
         "tun_ip": cfg.tun_ip,
         "if_indices": if_indices,
         "proxy_port": cfg.proxy_port,
-        "tun2socks_path": tun2socks_path,
+        "tun2socks_path": null,
     });
     let r = run_with_timeout(TUNNEL_START_TIMEOUT, || {
         rpc_call(proto::methods::TUNNEL_START, params)
@@ -437,15 +437,53 @@ pub async fn download_cancel(task_id: String) -> bool {
 
 /// 在系统文件管理器中打开目录（用于「完成后打开文件夹」/「保存位置」）。
 ///
-/// 只允许打开**已存在的目录**，不接受任意文件或 URL，避免被前端误用。
+/// T-19：仅接受**已存在且可证实为本应用任务落盘目录或用户下载目录**的路径。
+/// 不能因为 UI 内部调用就信任任意输入——渲染进程一旦被注入，
+/// `reveal_path('C:\\Windows')` 不应成为可被利用的能力。
 #[tauri::command]
-pub fn reveal_path(path: String) -> Result<(), String> {
+pub async fn reveal_path(path: String) -> Result<(), String> {
     let p = std::path::Path::new(&path);
     if !p.is_dir() {
         return Err(format!("不是有效目录: {path}"));
     }
+    let target = p
+        .canonicalize()
+        .map_err(|e| format!("无法解析目录: {e}"))?;
+
+    let mut allowed: Vec<std::path::PathBuf> = Vec::new();
+    // 1) 用户下载目录（未安装/无任务时的常见落盘位置）。
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let downloads = std::path::PathBuf::from(profile).join("Downloads");
+        if downloads.is_dir() {
+            if let Ok(c) = downloads.canonicalize() {
+                allowed.push(c);
+            }
+        }
+    }
+    // 2) 当前接管任务的实际保存目录（来自 Core 的 download.list）。
+    if let Ok(v) = run_with_timeout(FAST_TIMEOUT, || {
+        rpc_call(proto::methods::DOWNLOAD_LIST, serde_json::Value::Null)
+    }) {
+        if let Some(tasks) = v.get("tasks").and_then(|t| t.as_array()) {
+            for task in tasks {
+                if let Some(sp) = task.get("path").and_then(|s| s.as_str()) {
+                    if let Some(parent) = std::path::Path::new(sp).parent() {
+                        if parent.is_dir() {
+                            if let Ok(c) = parent.canonicalize() {
+                                allowed.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !allowed.iter().any(|root| target.starts_with(root)) {
+        return Err("仅允许打开接管任务的保存目录或用户下载目录".to_string());
+    }
+
     std::process::Command::new("explorer.exe")
-        .arg(p)
+        .arg(&target)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("打开目录失败: {e}"))
@@ -460,19 +498,35 @@ pub fn reveal_path(path: String) -> Result<(), String> {
 pub struct BridgeStatus {
     pub chrome_registered: bool,
     pub edge_registered: bool,
-    /// manifest 存在且 allowed_origins 已替换为真实扩展 ID。
+    /// manifest 存在且 allowed_origins 已填入真实扩展 ID。
     pub origin_configured: bool,
-    pub manifest_path: Option<String>,
 }
 
+fn reg_exe() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join(r"System32\reg.exe")
+}
+
+/// T-20：用绝对路径调用 reg.exe，避免 PATH 前置的同名程序劫持查询结果。
 fn reg_key_exists(path: &str) -> bool {
-    std::process::Command::new("reg")
+    std::process::Command::new(reg_exe())
         .args(["query", path])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Chrome 扩展 ID 固定为 32 个小写 a–p 字符；占位符不算已配置。
+fn is_real_extension_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    let id = rest.trim_end_matches('/');
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
 #[tauri::command]
@@ -487,7 +541,7 @@ pub fn bridge_status() -> BridgeStatus {
 
     let manifest = std::env::var_os("LOCALAPPDATA")
         .map(|l| std::path::PathBuf::from(l).join(r"HyPerNet\native-host\com.hypernet.bridge.json"));
-    let manifest_path = manifest.as_ref().map(|p| p.to_string_lossy().into_owned());
+    // 只读 manifest 判断扩展 ID 是否配置好；不再把完整路径返回前端。
     let origin_configured = manifest
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -496,7 +550,7 @@ pub fn bridge_status() -> BridgeStatus {
             v.get("allowed_origins")?
                 .get(0)?
                 .as_str()
-                .map(|o| !o.contains("REPLACE") && o.contains("chrome-extension://"))
+                .map(is_real_extension_origin)
         })
         .unwrap_or(false);
 
@@ -504,6 +558,22 @@ pub fn bridge_status() -> BridgeStatus {
         chrome_registered: chrome,
         edge_registered: edge,
         origin_configured,
-        manifest_path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_origin_must_be_real_id() {
+        assert!(is_real_extension_origin(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+        ));
+        assert!(!is_real_extension_origin(
+            "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
+        ));
+        assert!(!is_real_extension_origin("chrome-extension://short/"));
+        assert!(!is_real_extension_origin("https://example.com"));
     }
 }

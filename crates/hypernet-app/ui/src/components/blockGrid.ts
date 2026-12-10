@@ -1,6 +1,7 @@
 /** 分块进度网格：一个方块 = 一个 chunk，颜色 = 交付该 chunk 字节最多的链路。 */
 
 import { h } from '../lib/dom'
+import { linkLabel } from '../lib/link'
 import type { Chunk } from '../lib/types'
 
 export interface BlockGrid {
@@ -9,9 +10,9 @@ export interface BlockGrid {
 }
 
 function classOf(c: Chunk): string {
-  if (c.status === 'pending') return 'blk'
-  if (c.status === 'active') return c.link === 'b' ? 'blk pb' : c.link === 'a' ? 'blk pa' : 'blk'
-  return c.link === 'b' ? 'blk b' : c.link === 'a' ? 'blk a' : 'blk'
+  if (c.status === 'pending' || !c.link || c.link === 'other') return 'blk'
+  if (c.status === 'active') return c.link === 'b' ? 'blk pb' : c.link === 'c' ? 'blk pc' : 'blk pa'
+  return c.link === 'b' ? 'blk b' : c.link === 'c' ? 'blk c' : 'blk a'
 }
 
 export function createBlockGrid(): BlockGrid {
@@ -28,7 +29,7 @@ export function createBlockGrid(): BlockGrid {
       const cls = classOf(c)
       if (cells[i].className !== cls) cells[i].className = cls
       cells[i].title = c.link
-        ? `Chunk #${c.n} · ${c.link === 'b' ? '链路 B' : '链路 A'}`
+        ? `Chunk #${c.n} · ${linkLabel(c.link)}`
         : `Chunk #${c.n} · 未开始`
     })
   }

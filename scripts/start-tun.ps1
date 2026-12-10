@@ -86,6 +86,8 @@ Write-Host "Core  = $Core"
 Write-Host "TUN   = $tun"
 
 # 3) 停止已有 Core（先查询活动任务，避免打断下载）。
+# T-03：服务模式下必须走 SCM 停止。直接 Stop-Process 会被服务失败恢复策略
+# （5s/10s/30s 重启）拉起第二个 Core，形成双 Core 与管道状态分裂。
 $existing = Get-Process -Name "hypernet-core" -ErrorAction SilentlyContinue
 if ($existing) {
     $tasks = Invoke-CoreText @('--download-list')
@@ -93,8 +95,29 @@ if ($existing) {
     if ($running -gt 0) {
         throw "有 $running 个下载任务正在运行，请先等待完成或取消后再启动 TUN。"
     }
-    Write-Host "停止已有 Core（PID $($existing.Id -join ',')）"
-    Stop-Process -Name "hypernet-core" -Force -ErrorAction SilentlyContinue
+
+    $svc = Get-Service -Name "HyperNetCore" -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+        Write-Host "服务模式：通过 SCM 停止 HyperNetCore（避免自动重启）"
+        Invoke-Core @('--svc-stop')
+        if ($LASTEXITCODE -ne 0) { throw "--svc-stop 失败（exit=$LASTEXITCODE）" }
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            $svc.Refresh()
+            if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            throw "HyperNetCore 服务未能在 15s 内停止，请检查 SCM 状态"
+        }
+    }
+
+    # 服务停止后若仍有遗留 console 实例，再按进程清理；这一步不会触发 SCM 重启。
+    $leftover = Get-Process -Name "hypernet-core" -ErrorAction SilentlyContinue
+    if ($leftover) {
+        Write-Host "停止遗留 Core 进程（PID $($leftover.Id -join ',')）"
+        Stop-Process -Name "hypernet-core" -Force -ErrorAction SilentlyContinue
+    }
     Start-Sleep -Seconds 1
 }
 

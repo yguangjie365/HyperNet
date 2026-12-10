@@ -201,12 +201,26 @@ impl TunnelManager {
         // 出口转发。代理实例可能因上一次运行的异常而处于“能握手、CONNECT
         // 即断”的状态；若直接安装 /1 路由，会把整机 IPv4（含 Agent 程序）
         // 黑洞。预检失败先重建代理再试一次，仍失败则拒绝启动。
-        if let Err(e) = self.proxy_health_check(cfg.proxy_port) {
-            logging::warn(format!("代理预检失败，重建代理后重试: {e:#}"));
-            self.ensure_proxy(&cfg.if_indices, cfg.proxy_port, true)
-                .context("重建内置代理失败")?;
-            self.proxy_health_check(cfg.proxy_port)
-                .context("代理预检失败，拒绝启动数据面（避免接管路由后断网）")?;
+        match self.proxy_health_check(cfg.proxy_port) {
+            ProxyHealth::Healthy => {}
+            ProxyHealth::TargetUnreachable(e) => {
+                // 握手成功说明代理与出口正常；只是探测目标被防火墙拦了。
+                logging::warn(format!("探测目标不可达（不阻断启动）: {e}"));
+            }
+            ProxyHealth::ProxyBroken(e) => {
+                logging::warn(format!("代理预检失败，重建代理后重试: {e}"));
+                self.ensure_proxy(&cfg.if_indices, cfg.proxy_port, true)
+                    .context("重建内置代理失败")?;
+                match self.proxy_health_check(cfg.proxy_port) {
+                    ProxyHealth::Healthy => {}
+                    ProxyHealth::TargetUnreachable(e) => {
+                        logging::warn(format!("重建后探测目标仍不可达（不阻断启动）: {e}"));
+                    }
+                    ProxyHealth::ProxyBroken(e) => {
+                        bail!("代理预检失败，拒绝启动数据面（避免接管路由后断网）: {e}");
+                    }
+                }
+            }
         }
         logging::info(format!("代理预检通过（127.0.0.1:{}）", cfg.proxy_port));
         if self.cancelled() {
@@ -497,13 +511,25 @@ impl TunnelManager {
             }
         }
         self.ensure_proxy(if_indices, port, false)?;
-        if let Err(e) = self.proxy_health_check(port) {
-            logging::warn(format!("系统代理预检失败，重建代理后重试: {e:#}"));
-            self.ensure_proxy(if_indices, port, true)
-                .context("重建内置代理失败")?;
-            if let Err(e) = self.proxy_health_check(port) {
-                self.stop_proxy_inner();
-                return Err(e.context("系统代理预检失败，拒绝启用（避免系统代理指向不可用端口）"));
+        match self.proxy_health_check(port) {
+            ProxyHealth::Healthy => {}
+            ProxyHealth::TargetUnreachable(e) => {
+                logging::warn(format!("系统代理探测目标不可达（不阻断启用）: {e}"));
+            }
+            ProxyHealth::ProxyBroken(e) => {
+                logging::warn(format!("系统代理预检失败，重建代理后重试: {e}"));
+                self.ensure_proxy(if_indices, port, true)
+                    .context("重建内置代理失败")?;
+                match self.proxy_health_check(port) {
+                    ProxyHealth::Healthy => {}
+                    ProxyHealth::TargetUnreachable(e) => {
+                        logging::warn(format!("重建后探测目标仍不可达（不阻断启用）: {e}"));
+                    }
+                    ProxyHealth::ProxyBroken(e) => {
+                        self.stop_proxy_inner();
+                        bail!("系统代理预检失败，拒绝启用（避免系统代理指向不可用端口）: {e}");
+                    }
+                }
             }
         }
         logging::info(format!("系统代理模式已启动 127.0.0.1:{port}"));
@@ -600,8 +626,8 @@ impl TunnelManager {
     ///
     /// 这是启动预检与运行时看门狗的共同入口：只有代理真的能把 TCP
     /// 连接送出去，才允许安装 `/1` 路由。
-    fn proxy_health_check(&self, port: u16) -> Result<()> {
-        proxy_connect_check(port, &probe_targets(), Duration::from_secs(6))
+    fn proxy_health_check(&self, port: u16) -> ProxyHealth {
+        proxy_health_with_targets(port, &probe_targets(), Duration::from_secs(6))
     }
 
     /// 启动内置代理。
@@ -883,30 +909,71 @@ fn add_split_routes(
     Ok(())
 }
 
-/// 代理健康检查目标：选本环境实测可达的公共 DNS TCP/53。
+/// 代理健康检查结果。
 ///
-/// 只要任意一个目标 CONNECT 成功，就说明「本地代理 → 出口网卡」链路可用；
-/// 目标本身不要求业务语义。`1.1.1.1:443` 在部分网络不可达，未采用。
-fn probe_targets() -> [SocketAddrV4; 2] {
-    [
-        SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53),
-        SocketAddrV4::new(Ipv4Addr::new(114, 114, 114, 114), 53),
-    ]
+/// T-02：必须区分「本地代理坏了」与「探测目标不可达」。此前把两者都当作
+/// 代理故障，禁 TCP/53 但 443 可用的网络会永久拒绝启动 E1/E2，并让运行中的
+/// TUN 看门狗反复自动回滚。
+#[derive(Debug, Clone)]
+enum ProxyHealth {
+    /// SOCKS5 CONNECT 成功，代理与出口均可用。
+    Healthy,
+    /// 代理握手成功但所有目标 CONNECT 失败：只说明目标不可达，不判代理损坏。
+    TargetUnreachable(String),
+    /// 连本地代理或 SOCKS5 握手失败：代理本身不可用。
+    ProxyBroken(String),
 }
 
-/// 通过 `127.0.0.1:port` 的 SOCKS5 代理对目标做一次完整 CONNECT。
+/// 代理健康检查目标，可用 `HYPERNET_PROBE_TARGETS=ip:port,ip:port` 覆盖。
 ///
-/// 成功条件：TCP 连上代理、无认证握手成功、CONNECT 应答 REP=0。
-/// 这能覆盖「代理能握手但转发路径损坏」的情况——也是整机断网的根因。
-fn proxy_connect_check(
+/// 默认同时包含 443 与 53：只放 53 会在禁 TCP/53 的公共网络上误判；
+/// 只放 1.1.1.1:443 在部分网络不可达。任意一个成功即认为通路可用。
+fn probe_targets() -> Vec<SocketAddrV4> {
+    const DEFAULT: &[&str] = &[
+        "223.5.5.5:443",
+        "114.114.114.114:443",
+        "223.5.5.5:53",
+        "114.114.114.114:53",
+    ];
+    let configured = std::env::var("HYPERNET_PROBE_TARGETS").unwrap_or_default();
+    parse_probe_targets(if configured.trim().is_empty() {
+        DEFAULT.to_vec()
+    } else {
+        configured.split(',').collect()
+    })
+}
+
+fn parse_probe_targets(raw: Vec<&str>) -> Vec<SocketAddrV4> {
+    let mut out: Vec<SocketAddrV4> = raw
+        .iter()
+        .filter_map(|s| match s.trim().parse::<SocketAddrV4>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                logging::warn(format!("忽略无效的 HYPERNET_PROBE_TARGETS 项: {s}"));
+                None
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out = ["223.5.5.5:443", "114.114.114.114:443", "223.5.5.5:53"]
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+    }
+    out
+}
+
+/// 通过 `127.0.0.1:port` 的 SOCKS5 代理对目标做一次完整 CONNECT，并分类失败原因。
+fn proxy_health_with_targets(
     port: u16,
     targets: &[SocketAddrV4],
     timeout: Duration,
-) -> Result<()> {
+) -> ProxyHealth {
     use std::io::{Read, Write};
 
     let proxy = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
     let mut last_err = String::from("无探测目标");
+    let mut handshake_ok = false;
     for target in targets {
         let mut stream = match TcpStream::connect_timeout(&proxy, timeout) {
             Ok(s) => s,
@@ -924,7 +991,7 @@ fn proxy_connect_check(
         }
         let mut greeting = [0u8; 2];
         match stream.read_exact(&mut greeting) {
-            Ok(()) if greeting == [0x05, 0x00] => {}
+            Ok(()) if greeting == [0x05, 0x00] => handshake_ok = true,
             Ok(()) => {
                 last_err = format!("SOCKS5 握手被拒: {greeting:?}");
                 continue;
@@ -946,7 +1013,7 @@ fn proxy_connect_check(
 
         let mut reply = [0u8; 10];
         match stream.read_exact(&mut reply) {
-            Ok(()) if reply[0] == 0x05 && reply[1] == 0x00 => return Ok(()),
+            Ok(()) if reply[0] == 0x05 && reply[1] == 0x00 => return ProxyHealth::Healthy,
             Ok(()) => {
                 last_err = format!("CONNECT 被拒: REP={}", reply[1]);
                 continue;
@@ -957,7 +1024,24 @@ fn proxy_connect_check(
             }
         }
     }
-    bail!("{last_err}")
+    if handshake_ok {
+        ProxyHealth::TargetUnreachable(last_err)
+    } else {
+        ProxyHealth::ProxyBroken(last_err)
+    }
+}
+
+/// 兼容旧单测：任何失败都返回 Err，由调用方决定如何降级。
+#[cfg(test)]
+fn proxy_connect_check(
+    port: u16,
+    targets: &[SocketAddrV4],
+    timeout: Duration,
+) -> Result<()> {
+    match proxy_health_with_targets(port, targets, timeout) {
+        ProxyHealth::Healthy => Ok(()),
+        ProxyHealth::TargetUnreachable(e) | ProxyHealth::ProxyBroken(e) => bail!("{e}"),
+    }
 }
 
 /// 回滚网络配置（幂等，重复调用安全）。
@@ -1086,10 +1170,15 @@ fn watcher(inner: Arc<Inner>) {
 
         if failure.is_none() {
             if let Some(port) = snapshot.5 {
-                if let Err(e) =
-                    proxy_connect_check(port, &probe_targets(), Duration::from_secs(5))
-                {
-                    failure = Some(format!("本地代理健康检查失败: {e}"));
+                match proxy_health_with_targets(port, &probe_targets(), Duration::from_secs(5)) {
+                    ProxyHealth::Healthy => {}
+                    // T-02：目标不可达不等于代理损坏，不累计健康失败、不回滚路由。
+                    ProxyHealth::TargetUnreachable(e) => {
+                        logging::warn(format!("探测目标不可达（忽略）: {e}"));
+                    }
+                    ProxyHealth::ProxyBroken(e) => {
+                        failure = Some(format!("本地代理健康检查失败: {e}"));
+                    }
                 }
             }
         }
@@ -1210,5 +1299,25 @@ mod tests {
         let port = mock_socks5(0x05);
         let targets = [SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443)];
         assert!(proxy_connect_check(port, &targets, Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn connect_rejection_is_target_unreachable_not_proxy_broken() {
+        let port = mock_socks5(0x05);
+        let targets = [SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443)];
+        assert!(matches!(
+            proxy_health_with_targets(port, &targets, Duration::from_secs(2)),
+            ProxyHealth::TargetUnreachable(_)
+        ));
+    }
+
+    #[test]
+    fn probe_targets_default_covers_443_and_53() {
+        let targets = parse_probe_targets(vec![]);
+        assert!(targets.iter().any(|t| t.port() == 443));
+        assert!(targets.iter().any(|t| t.port() == 53));
+        let custom = parse_probe_targets(vec!["1.1.1.1:443", "bad-target"]);
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].port(), 443);
     }
 }

@@ -5,7 +5,8 @@
  * Core 服务就绪后，由 IPC 适配层把 `engine.*` / `download.*` 响应映射到这些类型。
  */
 
-export type LinkId = 'a' | 'b' | 'c'
+/** `other` = 未归属到具体物理网卡的出口份额，必须中性展示，不能借用链路色。 */
+export type LinkId = 'a' | 'b' | 'c' | 'other'
 
 export type LinkKind = 'WIFI' | 'USB' | 'ETH' | 'NET'
 
@@ -181,9 +182,11 @@ export interface Snapshot {
     chrome: boolean
     /** allowed_origins 已填入真实扩展 ID（而非占位符） */
     originConfigured: boolean
-    manifestPath: string | null
     /** 是否已成功探测（未探测时 UI 显示「检测中/未连接」而非「已启用」） */
     probed: boolean
+    /** T-14：探测命令本身失败，与「host 未注册」是不同事实 */
+    probeFailed: boolean
+    probeError?: string
   }
 }
 

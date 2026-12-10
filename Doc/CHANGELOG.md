@@ -758,3 +758,19 @@ P1 剩余核心项一次做完，单测 20→28：
   - 侧栏"入口 E1 · 系统代理" → 按 Core 真实探测显示 TUN/系统代理/未连接。
 - **后端新增**：`hypernet-app` 暴露 `reveal_path`（仅允许打开已存在目录）与 `bridge_status`（只读注册表/manifest）两个命令；`hypernet-nics::Adapter` 增加 `mtu`。
 - **验证**：`tsc --noEmit` + `vite build` 通过（新 bundle `index-BLDyB75r.js`，确认 `v1.0.2` 归零、六个真实标记均存在）；`cargo check --workspace` 与 `cargo test --workspace` 通过（151 passed / 0 failed）；release 客户端已替换。用户重启界面即可生效，无需重跑 TUN 脚本。
+
+## v4.41 第三轮审查问题修复（2026-12-10 晚）
+
+依据 `Doc/代码审查报告_第三轮_20261210.md`（4 Major / 13 Minor / 6 待验证），按「修全部可静态落地项」处置：
+
+- **T-01（Major，系统代理残留）**：`sysproxy::Backup` 增加 `port` 字段，`enable()` 把实际端口写入备份；`disable()` 按备份端口判归属，旧备份无端口时兼容任意 127.0.0.1 代理；归属不符时保留备份、不再提前删除。UI 新增 `hypernet.sysproxy.enabledPort`，真实状态探测会按系统 `ProxyServer` 回填，关闭/守卫路径清理该键。
+- **T-02（Major，TCP/53 探活）**：探测目标可配（`HYPERNET_PROBE_TARGETS`），默认同时含 443 与 53；新增 `ProxyHealth` 分类，区分「目标不可达」与「代理损坏」。目标不可达只告警，不再拒绝 E1/E2 启动，也不再让 TUN 看门狗累计失败并回滚。
+- **T-03（Major，双 Core）**：`start-tun.ps1` 检测 `HyperNetCore` 服务状态，服务模式改走 `--svc-stop` 并等待 SCM 确认停止；仅对遗留 console 进程按名清理，避免 SCM 失败恢复拉起第二个 Core。
+- **T-04（Major，供应链）**：`fetch-tun2socks.ps1` 对已存在 exe 也复核 SHA256（`076B3C3D…`），不匹配自动重拉；解压后与 `-Dest` 复制后均复核 exe/DLL 哈希。
+- **T-05/T-08~T-11/T-13~T-15（Minor）**：native host 注册先建父键再读命名值；`other` 出口统一中性灰与「未归属」文案（含分块网格/贡献条/明细表）；总览仅把 `proxied>0` 的应用标为加速中；标题栏/侧栏结合数据面状态显示「未连接/未运行」；真实客户端新链路速率从 0 起且 tick 不再累加模拟累计流量；真实任务不再写死「可续传」；`bridge_status` 失败显示「检测失败」而非「未注册」；修正「最近 60 秒」「走直连」等文案与服务面板状态。
+- **T-06/T-07（统计真实性）**：`app.stats` 仅在 TUN Running 且适配器存在时按 `tun_ip` 判 proxied，并排除 tun2socks 自身 PID；代理记账键改为 `(PID, 进程创建时间)` 并设 1024 条上限 + 30 分钟 TTL，协议层仍按 PID 汇总。
+- **T-18~T-22（待验证项中的静态加固）**：桌面 `tunnel_start` 不再接受前端传入 tun2socks 路径；`reveal_path` 仅允许下载目录或 `download.list` 任务保存目录；`bridge_status` 用 System32 绝对路径调用 reg.exe、不再返回 manifest 路径、扩展 ID 精确校验（32 位 a–p）；`--install` 用 icacls 显式重置 `ProgramData\HyPerNet` 与 `install.sid` ACL，写入失败即安装失败；代理守卫在用户关闭时清零失败计数。
+- **T-12（测试治理）**：`verify-ui-dom.ts` fixture 补齐 `mtu/core.mode/extensions.probed/probeFailed/originConfigured`，并加运行时形状断言，防止再次「通过但喂 undefined」。
+- **T-23**：冷缓存并行 `cargo test` 的 Tauri codegen `os error 5` 记录为构建环境风险，未改工程配置；复现步骤保留在审查报告第六节。
+- **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **157 passed / 0 failed**；`tsc --noEmit && vite build` 通过（bundle `index-B_CZDYZ_.js`）；UI 回归 13+6+14+16 项与 `verify-fallback.mjs` 全通过；三个 PowerShell 脚本语法/BOM 校验通过；release Core/App 已替换为新二进制。
+- **仍需人工**：禁 TCP/53 网络下 E1/E2 实机验证、服务模式下 `start-tun.ps1` 单 Core 验证、双用户 DACL 与安装 ACL 验证、`tun2socks_path` 注入验证、WebView 沙箱第二机验证。当前运行中的提权 Core 仍持有旧 exe 句柄，归档后 `release\hypernet-core.exe.previous-20261210-185221` 须在该进程退出后删除。

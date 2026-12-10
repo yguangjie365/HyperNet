@@ -44,7 +44,9 @@ export interface BridgeStatus {
   chrome_registered: boolean
   edge_registered: boolean
   origin_configured: boolean
-  manifest_path: string | null
+  /** 命令/查询本身失败时为 true；此时三个布尔值不代表「未注册」。 */
+  probe_failed?: boolean
+  probe_error?: string
 }
 
 /** 与 Rust 侧 `CoreProbe` 字段对齐（snake_case 由 serde 输出）。 */
@@ -302,7 +304,9 @@ function realDownloadTask(
     speed,
     status: stateToStatus[t.state] ?? 'active',
     savePath,
-    resumable: true,
+    // T-13：引擎虽支持跨会话续传，但当前 UI 没有对应的续传/暂停操作，
+    // Core 也无 download.pause/resume RPC。如实显示 false，不承诺「可续传」。
+    resumable: false,
     fromCore: true,
     // N-20：把 Core 的失败原因带到 UI，否则 failed 只能显示成一个空错误态。
     error: t.error ?? undefined,
@@ -478,10 +482,10 @@ class MockSource implements DataSource {
       extensions: {
         edge: false,
         chrome: false,
-        originConfigured: false,
-        manifestPath: null,
-        probed: false,
-      },
+      originConfigured: false,
+      probed: false,
+      probeFailed: false,
+    },
     }
   }
 
@@ -526,8 +530,10 @@ class MockSource implements DataSource {
         // 仅在真实吞吐不可用时模拟；Core 出口数据到位后链路速率由 applyCoreStatus 写入。
         const target = baseSpeed(l.kind) * (0.82 + Math.random() * 0.36)
         l.speed = clamp(l.speed + (target - l.speed) * 0.35, 0.2, 60)
+        // T-11：累计流量只在模拟模式按 tick 积分。真实模式下 Core 未上报
+        // 累计字节，宁可留 0，也不能用瞬时速率凭空累加上去。
+        l.totalBytes += l.speed * MB
       }
-      l.totalBytes += l.speed * MB
       if (l.latencyMs != null) {
         l.latencyMs = Math.max(4, Math.round(l.latencyMs + (Math.random() - 0.5) * 3))
       }
@@ -666,8 +672,9 @@ class MockSource implements DataSource {
       edge: status.edge_registered,
       chrome: status.chrome_registered,
       originConfigured: status.origin_configured,
-      manifestPath: status.manifest_path,
-      probed: true,
+      probed: status.probe_failed !== true,
+      probeFailed: status.probe_failed === true,
+      probeError: status.probe_error,
     }
     for (const fn of this.listeners) fn(this.state)
   }
@@ -847,7 +854,7 @@ class MockSource implements DataSource {
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       const raw = await invoke<RawAdapter[]>('list_adapters')
-      const fresh = adaptersToLinks(raw ?? [])
+      const fresh = adaptersToLinks(raw ?? [], true)
       if (fresh.length > 0) {
         const merged = mergeLinks(this.state.links, fresh)
         const changed =
@@ -897,7 +904,7 @@ export interface RawAdapter {
   looks_virtual: boolean
 }
 
-export function adaptersToLinks(adapters: RawAdapter[]): Link[] {
+export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Link[] {
   const isUp = (a: RawAdapter) => a.oper_status === 1
   const isLoopback = (a: RawAdapter) =>
     /loopback|回环/i.test(a.name) || (a.if_type === 24 && !a.ipv4)
@@ -939,7 +946,9 @@ export function adaptersToLinks(adapters: RawAdapter[]): Link[] {
       description: a.description,
       up: true,
       enabled: true,
-      speed: baseSpeed(kind),
+      // T-11：真实客户端的速率必须等 Core 快照；预填模拟基准会让首秒
+      // 曲线和累计流量包含并不存在的字节。
+      speed: realClient ? 0 : baseSpeed(kind),
       latencyMs: latency,
       lossPct: 0,
       totalBytes: 0,

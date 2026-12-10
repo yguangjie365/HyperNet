@@ -74,6 +74,11 @@ struct Backup {
     enable: Option<u32>,
     server: Option<String>,
     over: Option<String>,
+    /// 本次启用实际写入的代理端口。修复 T-01：关闭时必须按**实际端口**
+    /// 判归属，不能回退到 EngineConfig 的默认端口（用户可在 UI 改端口，
+    /// 而配置没有写回接口）。旧备份缺该字段时 serde 默认 None，走兼容分支。
+    #[serde(default)]
+    port: Option<u16>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -230,7 +235,13 @@ fn read_backup() -> Option<Backup> {
 /// 启用系统代理（仅 HTTPS），并备份原设置。
 pub fn enable(port: u16) -> Result<(), String> {
     if backup_path().exists() {
-        // 已启用（或上次异常残留）：更新代理地址即可，不覆盖原备份
+        // 已启用（或上次异常残留）：更新代理地址即可，不覆盖原备份中的
+        // 原始系统设置；但必须把本次实际端口写进备份，供关闭路径判归属。
+        let mut backup = read_backup().ok_or_else(|| {
+            "系统代理备份文件已损坏，拒绝覆盖以避免无法还原原设置".to_string()
+        })?;
+        backup.port = Some(port);
+        write_backup(&backup)?;
         let h = open_key(KEY_READ | KEY_WRITE)?;
         let result = set_sz(
             h,
@@ -251,6 +262,7 @@ pub fn enable(port: u16) -> Result<(), String> {
         enable: read_dword(h, "ProxyEnable"),
         server: read_sz(h, "ProxyServer"),
         over: read_sz(h, "ProxyOverride"),
+        port: Some(port),
     };
     let result = write_backup(&backup)
         .and_then(|_| {
@@ -270,27 +282,39 @@ pub fn enable(port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// ProxyServer 是否指向指定端口的本机代理。
+fn server_uses_port(server: Option<&str>, port: u16) -> bool {
+    server
+        .map(|s| s.contains(&format!("127.0.0.1:{port}")))
+        .unwrap_or(false)
+}
+
 /// 还原系统代理：有备份则恢复原值，否则关闭 ProxyEnable。
 pub fn disable() -> Result<(), String> {
-    // N-28：只有当前系统代理仍指向**本应用端口**时才还原。仅判断
-    // "包含 127.0.0.1" 会把用户自设的 127.0.0.1:7890 也误判为本应用，
-    // 退出时误关用户代理。
-    let port = hypernet_config::EngineConfig::load().proxy_port;
-    let needle = format!("127.0.0.1:{port}");
+    // N-28/T-01：只有当前系统代理仍指向**本应用实际启用的端口**时才还原。
+    // 端口来自备份文件（enable 时写入），不能用 EngineConfig 默认值——
+    // UI 允许改端口，而配置文件没有写回接口，二者会永久不一致。
+    // 归属不符时保留备份（不再提前删除），避免用户改回后无法还原。
+    let backup = read_backup();
+    let config_port = hypernet_config::EngineConfig::load().proxy_port;
     if let Ok(st) = status() {
-        let ours = st
-            .server
-            .as_deref()
-            .map(|s| s.contains(&needle))
-            .unwrap_or(false);
+        let actual_port = backup.as_ref().and_then(|b| b.port).unwrap_or(config_port);
+        let legacy_backup = backup.as_ref().map(|b| b.port.is_none()).unwrap_or(false)
+            && st
+                .server
+                .as_deref()
+                .map(|s| s.contains("127.0.0.1:"))
+                .unwrap_or(false);
+        let ours = server_uses_port(st.server.as_deref(), actual_port) || legacy_backup;
         if !st.enabled || !ours {
-            // 已不是本应用设置的代理：只清理备份，不动用户设置。
-            let _ = std::fs::remove_file(backup_path());
+            eprintln!(
+                "[sysproxy] 当前代理非本应用设置（实际端口 {actual_port}），保留备份且不动用户配置"
+            );
             return Ok(());
         }
     }
 
-    let Some(backup) = read_backup() else {
+    let Some(backup) = backup else {
         let h = open_key(KEY_READ | KEY_WRITE)?;
         let result = set_dword(h, "ProxyEnable", 0);
         unsafe {
@@ -378,5 +402,20 @@ mod tests {
         let off = status().unwrap();
         assert_eq!(off.enabled, before.enabled, "应恢复原 ProxyEnable");
         assert_eq!(off.server, before.server, "应恢复原 ProxyServer");
+    }
+
+    #[test]
+    fn ownership_checks_actual_port_not_config_default() {
+        let server = Some("http=127.0.0.1:8888;https=127.0.0.1:8888".to_string());
+        assert!(server_uses_port(server.as_deref(), 8888));
+        // 配置默认 8080 时不能误判为「不是本应用」而留下残留代理。
+        assert!(!server_uses_port(server.as_deref(), 8080));
+    }
+
+    #[test]
+    fn backup_deserializes_without_port_for_compatibility() {
+        let b: Backup =
+            serde_json::from_str(r#"{"enable":0,"server":null,"over":null}"#).unwrap();
+        assert_eq!(b.port, None);
     }
 }

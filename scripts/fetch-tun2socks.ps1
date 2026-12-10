@@ -24,6 +24,9 @@ $ErrorActionPreference = "Stop"
 # 固定版本与校验值：升级时同时改这几行，并重新跑一遍 TUN 实机验收。
 $Version = "v2.7.0"
 $Sha256  = "C5D46E9452F6C9CC7C15AB9158D6D6A0169CEECD6BCA019CE476B49337D2BE43"
+# T-04：zip 哈希只保证下载过程，落盘 exe 仍可能被替换。提权 Core 会直接
+# 执行该文件，因此已存在的 exe 也必须逐字节复核（与 wintun.dll 同标准）。
+$ExeSha256 = "076B3C3D6A372BAE3F49F2B415A4105F70C30A3ED3CAAED7979390E649892559"
 $Url     = "https://github.com/xjasonlyu/tun2socks/releases/download/$Version/tun2socks-windows-amd64.zip"
 
 # Wintun 官方签名包（https://www.wintun.net/）及其 amd64 DLL 双重校验。
@@ -37,9 +40,17 @@ $OutDir = Join-Path $Root "third_party/tun2socks"
 $Exe = Join-Path $OutDir "tun2socks.exe"
 $Dll = Join-Path $OutDir "wintun.dll"
 
-if ((Test-Path $Exe) -and -not $Force) {
-    Write-Host "已存在: $Exe（加 -Force 可重新拉取）"
-} else {
+$needExe = $Force -or -not (Test-Path $Exe)
+if (-not $needExe) {
+    $exeHash = (Get-FileHash -Algorithm SHA256 -Path $Exe).Hash
+    if ($exeHash -ne $ExeSha256) {
+        Write-Warning "已存在的 tun2socks.exe 校验值不匹配（$exeHash），重新拉取"
+        $needExe = $true
+    } else {
+        Write-Host "已校验通过: $Exe"
+    }
+}
+if ($needExe) {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $Zip = Join-Path $env:TEMP "tun2socks-$Version-win-amd64.zip"
     Write-Host "下载 $Url"
@@ -65,7 +76,12 @@ if ((Test-Path $Exe) -and -not $Force) {
     if (-not (Test-Path $Exe)) {
         throw "解压后未找到 tun2socks 可执行文件（压缩包结构可能已变化）"
     }
-    Write-Host "已安装: $Exe"
+    $exeHash = (Get-FileHash -Algorithm SHA256 -Path $Exe).Hash
+    if ($exeHash -ne $ExeSha256) {
+        Remove-Item $Exe -Force -ErrorAction SilentlyContinue
+        throw "tun2socks.exe SHA256 不匹配：期望 $ExeSha256，实际 $exeHash。已删除可疑文件。"
+    }
+    Write-Host "已安装并校验: $Exe"
 }
 
 # Wintun：tun2socks 只带 exe，运行时才动态加载 wintun.dll。
@@ -111,10 +127,18 @@ if ($Dest -ne "") {
     if (-not (Test-Path $Dest)) {
         throw "目标目录不存在: $Dest"
     }
-    Copy-Item $Exe (Join-Path $Dest "tun2socks.exe") -Force
-    Copy-Item $Dll (Join-Path $Dest "wintun.dll") -Force
-    Write-Host "已复制到: $Dest\tun2socks.exe"
-    Write-Host "已复制到: $Dest\wintun.dll"
+    $destExe = Join-Path $Dest "tun2socks.exe"
+    $destDll = Join-Path $Dest "wintun.dll"
+    Copy-Item $Exe $destExe -Force
+    Copy-Item $Dll $destDll -Force
+    if ((Get-FileHash -Algorithm SHA256 -Path $destExe).Hash -ne $ExeSha256) {
+        throw "目标目录 tun2socks.exe 校验失败，拒绝继续"
+    }
+    if ((Get-FileHash -Algorithm SHA256 -Path $destDll).Hash -ne $WintunDllSha256) {
+        throw "目标目录 wintun.dll 校验失败，拒绝继续"
+    }
+    Write-Host "已复制并校验: $destExe"
+    Write-Host "已复制并校验: $destDll"
 }
 
 & $Exe --version 2>&1 | Select-Object -First 1

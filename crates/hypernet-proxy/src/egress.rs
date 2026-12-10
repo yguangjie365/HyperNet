@@ -19,6 +19,12 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::scheduler::{BusyGuard, Scheduler};
 
+/// 按 `(PID, 进程创建时间)` 记账，避免 PID 复用错归属（T-07）。
+type AppKey = (u32, u64);
+/// 记账条目上限与 TTL：长时间运行后条目数有界，退出进程的旧账最终回收。
+const APP_ACCOUNT_CAP: usize = 1024;
+const APP_ACCOUNT_TTL: Duration = Duration::from_secs(30 * 60);
+
 /// 单次出口 TCP 连接超时。
 ///
 /// 8s 会让坏链路把一次请求拖到 16s（两条链路串行）；3s 足够完成正常
@@ -35,8 +41,10 @@ pub struct EgressPool {
     /// 按客户端进程累计的代理字节（应用加速的真实数据源）。
     ///
     /// 只有经过本代理的流量才在用户态可见——这正是「应用加速」的口径：
-    /// 走了代理 = 被加速，没走 = 直连。键为客户端 PID。
-    app_bytes: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
+    /// 走了代理 = 被加速，没走 = 直连。键为 `(PID, 创建时间)`，防止 PID
+    /// 复用后新进程继承旧进程的字节。
+    app_bytes:
+        std::sync::Mutex<std::collections::HashMap<AppKey, (u64, Instant)>>,
 }
 
 impl EgressPool {
@@ -67,17 +75,44 @@ impl EgressPool {
 
     /// 记录某个客户端进程经本代理转发的字节（应用加速记账）。
     pub fn record_app_bytes(&self, pid: u32, bytes: u64) {
+        let key = (pid, crate::clientid::process_start_time(pid));
         if let Ok(mut m) = self.app_bytes.lock() {
-            let e = m.entry(pid).or_insert(0);
-            *e = e.saturating_add(bytes);
+            let now = Instant::now();
+            let e = m.entry(key).or_insert((0, now));
+            e.0 = e.0.saturating_add(bytes);
+            e.1 = now;
+            // 有界化：超过上限时先丢过期项，仍超限则丢最旧项。
+            if m.len() > APP_ACCOUNT_CAP {
+                m.retain(|_, (_, seen)| now.duration_since(*seen) <= APP_ACCOUNT_TTL);
+                if m.len() > APP_ACCOUNT_CAP {
+                    let mut oldest: Vec<(AppKey, Instant)> = m
+                        .iter()
+                        .map(|(k, (_, seen))| (*k, *seen))
+                        .collect();
+                    oldest.sort_by_key(|(_, seen)| *seen);
+                    for (k, _) in oldest.into_iter().take(m.len() - APP_ACCOUNT_CAP) {
+                        m.remove(&k);
+                    }
+                }
+            }
         }
     }
 
     /// 各客户端进程的累计代理字节（PID → 字节）。
+    ///
+    /// 协议层仍按 PID 暴露（UI 按 exe 名匹配）；同一 PID 不同创建时间的
+    /// 历史条目在此合并，避免改变 RPC 契约。
     pub fn app_totals(&self) -> std::collections::HashMap<u32, u64> {
         self.app_bytes
             .lock()
-            .map(|m| m.clone())
+            .map(|m| {
+                let mut out = std::collections::HashMap::new();
+                for ((pid, _), (bytes, _)) in m.iter() {
+                    let e = out.entry(*pid).or_insert(0u64);
+                    *e = e.saturating_add(*bytes);
+                }
+                out
+            })
             .unwrap_or_default()
     }
 

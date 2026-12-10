@@ -98,6 +98,8 @@ export function createSettings(): View {
 
   // 服务状态
   const coreTag = h('span', { class: 'tag a' }, '运行中')
+  // T-15：面板头由真实 Core 状态驱动，Core 未运行时不再写死「健康」。
+  const healthTag = h('div', { class: 'meta', style: { color: 'var(--link-a-text)' } }, '检测中')
   const tunnelTag = h('span', { class: 'tag' }, '已停止')
   const tunnelBtn = h('button', { class: 'btn small', onclick: () => void toggleTunnel() }, '启动')
   const tunnelNote = h('div', { class: 'ds' }, '')
@@ -110,6 +112,9 @@ export function createSettings(): View {
   // ---- E1 系统代理（HTTP/HTTPS，HKCU）----
   const SYS_PROXY_KEY = 'hypernet.sysproxy'
   const SYS_PROXY_PORT_KEY = 'hypernet.sysproxy.port'
+  // T-01：记录**实际启用**的端口。关闭路径不再依赖输入框或配置默认值，
+  // 用户启用后改输入框也不会留下指向旧端口的 HKCU 代理残留。
+  const SYS_PROXY_ENABLED_PORT_KEY = 'hypernet.sysproxy.enabledPort'
   const storedPort = Number(localStorage.getItem(SYS_PROXY_PORT_KEY) || '8080')
   let sysProxyPort =
     Number.isInteger(storedPort) && storedPort >= 1024 && storedPort <= 65535 ? storedPort : 8080
@@ -144,7 +149,7 @@ export function createSettings(): View {
     { class: 'ds', style: { marginTop: '4px', lineHeight: '1.5' } },
     sysProxyOn
       ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
-      : '未启用 · HTTP/HTTPS 走系统代理',
+      : '未启用 · HTTP/HTTPS 走直连',
   )
 
   // 首次启动从配置文件/环境变量读取默认端口（用户手动改过则以本地值为准）
@@ -162,7 +167,7 @@ export function createSettings(): View {
         sysProxyPortInput.value = String(sysProxyPort)
         sysProxyStatus.textContent = sysProxyOn
           ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
-          : '未启用 · HTTP/HTTPS 走系统代理'
+          : '未启用 · HTTP/HTTPS 走直连'
       }
     } catch {
       /* 配置读取失败时保留默认 8080 */
@@ -177,6 +182,16 @@ export function createSettings(): View {
       const st = await mod.invoke<{ enabled: boolean; server?: string }>('system_proxy_status')
       sysProxyOn = st.enabled
       sysProxySw.classList.toggle('on', st.enabled)
+      if (st.enabled) {
+        // 以系统真实 ProxyServer 为准回填「实际启用端口」，供关闭/守卫使用。
+        const m = /(?:^|[;=\s])127\.0\.0\.1:(\d{2,5})/.exec(st.server || '')
+        const actual = m ? Number(m[1]) : sysProxyPort
+        if (Number.isInteger(actual) && actual >= 1024 && actual <= 65535) {
+          localStorage.setItem(SYS_PROXY_ENABLED_PORT_KEY, String(actual))
+        }
+      } else {
+        localStorage.removeItem(SYS_PROXY_ENABLED_PORT_KEY)
+      }
       sysProxyStatus.textContent = st.enabled
         ? `已启用 · ${st.server || `127.0.0.1:${sysProxyPort}`}（HTTP/HTTPS）`
         : '未启用 · HTTP/HTTPS 走直连'
@@ -208,15 +223,17 @@ export function createSettings(): View {
         })
         if (!started.ok) throw new Error(started.error || '代理启动失败')
         await mod.invoke('system_proxy_enable', { port })
+        localStorage.setItem(SYS_PROXY_ENABLED_PORT_KEY, String(port))
       } else {
         await mod.invoke('system_proxy_disable')
         await mod.invoke('proxy_stop')
+        localStorage.removeItem(SYS_PROXY_ENABLED_PORT_KEY)
       }
       sysProxyOn = target
       localStorage.setItem(SYS_PROXY_KEY, target ? '1' : '0')
       sysProxyStatus.textContent = target
         ? `已启用 · 127.0.0.1:${port}（HTTP/HTTPS）`
-        : '未启用 · HTTP/HTTPS 走系统代理'
+        : '未启用 · HTTP/HTTPS 走直连'
     } catch (e) {
       sysProxySw.classList.toggle('on', sysProxyOn)
       sysProxyStatus.textContent = `切换失败：${e instanceof Error ? e.message : String(e)}`
@@ -368,7 +385,7 @@ export function createSettings(): View {
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '服务与权限'), h('div', { class: 'meta', style: { color: 'var(--link-a-text)' } }, '健康')),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '服务与权限'), healthTag),
       h(
         'div',
         { class: 'panel-body' },
@@ -440,7 +457,7 @@ export function createSettings(): View {
       sysProxySw.classList.toggle('on', sysOn)
       sysProxyStatus.textContent = sysOn
         ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
-        : '未启用 · HTTP/HTTPS 走系统代理'
+        : '未启用 · HTTP/HTTPS 走直连'
     }
     linkMeta.textContent = `${s.links.length} 张网卡`
     replace(
@@ -468,6 +485,8 @@ export function createSettings(): View {
 
     coreTag.textContent = s.core.running ? '运行中' : '未运行'
     coreTag.className = 'tag ' + (s.core.running ? 'a' : '')
+    healthTag.textContent = s.core.running ? '健康' : '未连接'
+    healthTag.style.color = s.core.running ? 'var(--link-a-text)' : 'var(--danger)'
     // 开机自启：如实反映 Core 运行模式，不提供假的开关。
     const isService = s.core.mode === 'service'
     runningModeTag.textContent = !s.core.running ? '未运行' : isService ? '服务模式 · 开机自启' : '控制台 · 手动启动'

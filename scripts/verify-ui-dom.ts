@@ -31,19 +31,37 @@ const dl = (id: string, done: number, status: string): DownloadTask => ({
 
 const snapshot = (tasks: DownloadTask[]): Snapshot => ({
   links: [
-    { id: 'a' as any, name: 'WLAN', kind: 'WIFI', ifIndex: 11, ipv4: '192.168.1.2', description: '', up: true, enabled: true, speed: 15, latencyMs: 12, lossPct: 0, totalBytes: 0, weight: 1 },
-    { id: 'b' as any, name: 'USB', kind: 'USB', ifIndex: 14, ipv4: '10.44.148.209', description: '', up: true, enabled: true, speed: 12, latencyMs: 60, lossPct: 0, totalBytes: 0, weight: 1 },
+    { id: 'a' as any, name: 'WLAN', kind: 'WIFI', ifIndex: 11, ipv4: '192.168.1.2', mtu: 1500, description: '', up: true, enabled: true, speed: 15, latencyMs: 12, lossPct: 0, totalBytes: 0, weight: 1 },
+    { id: 'b' as any, name: 'USB', kind: 'USB', ifIndex: 14, ipv4: '10.44.148.209', mtu: 1500, description: '', up: true, enabled: true, speed: 12, latencyMs: 60, lossPct: 0, totalBytes: 0, weight: 1 },
   ],
   tasks,
   rules: [], totalSpeed: 27.2, avgSpeed: 27.2, peakSpeed: 27.2,
   history: { a: [15], total: [27] }, todayBytes: 0, savedSeconds: 0,
   completedTasks: 0, todayAppBytes: 0, appConnections: 0, rulesHit: 0, accelSeconds: 0,
-  core: { running: true, entry: '系统代理', pipe: '', version: '0.1.0', tunnel: null, uptimeSeconds: 0, sessions: 0, requests: 0, adapters: 0 },
-  extensions: { edge: true, chrome: true },
+  core: { running: true, mode: 'console', entry: '系统代理', pipe: '', version: '0.1.0', tunnel: null, uptimeSeconds: 0, sessions: 0, requests: 0, adapters: 0 },
+  extensions: { edge: true, chrome: true, probed: true, probeFailed: false, originConfigured: true },
 })
+
+// T-12：脚本经 esbuild 只做转译不做类型检查。这里对 Snapshot 新增字段
+// 做显式存在性断言，避免 v4.40 那种「测试通过但 fixture 缺字段」的漂移。
+function assertSnapshotShape(s: Snapshot): void {
+  const requiredLinks = ['mtu'] as const
+  for (const l of s.links) {
+    for (const k of requiredLinks) {
+      if ((l as any)[k] === undefined) throw new Error(`fixture Link 缺少字段: ${k}`)
+    }
+  }
+  for (const k of ['mode'] as const) {
+    if ((s.core as any)[k] === undefined) throw new Error(`fixture Snapshot.core 缺少字段: ${k}`)
+  }
+  for (const k of ['edge', 'chrome', 'probed', 'probeFailed', 'originConfigured'] as const) {
+    if ((s.extensions as any)[k] === undefined) throw new Error(`fixture extensions 缺少字段: ${k}`)
+  }
+}
 
 console.log('\n[下载页] 任务 → 空状态 → 新任务')
 const view = createDownloads()
+assertSnapshotShape(snapshot([]))
 view.update(snapshot([dl('dl-old', 1000 * 1024 * 1024, 'active')]))
 ok('阶段1 文件头显示任务名', view.el.querySelector('.file-head')!.visibleText.includes('dl-old.exe'))
 

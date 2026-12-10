@@ -223,6 +223,14 @@
   background: var(--link-b-bg);
   border-color: var(--link-b-border);
 }
+.blk.c {
+  background: var(--link-c);
+  border-color: var(--link-c);
+}
+.blk.pc {
+  background: var(--link-c-bg);
+  border-color: var(--link-c-border);
+}
 
 /* ---------- 贡献度 ---------- */
 .contrib {

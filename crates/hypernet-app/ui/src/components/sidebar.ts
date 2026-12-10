@@ -75,7 +75,14 @@ export function createSidebar(): HTMLElement {
     coreState.style.color = s.core.running ? 'var(--link-a-text)' : 'var(--danger)'
     // 流量入口以 Core 真实探测为准，不再写死「E1 · 系统代理」。
     const t = s.core.tunnel
-    entryState.textContent = t?.running ? '入口 TUN · 全局分流' : s.core.running ? s.core.entry : '入口 未连接'
+    // T-10：Core 连上 ≠ 数据面在跑；没有 TUN 也没有真实吞吐时如实显示未运行。
+    entryState.textContent = t?.running
+      ? '入口 TUN · 全局分流'
+      : s.core.running && s.totalSpeed > 0
+        ? s.core.entry
+        : s.core.running
+          ? '入口 未运行（数据面未启动）'
+          : '入口 未连接'
   })
 
   return h('aside', { class: 'sidebar' }, nav, foot)

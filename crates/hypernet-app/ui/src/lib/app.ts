@@ -108,7 +108,13 @@ class AppState {
    * 避免应用继续把 HTTPS 发往一个已关闭的 127.0.0.1 端口。
    */
   private async guardSystemProxy(result: CoreStatusProbe): Promise<void> {
-    if (localStorage.getItem('hypernet.sysproxy') !== '1') return
+    if (localStorage.getItem('hypernet.sysproxy') !== '1') {
+      // T-22：用户关闭代理时清零连续失败计数，否则「失败 2 次 → 关 → 再开」
+      // 会在第 3 次探测时立即还原，少于约定的 3 次连续失败。
+      this.proxyFailStreak = 0
+      localStorage.removeItem('hypernet.sysproxy.enabledPort')
+      return
+    }
     const proxyAlive = !!(result.running && result.tunnel && result.tunnel.proxy_port)
     if (proxyAlive) {
       this.proxyFailStreak = 0
@@ -126,6 +132,7 @@ class AppState {
       /* 尽力还原；Core 不可达时 stop 会失败，忽略 */
     }
     localStorage.setItem('hypernet.sysproxy', '0')
+    localStorage.removeItem('hypernet.sysproxy.enabledPort')
     this.proxyFailStreak = 0
   }
 
