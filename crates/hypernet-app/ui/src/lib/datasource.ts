@@ -541,6 +541,13 @@ class MockSource implements DataSource {
     // 真实接管任务：用 download.list 替换演示下载卡。
     // 每出口字节贡献来自引擎分块进度，是聚合加速是否生效的直接证据。
     const realTasks = probe.downloads ?? []
+    /**
+     * 接管下载按出口汇总的瞬时速率（MB/s）。
+     * 接管走 curl --interface 直连，不经过 8080 代理，因此不会计入
+     * egress.bytes_per_sec；必须由任务的每出口贡献回填，否则总览页
+     * 聚合速率/吞吐曲线恒为 0，无法观察聚合效果。
+     */
+    const handoffByLink = new Map<LinkId, number>()
     if (realTasks.length > 0) {
       this.liveDownloads = true
       const realDownloads = realTasks.map((t) => realDownloadTask(t, this.state.links))
@@ -549,24 +556,50 @@ class MockSource implements DataSource {
       this.state.tasks = [...realDownloads.reverse(), ...appTasks]
       const allSpeed = realDownloads.reduce((sum, d) => sum + d.speed, 0)
       if (allSpeed > this.state.peakSpeed) this.state.peakSpeed = allSpeed
+      // 仅活跃任务的每出口速率参与链路回填；已完成任务的 shares 是累计快照。
+      for (const d of realDownloads) {
+        if (d.status !== 'active') continue
+        for (const sh of d.shares) {
+          handoffByLink.set(sh.id, (handoffByLink.get(sh.id) ?? 0) + sh.speed)
+        }
+      }
     } else if (this.liveDownloads) {
       // Core 一度有任务、现在列表为空（全部 task 被清理）：退回演示卡。
       this.liveDownloads = false
       this.state.tasks = [this.download, ...this.state.tasks.filter((t) => t.kind === 'app')]
     }
-    // 真实出口吞吐（Core 内置代理的流式记账）：按 ifIndex 回填链路速率。
-    // 有任一匹配出口即切换到真实数据模式，tick 不再模拟速率。
+    /**
+     * 出口 IP 未匹配到链路的份额（shares.id === 'other'）按启用链路均摊。
+     * 这些字节确实来自真实出口，仅 UI 无法把源 IP 映射到具体链路；
+     * 均摊保证总速率守恒（下载页仍展示未均摊的真实 per_egress_bytes）。
+     */
+    const otherKey = 'other' as LinkId
+    const otherSpeed = handoffByLink.get(otherKey) ?? 0
+    if (otherSpeed > 0) {
+      handoffByLink.delete(otherKey)
+      const enabled = this.state.links.filter((l) => l.enabled && l.up)
+      if (enabled.length > 0) {
+        const per = otherSpeed / enabled.length
+        for (const l of enabled) handoffByLink.set(l.id, (handoffByLink.get(l.id) ?? 0) + per)
+      }
+    }
+    // 真实链路速率 = max(代理出口吞吐, 接管下载在该出口的贡献)。
+    // 两条通路互斥（代理走 tun2socks，接管走 curl 直连），取较大值避免重复记账；
+    // 任一通路有真实数据即切换到真实模式，tick 不再模拟速率。
     const egress = probe.tunnel?.egress ?? null
-    const matched = egress && egress.length > 0
-      ? this.state.links.flatMap((l) => {
-          const e = egress.find((x) => x.if_index === l.ifIndex)
-          return e ? [{ l, e }] : []
-        })
-      : []
-    if (matched.length > 0) {
+    const proxyByLink = new Map<LinkId, number>()
+    if (egress && egress.length > 0) {
+      for (const e of egress) {
+        const l = this.state.links.find((x) => x.ifIndex === e.if_index)
+        if (l) proxyByLink.set(l.id, (e.bytes_per_sec ?? 0) / MB)
+      }
+    }
+    if (proxyByLink.size > 0 || handoffByLink.size > 0) {
       this.liveEgress = true
-      for (const { l, e } of matched) {
-        l.speed = clamp((e.bytes_per_sec ?? 0) / MB, 0, 1000)
+      for (const l of this.state.links) {
+        const proxy = proxyByLink.get(l.id) ?? 0
+        const handoff = handoffByLink.get(l.id) ?? 0
+        l.speed = clamp(Math.max(proxy, handoff), 0, 1000)
       }
     } else {
       this.liveEgress = false

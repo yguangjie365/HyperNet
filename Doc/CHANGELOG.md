@@ -549,3 +549,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **UI**：`realDownloadTask()` 把每出口字节按出口 IP 匹配链路映射为 `LinkShare`（匹配不到用中性 `other`，不借用 accent），生成真实文件名/进度/速度/分块/连接明细；`applyCoreStatus()` 用真实任务整体替换演示下载卡，`tick()` 进入真实模式后不再推进演示进度；Core 端列表清空时自动回退演示卡。
 - **验证**：`cargo test --workspace` 131 passed / 0 failed；`tsc --noEmit` 通过。实机：重启 Core（PID 2380）恢复 8080/出口 [11,14]，`--download-list` 实测 dl-0（python 26.5MB，26 块）与 dl-1（火绒 72MB，49 块）均返回双出口字节贡献——火绒完成态 `192.168.1.2` 与 `10.44.148.209` 各有贡献、峰值 7.1MB/s；窗口截图确认 UI 任务列表显示 `sysdiag-live-verify.exe · 已完成 · 100%` 与 `hypernet-ui-verify-python.exe · 下载中`，演示 ubuntu ISO 已消失。
 - **边界**：接管下载的每出口证据在「下载任务卡/下载页的链路贡献」中观察，顶部聚合曲线仍只反映 8080 代理流量（两条数据通路，不合并）；UI 应用任务卡（Steam/WeGame）仍为演示数据。
+
+## v4.26 修复 UI 聚合速率恒零与下载页内容空白（2026-12-10 下午）
+
+- **问题**：用户以最新 v4.25 客户端实测 PyCharm 2026.3.1 接管下载（1.0 GB），两张截图暴露两个独立缺陷：① 总览页显示任务卡 10.8→27.2 MB/s，但顶部聚合速率恒为 0.0、吞吐曲线全平、LAN/WLAN 均 0.0 MB/s、徽标写「单链路运行中」——无法确认聚合是否生效；② 下载接管页文件头显示该任务 96%/27.2 MB/s，主内容区却提示「当前没有进行中的下载接管任务」，看不到的分块与每出口贡献。
+- **根因一**：v4.25 让接管下载走 curl `--interface` 直连分块（不经 8080 代理），而 `applyCoreStatus()` 只用 `tunnel.egress[].bytes_per_sec` 回填链路速率。接管下载期间两条出口的代理吞吐均为 0，命中匹配出口后仍把 `l.speed` 写为 0，`totalSpeed`/历史曲线随之归零；任务卡虽有真实速率却未参与回填。
+- **根因二**：`views/downloads.ts` 的 `update()` 在无活动任务时执行 `replace(scroll, emptyState())`，该调用会永久销毁 `body`（含分块网格、链路贡献表、连接明细）。任务完成后再次出现新任务时，`update()` 只刷新了文件头与底栏，缺失的 body 从未重建——表现为「头有进度、内容区空提示」。
+- **修复一（速率回填）**：`applyCoreStatus()` 汇总活跃接管任务 `shares` 的每出口瞬时速率到 `handoffByLink`（Map<LinkId, MB/s>）；出口 IP 未匹配链路的 `other` 份额按启用链路均摊（总量守恒，下载页仍展示未均摊的真实 `per_egress_bytes`）。链路最终速率取 `max(代理出口吞吐, 接管贡献)`——两条通路互斥，取大值避免重复记账；任一通路有真实数据即进入真实模式。`peakSpeed` 随任务总速率更新。
+- **修复二（DOM 生命周期）**：空状态改为常驻节点 `emptyEl`，与 `body` 同为 `scroll` 子节点；`update()` 仅切换两者的 `style.display`，不再销毁/重建 body。任务→空状态→新任务可反复互切。
+- **验证**：新增 `scripts/verify-ui-handoff.ts`（10 项断言：复刻截图场景，链路 a/b 速率 15.78/11.42 MB/s，和=27.2 MB/s 与任务速率一致，总速率与 history 非零）与 `scripts/verify-ui-dom.ts` + `scripts/dom-shim.ts`（5 项断言：文件头隐藏/恢复、内容区空状态提示消失、真实任务信息可见），均通过 esbuild 打包后 Node 实跑全绿；`tsc --noEmit` 通过；`vite build` 通过；`cargo build -p hypernet-app --release` 通过（先终止占用 exe 的旧 UI 实例 PID 23416）。
+- **状态**：release 客户端已重建于 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target/release/hypernet-app.exe`；旧 UI 实例已关闭，需重新启动客户端观察。本轮未重启 Core，8080 代理/双出口配置未改动。
+- **仍未完成**：重解析点运行时检测；P2-03 跨会话断点续传实机复验；P3 产品化、Steam E1 聚合效率与稳定网络吞吐复测。

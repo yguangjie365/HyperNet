@@ -97,7 +97,15 @@ export function createDownloads(): View {
     ),
   )
 
-  const scroll = h('div', { class: 'view-scroll' }, body)
+  /**
+   * 空状态节点必须常驻 DOM：旧实现用 replace(scroll, emptyState()) 会永久
+   * 销毁 body（含分块网格/贡献表）。任务完成后进入空状态，下一任务出现时
+   * 只更新了文件头，body 已不存在 —— 表现为"头部有进度、内容区却提示无任务"。
+   * 改为持久节点 + display 切换，两个状态可反复互切。
+   */
+  const emptyEl = emptyState()
+  emptyEl.style.display = 'none'
+  const scroll = h('div', { class: 'view-scroll' }, body, emptyEl)
 
   const el = h(
     'section',
@@ -112,13 +120,16 @@ export function createDownloads(): View {
 
     if (!dl) {
       current = null
-      replace(scroll, emptyState())
+      body.style.display = 'none'
+      emptyEl.style.display = ''
       el.querySelector<HTMLElement>('.file-head')!.style.display = 'none'
       footbar.style.display = 'none'
       return
     }
 
     current = dl
+    body.style.display = ''
+    emptyEl.style.display = 'none'
     el.querySelector<HTMLElement>('.file-head')!.style.display = ''
     footbar.style.display = ''
 
