@@ -254,7 +254,11 @@ HyperNet 由四个可执行体协作完成，核心是运行在系统服务中�
 
 ```powershell
 # 1. 构建前端（产物内嵌到 Tauri 应用）
-npm --prefix crates/hypernet-app/ui run build
+#    必须先进入 ui 目录再执行；从仓库根用 npm --prefix 调用会因
+#    Windows 盘符大小写不一致触发 Vite html-inline-proxy 报错。
+cd crates/hypernet-app/ui
+npm run build
+cd ../../..
 
 # 2. 构建三个核心可执行体（release）
 cargo build --release -p hypernet-app -p hypernet-core -p hypernet-bridge
@@ -273,7 +277,7 @@ iscc installer/hypernet.iss /DAppVersion=0.1.0 /DSourceDir=<release 目录>
 cargo test --workspace
 ```
 
-当前约 161 个测试用例通过。前端可用 `npm --prefix crates/hypernet-app/ui run build` 校验类型与打包。
+当前 175 个测试用例通过。前端校验类型与打包时请 `cd crates/hypernet-app/ui && npm run build`（不要从仓库根用 `npm --prefix`，原因见上方构建步骤）。
 
 > 注意：UI 以内嵌 `dist` 发布。修改 TypeScript 源码后必须重新构建前端再重新编译 exe，否则会出现「功能已更新、界面仍是旧数据」的情况。
 
