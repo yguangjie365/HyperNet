@@ -283,14 +283,6 @@ export function demoLinks(): Link[] {
 const RULES: AppRule[] = [
   { exe: 'steam.exe', label: 'Steam', strategy: '加权轮询 1:1', connections: 24, enabled: true, link: 'a' },
   { exe: 'wegame.exe', label: 'WeGame', strategy: '加权轮询 1:1', connections: 12, enabled: true, link: 'b' },
-  {
-    exe: 'epicgameslauncher.exe',
-    label: 'Epic Games',
-    strategy: '直连（未启用）',
-    connections: 0,
-    enabled: false,
-    link: null,
-  },
 ]
 
 function clamp(v: number, lo: number, hi: number): number {

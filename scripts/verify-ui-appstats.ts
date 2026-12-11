@@ -66,7 +66,6 @@ src.applyCoreStatus(
 const s = src.snapshot()
 const steam = s.rules.find((r) => r.exe === 'steam.exe')!
 const wegame = s.rules.find((r) => r.exe === 'wegame.exe')!
-const epic = s.rules.find((r) => r.exe === 'epicgameslauncher.exe')!
 
 ok('Steam 被识别为运行中', steam.running === true)
 ok('Steam 连接数来自真实统计', steam.connections === 3, String(steam.connections))
@@ -74,7 +73,7 @@ ok('Steam 未走代理（proxied=0）', (steam.proxied ?? 0) === 0)
 ok('Steam 速率为 0（直连不应显示加速速率）', (steam.speed ?? 0) === 0)
 ok('WeGame 未运行（不在统计里）', wegame.running === false, String(wegame.running))
 ok('WeGame 连接数为 0', wegame.connections === 0, String(wegame.connections))
-ok('Epic 未运行', epic.running === false)
+ok('规则表不含 Epic', s.rules.every((r) => r.exe !== 'epicgameslauncher.exe'))
 
 const steamCard = s.tasks.find((t) => t.kind === 'app' && t.app === 'steam')
 ok('Steam 卡存在', !!steamCard)

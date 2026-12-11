@@ -11,7 +11,6 @@ const IC_PAD =
   '<line x1="15" y1="12" x2="15.01" y2="12"/><line x1="18" y1="10" x2="18.01" y2="10"/>' +
   '<path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/>'
 const IC_MONITOR = '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>'
-const IC_INFO = '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r=".7" fill="currentColor" stroke="none"/>'
 
 function appCard(variant: 'a' | 'b', name: string, app: 'steam' | 'wegame') {
   const nm = h('div', { class: 'nm' }, name)
@@ -112,17 +111,6 @@ export function createApps(): View {
         h('div', { class: 'meta' }, '连接级加速 · 不接管文件下载'),
       ),
       h('div', { class: 'app-cards' }, steamCard.el, wegameCard.el),
-    ),
-    h(
-      'div',
-      { class: 'note' },
-      icon(IC_INFO, 14, 1.6),
-      h(
-        'div',
-        null,
-        h('b', null, '应用加速只做连接级出口分流'),
-        '，不解析、不接管应用自身的文件下载。只有遵循系统代理的程序（如浏览器）会被加速；Steam / WeGame 自带网络栈、默认不读系统代理，需开启 TUN 全局分流才能覆盖——在此之前它们会如实显示为「直连 · 未加速」。',
-      ),
     ),
     h(
       'div',

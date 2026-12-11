@@ -374,11 +374,13 @@
 .cols-dl {
   grid-template-columns: 190px 1fr 52px 108px 96px;
 }
+/* 应用加速规则表：进程名与策略均衡占宽，连接数/状态固定且留足标签空间。 */
 .cols-rules {
-  grid-template-columns: 1fr 130px 90px 80px;
+  grid-template-columns: minmax(200px, 1.1fr) minmax(200px, 1fr) 110px 120px;
 }
+/* 接口明细：长网卡名占弹性列，IPv4/MTU/状态定宽，避免地址列吃掉整行。 */
 .cols-iface {
-  grid-template-columns: 170px 200px 1fr 70px 92px;
+  grid-template-columns: 120px minmax(0, 1fr) 170px 76px 100px;
 }
 .thead > * {
   text-align: right;
@@ -690,32 +692,6 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
-/* ---------- 提示块 ---------- */
-.note {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 11px 14px;
-  border-radius: 9px;
-  border: 1px solid var(--border-card);
-  background: var(--bg-secondary);
-  font-size: calc(11.5px * var(--ui-font-scale));
-  color: var(--text-secondary);
-  line-height: 1.55;
-}
-.note svg {
-  width: 14px;
-  height: 14px;
-  stroke: var(--text-tertiary);
-  stroke-width: 1.6;
-  fill: none;
-  flex: none;
-  margin-top: 1px;
-}
-.note b {
-  color: var(--text);
-  font-weight: var(--fw-semibold);
-}
 .notice-err {
   display: flex;
   align-items: flex-start;

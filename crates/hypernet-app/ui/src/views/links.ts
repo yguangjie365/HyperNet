@@ -185,7 +185,8 @@ export function createLinks(): View {
     cardC.update(l2)
 
     const active = s.links.filter((l) => l.enabled && l.up)
-    cards.style.gridTemplateColumns = `repeat(${Math.min(3, Math.max(1, s.links.length))}, 1fr)`
+    // 本轮：卡片宽度由 CSS 固定为两等列；此处不再按链路数动态改列，
+    // 否则第三张网卡出现时 LAN/WLAN 会被压成三等分。
     cardMeta.textContent = `${s.links.length} 张网卡 · ${active.length} 张已启用 · 自动权重（SWRR）`
 
     // 速率分布
