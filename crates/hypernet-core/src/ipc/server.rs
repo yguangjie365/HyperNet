@@ -870,6 +870,10 @@ fn dispatch(
                         name: h.name.clone(),
                         value: h.value.clone(),
                         domain: h.domain.clone().unwrap_or_default(),
+                        // HN-01：完整透传浏览器 Cookie 作用域，供下载器逐跳判定。
+                        path: h.path.clone().unwrap_or_default(),
+                        secure: h.secure.unwrap_or(false),
+                        host_only: h.host_only.unwrap_or(false),
                     })
                     .collect(),
                 headers: params
@@ -1098,6 +1102,10 @@ fn dispatch(
                         name: h.name.clone(),
                         value: h.value.clone(),
                         domain: h.domain.clone().unwrap_or_default(),
+                        // HN-01：完整透传浏览器 Cookie 作用域，供下载器逐跳判定。
+                        path: h.path.clone().unwrap_or_default(),
+                        secure: h.secure.unwrap_or(false),
+                        host_only: h.host_only.unwrap_or(false),
                     })
                     .collect(),
                 user_agent: if params.user_agent.trim().is_empty() {

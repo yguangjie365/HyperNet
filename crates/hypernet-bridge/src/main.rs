@@ -25,8 +25,17 @@ fn log_path() -> Option<PathBuf> {
     Some(dir.join("bridge.log"))
 }
 
+/// Bridge 日志上限；超过即轮转一次（保留 bridge.log.1）。
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
 fn log(line: &str) {
     let Some(path) = log_path() else { return };
+    // HN-08：长期运行必须有界，避免 bridge.log 无限增长写满磁盘。
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -34,6 +43,18 @@ fn log(line: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{ts} {line}");
     }
+}
+
+/// HN-08：日志只保留 scheme://host/path，丢弃查询串与片段。
+///
+/// 下载 URL 常带一次性令牌、签名或临时凭据，完整落盘会让本地日志成为
+/// 凭据泄漏面。诊断只需要定位到资源路径。
+fn redact_url(raw: &str) -> String {
+    if raw == "<missing>" {
+        return raw.to_string();
+    }
+    let cut = raw.find(['?', '#']).unwrap_or(raw.len());
+    raw[..cut].to_string()
 }
 
 fn field<'a>(value: &'a serde_json::Value, name: &str) -> &'a str {
@@ -57,10 +78,11 @@ fn main() {
             Ok(None) => break,
             Ok(Some(incoming)) => {
                 // 诊断关键字段：takeOver 的 targetDir 是否随消息到达/为空。
+                // URL 已脱敏：不记录查询串（可能含一次性令牌）。
                 log(&format!(
                     "recv type={} url={} filename={} targetDir={}",
                     field(&incoming, "type"),
-                    field(&incoming, "url"),
+                    redact_url(field(&incoming, "url")),
                     field(&incoming, "filename"),
                     field(&incoming, "targetDir"),
                 ));

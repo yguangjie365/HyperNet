@@ -60,8 +60,20 @@ function consumeFallback(url) {
     return Date.now() - at < FALLBACK_WINDOW_MS;
 }
 /**
+ * 收敛为下载目录下的安全基名。
+ *
+ * HN-02：`chrome.downloads.search()` 返回的 `filename` 是**绝对路径**，
+ * 而 `downloads.download({filename})` 只接受 Downloads 目录下的相对路径；
+ * 绝对路径（含盘符冒号）会被浏览器拒绝。Core 也只接受受控目录下的基名。
+ * 因此接管、落盘检查与回退统一走这里，任何来源的文件名都先取 basename。
+ */
+function safeBasename(name) {
+    const base = name.split(/[\\/]/).pop() ?? "";
+    return base.replace(/[<>:"|?*\\/\u0000-\u001f]/g, "_").trim().slice(0, 180);
+}
+/**
  * 接管失败且浏览器副本已取消/擦除时的最后手段：重新发起原生下载。
- * filename 沿用浏览器给的相对路径，conflictAction=uniquify 避免覆盖既有文件。
+ * filename 统一收敛为相对基名，conflictAction=uniquify 避免覆盖既有文件。
  */
 async function fallbackToBrowser(item, url, filename, reason) {
     markFallback(url);
@@ -71,7 +83,7 @@ async function fallbackToBrowser(item, url, filename, reason) {
         // 也失败。回退的首要目标是保住文件，故不传 referrer。
         const newId = await chrome.downloads.download({
             url,
-            filename: filename || undefined,
+            filename: safeBasename(filename) || undefined,
             conflictAction: "uniquify",
         });
         await diag("FALLBACK", `id=${item.id} 接管失败(${reason})，已回退浏览器下载 id=${newId}`);
@@ -85,7 +97,7 @@ function filenameFromUrl(url) {
     try {
         const path = new URL(url).pathname;
         const tail = decodeURIComponent(path.split("/").pop() ?? "");
-        return tail.replace(/[<>:"|?*\\/\u0000-\u001f]/g, "_").trim().slice(0, 180);
+        return safeBasename(tail);
     }
     catch {
         return "";
@@ -213,7 +225,7 @@ async function disarmTaskWatch() {
  * 再发起一次浏览器下载（uniquify 成副本）。回退前用 Bridge 只读查询文件
  * 状态，并用 startedAt 限定时间窗，避免命中无关的旧同名文件。
  */
-async function alreadyLanded(filename, startedAt) {
+async function alreadyLanded(filename, startedAt, expectedBytes) {
     if (!filename)
         return false;
     try {
@@ -222,7 +234,16 @@ async function alreadyLanded(filename, startedAt) {
             return false;
         const modifiedMs = Number(reply["modifiedMs"] ?? 0);
         const since = startedAt ? Date.parse(startedAt) - 60_000 : 0;
-        return Number.isFinite(modifiedMs) && modifiedMs >= since;
+        if (!Number.isFinite(modifiedMs) || modifiedMs < since)
+            return false;
+        // HN-05：已知预期大小时必须精确匹配。仅靠文件名 + 时间窗无法证明文件
+        // 属于当前任务；同名旧文件恰好落在窗口内会让我们跳过必要的回退。
+        const size = Number(reply["size"] ?? NaN);
+        if (typeof expectedBytes === "number" && expectedBytes > 0) {
+            if (!Number.isFinite(size) || size !== expectedBytes)
+                return false;
+        }
+        return true;
     }
     catch (error) {
         await diag("WATCH", `落盘检查暂不可用，按原逻辑回退：${String(error)}`);
@@ -249,7 +270,7 @@ async function watchTick() {
             await chrome.storage.local.remove(["activeTask"]);
             await disarmTaskWatch();
             // R-06：Core 重启后任务表丢失会伪装成失败；先确认文件没落盘再回退。
-            if (await alreadyLanded(task.filename, task.startedAt)) {
+            if (await alreadyLanded(task.filename, task.startedAt, task.bytes)) {
                 await diag("WATCH", `task=${task.taskId} 失败响应但文件已落盘（Core 重启），跳过回退避免重复下载`);
                 return;
             }
@@ -285,10 +306,10 @@ async function capture(item) {
             await diag("CAPTURE", `id=${item.id} 非 HTTP(S)，放行`);
             return false;
         }
-        let filename = item.filename || "";
+        let filename = safeBasename(item.filename || "");
         if (!filename) {
             const [latest] = await chrome.downloads.search({ id: item.id }).catch(() => []);
-            filename = latest?.filename || filenameFromUrl(url);
+            filename = safeBasename(latest?.filename || "") || filenameFromUrl(url);
         }
         const ctx = await browserContext(url);
         const core = await probeByCore(url, item.referrer ?? "", ctx);
@@ -359,6 +380,8 @@ async function capture(item) {
                         filename,
                         url,
                         startedAt: new Date().toISOString(),
+                        // HN-05：记录预期大小，Core 重启后用它验证落盘文件确属本任务。
+                        bytes,
                     },
                 });
                 await diag("BRIDGE", `id=${item.id} 接管成功 task=${reply["taskId"]}`);

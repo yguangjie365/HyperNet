@@ -110,6 +110,11 @@ struct TunnelState {
 
 struct Inner {
     state: Mutex<TunnelState>,
+    /// HN-03：出口池重配置事务锁。`ensure_proxy` 的「检查—构造新池—停旧池—
+    /// 绑端口—发布状态」必须整体串行；否则两次并发的 `set_link_indices`
+    /// 会交错执行，后一次可能停掉前一次刚发布的代理或端口绑定失败，
+    /// 造成 UI 勾选与 Core 实际出口池不一致。
+    reconfig: Mutex<()>,
     /// 单独一把锁：监控线程 try_wait 与 stop 的 kill 都要碰 Child，
     /// 但都是短暂持锁，互不阻塞。
     child: Mutex<Option<Child>>,
@@ -140,6 +145,7 @@ impl TunnelManager {
                     nte_ctx: None,
                     routes: Vec::new(),
                 }),
+                reconfig: Mutex::new(()),
                 child: Mutex::new(None),
                 net_rolled_back: AtomicBool::new(false),
                 stop_requested: AtomicBool::new(false),
@@ -665,6 +671,9 @@ impl TunnelManager {
     /// 否则用户改链路配置后重启数据面，流量仍走旧出口（审查 H2）。
     /// `force=true` 用于预检失败后强制重建（代理实例可能已损坏）。
     fn ensure_proxy(&self, if_indices: &[u32], port: u16, force: bool) -> Result<()> {
+        // HN-03：整个重建事务串行化。guard 覆盖到函数结束（含发布状态），
+        // 保证并发链路切换按到达顺序依次生效，不会出现两个新池交错。
+        let _reconfig = self.inner.reconfig.lock().unwrap();
         // 1. 判定复用 / 冲突 / 重建
         {
             let g = self.inner.state.lock().unwrap();
@@ -682,7 +691,19 @@ impl TunnelManager {
         // 2. 先构造新出口池（N-15）：这是最常见的失败源（无效/已下线 if_index）。
         //    必须在停旧代理之前完成——否则重建失败会让原本可用的代理也没了，
         //    E1 模式直接失效且需人工重启。
-        let pool = Arc::new(EgressPool::new(if_indices)?);
+        //    HN-06：继承旧池的应用字节计数器，切换出口不会让「应用加速」归零。
+        let inherited_app_bytes = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .proxy
+            .as_ref()
+            .map(|p| p.pool.app_bytes_handle());
+        let pool = Arc::new(match inherited_app_bytes {
+            Some(handle) => EgressPool::new_with_app_bytes(if_indices, handle)?,
+            None => EgressPool::new(if_indices)?,
+        });
 
         // 3. 停掉旧代理（若有）：停线程、关监听、清状态
         if let Some(old) = self.inner.state.lock().unwrap().proxy.take() {

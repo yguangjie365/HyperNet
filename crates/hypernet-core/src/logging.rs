@@ -16,7 +16,11 @@ static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
 
 struct Logger {
     path: PathBuf,
-    file: File,
+    /// HN-08：Option 以便运行期轮转时先关闭句柄（Windows 上打开中的文件
+    /// 无法 rename），轮转后再重新打开。
+    file: Option<File>,
+    /// 已写入字节数；运行期超过 MAX_LOG_BYTES 即轮转，避免长期运行只增不减。
+    written: u64,
 }
 
 /// 从 Unix 秒手工换算 UTC 时间戳（避免引入时间库）。
@@ -158,7 +162,12 @@ pub fn init(for_service: bool) -> std::io::Result<()> {
     }
 
     let mut slot = LOGGER.lock().expect("logger poisoned");
-    *slot = Some(Logger { path, file });
+    let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+    *slot = Some(Logger {
+        path,
+        file: Some(file),
+        written,
+    });
     Ok(())
 }
 
@@ -166,12 +175,37 @@ pub fn current_path() -> Option<PathBuf> {
     LOGGER.lock().ok()?.as_ref().map(|l| l.path.clone())
 }
 
+/// 运行期轮转：关闭句柄 → 改名为 core.log.1（覆盖旧备份）→ 新建并写 BOM。
+///
+/// HN-08：旧实现只在 `init()` 检查大小，服务连续运行数周时日志会无限增长。
+fn rotate(l: &mut Logger) {
+    l.file = None; // 先关闭，Windows 才允许 rename 打开中的文件
+    let backup = l.path.with_file_name("core.log.1");
+    let _ = fs::rename(&l.path, &backup);
+    l.file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&l.path)
+        .ok()
+        .map(|mut f| {
+            let _ = f.write_all(&UTF8_BOM);
+            f
+        });
+    l.written = UTF8_BOM.len() as u64;
+}
+
 fn write(level: &str, msg: &str) {
     let line = format!("{} [{}] {}\n", now_stamp(), level, msg);
     if let Ok(mut slot) = LOGGER.lock() {
         if let Some(l) = slot.as_mut() {
-            let _ = l.file.write_all(line.as_bytes());
-            let _ = l.file.flush();
+            if l.written >= MAX_LOG_BYTES {
+                rotate(l);
+            }
+            if let Some(file) = l.file.as_mut() {
+                let _ = file.write_all(line.as_bytes());
+                let _ = file.flush();
+            }
+            l.written = l.written.saturating_add(line.len() as u64);
         }
     }
     eprint!("{line}");

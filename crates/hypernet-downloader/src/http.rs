@@ -90,24 +90,20 @@ impl RequestContext {
         }
     }
 
-    /// 按最终 URL 的主机过滤 Cookie；`domain` 为空时视为当前主机专用。
+    /// 按 RFC 6265 的作用域规则过滤 Cookie：主机（含 host-only 精确匹配）、
+    /// Secure 与 Path 三项同时满足才保留。
+    ///
+    /// 早期实现只比对主机后缀，导致三类越界：host-only Cookie 被发给子域、
+    /// Secure Cookie 被发给 HTTP、路径受限 Cookie 被发给任意路径（HN-01）。
     pub fn for_url(&self, url: &str) -> Self {
-        let host = host_of(url).unwrap_or("");
+        let target = UrlParts::parse(url);
         let mut out = self.clone();
-        out.cookies.retain(|cookie| {
-            if cookie.domain.trim().is_empty() {
-                return true;
-            }
-            let d = cookie
-                .domain
-                .trim()
-                .trim_start_matches('.')
-                .to_ascii_lowercase();
-            !d.is_empty() && (host == d || host.ends_with(&format!(".{d}")))
-        });
+        out.cookies.retain(|cookie| cookie_applies(cookie, &target));
         out
     }
 
+    /// 仅单测断言用；运行时 Cookie 走临时文件交给 curl 逐跳过滤。
+    #[allow(dead_code)]
     fn cookie_header(&self) -> Option<String> {
         if self.cookies.is_empty() {
             return None;
@@ -121,13 +117,151 @@ impl RequestContext {
         Some(joined)
     }
 }
-
-/// 单个浏览器 Cookie（domain 用于最终 URL 的跨 host 过滤）。
+/// 单个浏览器 Cookie（完整作用域属性，用于逐跳发送判定）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cookie {
     pub name: String,
     pub value: String,
     pub domain: String,
+    /// Path 作用域；空串等价 `/`。
+    pub path: String,
+    /// Secure 属性：只允许 HTTPS。
+    pub secure: bool,
+    /// 无 Domain 属性（host-only）：只发给精确主机，不含子域。
+    pub host_only: bool,
+}
+
+/// URL 中与 Cookie 判定相关的三个部分。
+struct UrlParts<'a> {
+    scheme: &'a str,
+    host: String,
+    path: &'a str,
+}
+
+impl<'a> UrlParts<'a> {
+    fn parse(url: &'a str) -> Self {
+        let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+        let after_authority = rest.strip_prefix(authority).unwrap_or("");
+        let path = after_authority.split(['?', '#']).next().unwrap_or("");
+        Self {
+            scheme,
+            host: host.trim_end_matches('.').to_ascii_lowercase(),
+            path: if path.is_empty() { "/" } else { path },
+        }
+    }
+}
+
+/// RFC 6265 §5.4 的简化发送判定：域名边界 + Secure + Path 前缀。
+fn cookie_applies(cookie: &Cookie, target: &UrlParts<'_>) -> bool {
+    let domain = cookie
+        .domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let host_ok = if domain.is_empty() {
+        // 无域名信息无法安全判定跨主机边界，保守地不发送。
+        // 扩展经 `chrome.cookies.getAll` 采集时 domain 必非空。
+        false
+    } else if cookie.host_only {
+        // host-only：只允许精确主机，子域一律不发送。
+        target.host == domain
+    } else {
+        target.host == domain || target.host.ends_with(&format!(".{domain}"))
+    };
+    if !host_ok {
+        return false;
+    }
+    if cookie.secure && !target.scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let cpath = cookie.path.trim();
+    if !cpath.is_empty() && cpath != "/" {
+        let matched = target.path.starts_with(cpath)
+            && (cpath.ends_with('/')
+                || target.path.len() == cpath.len()
+                || target.path.as_bytes().get(cpath.len()) == Some(&b'/'));
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// 临时 Netscape cookie 文件的 RAII 句柄：curl 运行期间存在，Drop 时删除。
+///
+/// 用文件而不是 `-H "Cookie: ..."`，是为了让 curl 自己在 `-L` 的每一跳
+/// 重定向上按 domain / path / secure 重新匹配——`-H` 是原样附加，无法
+/// 阻止跨主机或 HTTPS→HTTP 降级时继续携带登录态（HN-01）。
+struct CookieJarFile(Option<std::path::PathBuf>);
+
+impl Drop for CookieJarFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 把已过滤的 Cookie 写成 Netscape 格式临时文件；无可用条目时返回空句柄。
+fn write_cookie_file(cookies: &[Cookie]) -> CookieJarFile {
+    if cookies.is_empty() {
+        return CookieJarFile(None);
+    }
+    let mut body = String::from("# Netscape HTTP Cookie File\n");
+    let mut written = 0usize;
+    for c in cookies {
+        // 控制字符会破坏制表符分隔格式；这类条目宁可不发。
+        if c.name.is_empty()
+            || c.name.contains(['\t', '\r', '\n'])
+            || c.value.contains(['\t', '\r', '\n'])
+        {
+            continue;
+        }
+        let domain = c
+            .domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.');
+        if domain.is_empty() {
+            continue;
+        }
+        let (domain_field, include_subdomains) = if c.host_only {
+            (domain.to_string(), "FALSE")
+        } else {
+            (format!(".{domain}"), "TRUE")
+        };
+        let path = if c.path.trim().is_empty() {
+            "/"
+        } else {
+            c.path.trim()
+        };
+        body.push_str(&format!(
+            "{domain_field}\t{include_subdomains}\t{path}\t{}\t0\t{}\t{}\n",
+            if c.secure { "TRUE" } else { "FALSE" },
+            c.name,
+            c.value
+        ));
+        written += 1;
+    }
+    if written == 0 {
+        return CookieJarFile(None);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "hypernet-cookies-{}-{nanos}.txt",
+        std::process::id()
+    ));
+    if std::fs::write(&path, body).is_err() {
+        return CookieJarFile(None);
+    }
+    CookieJarFile(Some(path))
 }
 
 /// 从 URL 提取小写主机名；不引入 url crate，只取 authority 中的 host 部分。
@@ -167,7 +301,10 @@ fn is_hop_by_header(name: &str) -> bool {
 }
 
 /// 组装公共参数（直连/UA/Referer/Cookie/额外头）。
-fn base_args(cmd: &mut Command, ctx: &RequestContext) {
+///
+/// 返回的 [`CookieJarFile`] 必须在 curl 运行期间存活（调用方用 `let _jar`
+/// 持有），curl 会在每一跳重定向上按文件内的 domain/path/secure 重新匹配。
+fn base_args(cmd: &mut Command, ctx: &RequestContext) -> CookieJarFile {
     let ua = ctx
         .user_agent
         .as_deref()
@@ -192,8 +329,12 @@ fn base_args(cmd: &mut Command, ctx: &RequestContext) {
     if let Some(r) = ctx.referrer.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.arg("-e").arg(r);
     }
-    if let Some(cookie) = ctx.cookie_header() {
-        cmd.args(["-H", &format!("Cookie: {cookie}")]);
+    // HN-01：Cookie 写临时 Netscape 文件并交给 curl 的 cookie 引擎，
+    // 让 `-L` 的每一跳都按 domain/path/secure 重新匹配；不再用
+    // `-H "Cookie: ..."` 原样附加（那会把登录态带过重定向边界）。
+    let jar = write_cookie_file(&ctx.cookies);
+    if let Some(path) = &jar.0 {
+        cmd.arg("-b").arg(path);
     }
     for (name, value) in &ctx.headers {
         if name.trim().is_empty() || is_hop_by_header(name) {
@@ -201,6 +342,7 @@ fn base_args(cmd: &mut Command, ctx: &RequestContext) {
         }
         cmd.args(["-H", &format!("{}: {}", name.trim(), value)]);
     }
+    jar
 }
 
 /// 探测用临时文件名：进程 ID + 纳秒时间戳，避免并发任务互相覆盖。
@@ -263,7 +405,7 @@ fn probe_head_once(
     cmd.args(["-I", "-L"]);
     // 强制直连：忽略 HTTP_PROXY/HTTPS_PROXY 环境变量（交接踩坑 P0-3），
     // 下载接管是独立通道，不能走系统代理。
-    base_args(&mut cmd, ctx);
+    let _jar = base_args(&mut cmd, ctx);
     cmd.args(["--max-time", "30"]);
     cmd.arg("-w")
         .arg(format!("{SEP}%{{url_effective}}{SEP}%{{http_code}}"))
@@ -382,7 +524,7 @@ fn probe_range_with(
     let mut cmd = Command::new(exe);
     // 不加 --fail：403 的响应头仍要读出来供诊断。
     cmd.args(["-L", "-r", "0-1023"]);
-    base_args(&mut cmd, ctx);
+    let _jar = base_args(&mut cmd, ctx);
     if let Some(validator) = if_range {
         cmd.args(["-H", &format!("If-Range: {validator}")]);
     }
@@ -462,7 +604,7 @@ pub fn egress_probe(
     let mut cmd = Command::new(exe);
     // -I：HEAD，不下载正文；-L：跟随重定向（与真实下载一致）。
     cmd.args(["-I", "-L"]);
-    base_args(&mut cmd, ctx);
+    let _jar = base_args(&mut cmd, ctx);
     cmd.args(["--interface", interface_ip]);
     cmd.args(["--connect-timeout", "2", "--max-time", "3"]);
     cmd.args(["-o"]).arg(if cfg!(windows) { "NUL" } else { "/dev/null" });
@@ -656,7 +798,7 @@ pub fn download_chunk_ctx(
     let header_path = if_range.map(|_| temp_probe_paths().0);
     let mut cmd = Command::new(exe);
     cmd.args(["--fail", "-L"]);
-    base_args(&mut cmd, ctx);
+    let _jar = base_args(&mut cmd, ctx);
     if let Some(validator) = if_range {
         cmd.args(["-H", &format!("If-Range: {validator}")]);
     }
@@ -730,7 +872,7 @@ pub fn download_whole_ctx(
     let attempt = |ip: Option<&str>| -> Result<(), HttpError> {
         let mut cmd = Command::new(exe);
         cmd.arg("--fail").arg("-L");
-        base_args(&mut cmd, ctx);
+        let _jar = base_args(&mut cmd, ctx);
         cmd.arg("--max-time").arg("3600");
         if let Some(ip) = ip {
             cmd.arg("--interface").arg(ip);
@@ -840,21 +982,140 @@ mod tests {
                     name: "a".into(),
                     value: "1".into(),
                     domain: "example.com".into(),
+                    ..Default::default()
                 },
                 Cookie {
                     name: "b".into(),
                     value: "2".into(),
                     domain: "evil.com".into(),
+                    ..Default::default()
                 },
+                // HN-01：无域名信息无法安全判定边界，不再无条件发送。
                 Cookie {
                     name: "c".into(),
                     value: "3".into(),
                     domain: String::new(),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
         };
         let filtered = ctx.for_url("https://www.example.com/file.exe");
-        assert_eq!(filtered.cookie_header().as_deref(), Some("a=1; c=3"));
+        assert_eq!(filtered.cookie_header().as_deref(), Some("a=1"));
+    }
+
+    #[test]
+    fn host_only_cookie_never_leaks_to_subdomain() {
+        // HN-01：hostOnly=true 的 Cookie 只发给精确主机。
+        let host_only = Cookie {
+            name: "sid".into(),
+            value: "secret".into(),
+            domain: "example.com".into(),
+            host_only: true,
+            ..Default::default()
+        };
+        let domain_cookie = Cookie {
+            name: "lang".into(),
+            value: "zh".into(),
+            domain: "example.com".into(),
+            host_only: false,
+            ..Default::default()
+        };
+        let ctx = RequestContext {
+            cookies: vec![host_only, domain_cookie],
+            ..Default::default()
+        };
+        let sub = ctx.for_url("https://sub.example.com/a.exe");
+        assert_eq!(sub.cookie_header().as_deref(), Some("lang=zh"));
+        let apex = ctx.for_url("https://example.com/a.exe");
+        assert_eq!(apex.cookie_header().as_deref(), Some("sid=secret; lang=zh"));
+    }
+
+    #[test]
+    fn secure_cookie_never_sent_over_http() {
+        let ctx = RequestContext {
+            cookies: vec![Cookie {
+                name: "token".into(),
+                value: "t".into(),
+                domain: "example.com".into(),
+                secure: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(ctx.for_url("http://example.com/f").cookies.is_empty());
+        assert_eq!(
+            ctx.for_url("https://example.com/f").cookie_header().as_deref(),
+            Some("token=t")
+        );
+    }
+
+    #[test]
+    fn path_scoped_cookie_respects_prefix_boundary() {
+        let ctx = RequestContext {
+            cookies: vec![Cookie {
+                name: "acct".into(),
+                value: "1".into(),
+                domain: "example.com".into(),
+                path: "/account".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(ctx.for_url("https://example.com/public/a").cookies.is_empty());
+        assert!(ctx.for_url("https://example.com/accounting/a").cookies.is_empty());
+        assert_eq!(
+            ctx.for_url("https://example.com/account/a").cookie_header().as_deref(),
+            Some("acct=1")
+        );
+    }
+
+    #[test]
+    fn domain_suffix_boundary_rejects_lookalike_host() {
+        let ctx = RequestContext {
+            cookies: vec![Cookie {
+                name: "a".into(),
+                value: "1".into(),
+                domain: "example.com".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(ctx.for_url("https://evil-example.com/f").cookies.is_empty());
+        assert!(ctx.for_url("https://notexample.com/f").cookies.is_empty());
+    }
+
+    #[test]
+    fn cookie_file_uses_netscape_format_and_preserves_scope() {
+        // HN-01：host-only 用 FALSE + 无前导点；domain cookie 用 TRUE + 前导点；
+        // path/secure 必须写入文件，否则 curl 逐跳过滤会失去依据。
+        let jar = write_cookie_file(&[
+            Cookie {
+                name: "a".into(),
+                value: "1".into(),
+                domain: "example.com".into(),
+                host_only: true,
+                ..Default::default()
+            },
+            Cookie {
+                name: "b".into(),
+                value: "2".into(),
+                domain: "example.com".into(),
+                path: "/x".into(),
+                secure: true,
+                ..Default::default()
+            },
+        ]);
+        let path = jar.0.as_ref().expect("cookie jar should be written");
+        let body = std::fs::read_to_string(path).expect("read cookie jar");
+        assert!(body.starts_with("# Netscape HTTP Cookie File"));
+        assert!(
+            body.contains("example.com\tFALSE\t/\tFALSE\t0\ta\t1"),
+            "host-only cookie 行格式不符: {body}"
+        );
+        assert!(
+            body.contains(".example.com\tTRUE\t/x\tTRUE\t0\tb\t2"),
+            "domain cookie 行格式不符: {body}"
+        );
     }
 }

@@ -227,28 +227,31 @@ fn check_basename(name: &str) -> String {
         .collect()
 }
 
-/// 只读查询接管文件是否已落盘，返回 (存在且非空, Unix 毫秒修改时间)。
-fn file_status_for(filename: &str) -> (bool, Option<u64>) {
+/// 只读查询接管文件是否已落盘，返回 (存在且非空, Unix 毫秒修改时间, 字节数)。
+///
+/// HN-05：同时返回文件大小，扩展可与任务预期字节比对，降低「同名旧文件
+/// 落在时间窗内」被误判为当前任务已完成的概率。
+fn file_status_for(filename: &str) -> (bool, Option<u64>, Option<u64>) {
     let base = check_basename(filename);
     if base.is_empty() || base == "." || base == ".." {
-        return (false, None);
+        return (false, None, None);
     }
     let Some(dir) = downloads_dir() else {
-        return (false, None);
+        return (false, None, None);
     };
     let path = std::path::PathBuf::from(dir).join(&base);
     let Ok(meta) = std::fs::metadata(&path) else {
-        return (false, None);
+        return (false, None, None);
     };
     if !meta.is_file() || meta.len() == 0 {
-        return (false, None);
+        return (false, None, None);
     }
     let modified = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64);
-    (true, modified)
+    (true, modified, Some(meta.len()))
 }
 
 #[cfg(windows)]
@@ -390,11 +393,12 @@ pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
     // 让扩展在回退前先确认文件是否已落盘，避免对已完成文件再下一次浏览器副本。
     if msg_type == native_messages::CHECK_FILE {
         let filename = incoming.get("filename").and_then(Value::as_str).unwrap_or("");
-        let (exists, modified_ms) = file_status_for(filename);
+        let (exists, modified_ms, size) = file_status_for(filename);
         return serde_json::json!({
             "type": native_messages::FILE_STATUS,
             "exists": exists,
             "modifiedMs": modified_ms,
+            "size": size,
         });
     }
 

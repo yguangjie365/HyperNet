@@ -1,4 +1,4 @@
-/** P1 总览：Hero（合并图 / 聚合速率 / 吞吐曲线）+ 活跃任务 + 链路状态 + 今日统计。 */
+/** P1 总览：Hero（合并图 / 聚合速率 / 吞吐曲线）+ 链路状态 + 活跃任务 + 运行期统计。 */
 
 import { h, icon, replace } from '../lib/dom'
 import { fmtBytes, fmtSpeed, progressPct, splitDuration, splitSpeed } from '../lib/format'
@@ -200,7 +200,17 @@ export function createOverview(): View {
   const stats = h(
     'div',
     { class: 'stats' },
-    h('div', { class: 's' }, h('div', { class: 'k' }, '今日加速'), statVals.today),
+    // HN-07：统计口径是「Core 本次启动以来」，不是自然日；标签必须如实，
+    // 否则跨午夜运行会把昨天的累计显示成今日数据。
+    h(
+      'div',
+      {
+        class: 's',
+        title: '口径为 Core 本次启动以来的经代理流量 + 接管下载字节，非自然日累计；重启 Core 后从零开始',
+      },
+      h('div', { class: 'k' }, '本次运行加速'),
+      statVals.today,
+    ),
     h('div', { class: 's' }, h('div', { class: 'k' }, '平均速率'), statVals.avg),
     h('div', { class: 's' }, h('div', { class: 'k' }, '峰值速率'), statVals.peak),
     h('div', { class: 's' }, h('div', { class: 'k' }, '加速时长'), statVals.saved),
@@ -224,7 +234,7 @@ export function createOverview(): View {
       ),
       h('div', null, h('div', { class: 'lbl-cn', style: { marginBottom: '6px' } }, '吞吐 · 最近 60 秒'), chart.el),
     ),
-    // 审查项 12：今日统计上移为首屏固定条，1180×760 下不再被滚动区裁掉。
+    // 审查项 12：运行期统计上移为首屏固定条，1180×760 下不再被滚动区裁掉。
     stats,
     h(
       'div',

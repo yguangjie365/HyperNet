@@ -21,6 +21,12 @@ use crate::scheduler::{BusyGuard, Scheduler};
 
 /// 按 `(PID, 进程创建时间)` 记账，避免 PID 复用错归属（T-07）。
 type AppKey = (u32, u64);
+/// HN-06：应用代理字节计数器的共享句柄。
+///
+/// 计数器必须跨出口池重建存活——切换出口只换物理链路，不代表用户已经
+/// 下载的字节归零。`EgressPool` 重建时通过该句柄继承旧池累计值。
+pub type AppBytesHandle =
+    Arc<std::sync::Mutex<std::collections::HashMap<AppKey, (u64, Instant)>>>;
 /// 记账条目上限与 TTL：长时间运行后条目数有界，退出进程的旧账最终回收。
 const APP_ACCOUNT_CAP: usize = 1024;
 const APP_ACCOUNT_TTL: Duration = Duration::from_secs(30 * 60);
@@ -52,13 +58,18 @@ pub struct EgressPool {
     ///
     /// 只有经过本代理的流量才在用户态可见——这正是「应用加速」的口径：
     /// 走了代理 = 被加速，没走 = 直连。键为 `(PID, 创建时间)`，防止 PID
-    /// 复用后新进程继承旧进程的字节。
-    app_bytes:
-        std::sync::Mutex<std::collections::HashMap<AppKey, (u64, Instant)>>,
+    /// 复用后新进程继承旧进程的字节。HN-06：句柄可跨池共享，出口集合
+    /// 变更重建池时累计值不归零。
+    app_bytes: AppBytesHandle,
 }
 
 impl EgressPool {
     pub fn new(if_indices: &[u32]) -> Result<Self> {
+        Self::new_with_app_bytes(if_indices, AppBytesHandle::default())
+    }
+
+    /// HN-06：用既有的应用字节计数器重建出口池（切换出口时继承累计值）。
+    pub fn new_with_app_bytes(if_indices: &[u32], app_bytes: AppBytesHandle) -> Result<Self> {
         if if_indices.is_empty() {
             bail!("出口池不能为空");
         }
@@ -79,8 +90,13 @@ impl EgressPool {
             scheduler: Scheduler::new(n),
             meter: ThroughputMeter::new(n),
             started: Instant::now(),
-            app_bytes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            app_bytes,
         })
+    }
+
+    /// 应用字节计数器句柄（重建池时传给 [`Self::new_with_app_bytes`]）。
+    pub fn app_bytes_handle(&self) -> AppBytesHandle {
+        Arc::clone(&self.app_bytes)
     }
 
     /// 记录某个客户端进程经本代理转发的字节（应用加速记账）。

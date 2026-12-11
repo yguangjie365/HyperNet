@@ -311,17 +311,12 @@ pub async fn tunnel_start(if_indices: Option<Vec<u32>>) -> TunnelRpc {
 /// 出口池 IfIndex：优先 HYPERNET_IF_INDEXES 环境变量；缺省时**动态枚举**
 /// 候选物理网卡（审查 MN-4：原硬编码 11,14 是验证机取值，绝大多数机器上
 /// 不存在）。枚举失败或无候选时返回空，由 Core 端报可读错误。
+///
+/// HN-04：环境变量路径与动态枚举共用同一套过滤（`is_candidate` 且非
+/// `looks_virtual`）。旧实现直接返回解析结果，可指定一张 Up+IPv4 的虚拟
+/// 网卡（如 tun2socks 自己）绕过物理网卡判定，形成出口环路。
 fn tunnel_if_indices() -> Vec<u32> {
-    if let Ok(v) = std::env::var("HYPERNET_IF_INDEXES") {
-        let idx: Vec<u32> = v
-            .split(',')
-            .filter_map(|s| s.trim().parse().ok())
-            .collect();
-        if !idx.is_empty() {
-            return idx;
-        }
-    }
-    hypernet_nics::enumerate_adapters()
+    let candidates: Vec<u32> = hypernet_nics::enumerate_adapters()
         .unwrap_or_default()
         .into_iter()
         .filter(|a| a.is_candidate() && !a.looks_virtual)
@@ -332,7 +327,25 @@ fn tunnel_if_indices() -> Vec<u32> {
         // 只判空不判缺失，形成"上层成功、下层未生效"。这里返回全部候选，
         // 由 resolve_requested_indices 按用户子集精确校验并 fail-closed。
         .map(|a| a.if_index)
-        .collect()
+        .collect();
+    if let Ok(v) = std::env::var("HYPERNET_IF_INDEXES") {
+        let idx: Vec<u32> = v
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        if !idx.is_empty() {
+            let filtered: Vec<u32> = idx
+                .iter()
+                .copied()
+                .filter(|i| candidates.contains(i))
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
+            // 全部被过滤（虚拟/已下线）：回退动态枚举，避免调试配置静默失效。
+        }
+    }
+    candidates
 }
 
 /// 把用户勾选的 IfIndex 子集映射到当前候选物理网卡集合（纯函数，便于单测）。

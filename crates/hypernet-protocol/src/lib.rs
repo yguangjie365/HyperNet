@@ -368,14 +368,30 @@ pub struct StatusResult {
 
 /// 单个 HTTP 头（大小写保留，便于原样转发给源站）。
 ///
-/// Cookie 复用同一结构：`domain` 非空时由下载器按最终 URL 主机名过滤，
-/// 避免重定向把登录态带到第三方域名。
+/// Cookie 复用同一结构，但必须带上浏览器 Cookie 的完整作用域属性：
+/// `domain` + `path` + `secure` + `host_only`。下载器按 RFC 6265 在每一跳
+/// 重定向上重新判定，避免把登录态发给重定向后的第三方域名、子域、HTTP
+/// 地址或路径范围外的请求（HN-01）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     pub name: String,
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// Cookie 的 Path 作用域；普通请求头为 None（等价 `/`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Cookie 的 Secure 属性；普通请求头为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
+    /// Cookie 是否 host-only（无 Domain 属性，只发给精确主机）；
+    /// 普通请求头为 None。扩展按 camelCase `hostOnly` 发送。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "hostOnly"
+    )]
+    pub host_only: Option<bool>,
 }
 
 /// `download.probe` 参数（扩展 `probeSize` 消息映射）。

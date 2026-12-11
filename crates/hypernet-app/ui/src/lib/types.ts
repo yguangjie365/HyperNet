@@ -141,7 +141,7 @@ export interface Snapshot {
   downloadsTruncated: boolean
   /** 链路勾选下发 Core 失败的真实原因；开关已回滚，非空时必须显示 */
   linkApplyError: string | null
-  /** 今日应用加速流量 */
+  /** 运行期应用加速流量（Core 本次启动以来，非自然日） */
   todayAppBytes: number
   appConnections: number
   rulesHit: number

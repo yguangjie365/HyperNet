@@ -80,7 +80,7 @@
   text-align: center;
 }
 
-/* ---------- 今日统计条 ---------- */
+/* ---------- 运行期统计条 ---------- */
 .stats {
   flex: none;
   display: grid;

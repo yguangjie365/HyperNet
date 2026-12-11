@@ -459,6 +459,11 @@ class MockSource implements DataSource {
   /** 已用真实接管任务替换演示下载卡；此后 tick 不再推进演示进度 */
   private liveDownloads = false
   /**
+   * HN-03：链路下发版本号。连续快速切换时只允许最新一次请求的结果
+   * （成功或失败回滚）落到 UI，避免旧请求失败时用旧快照覆盖新选择。
+   */
+  private linkApplyRev = 0
+  /**
    * 用户已主动取消的任务 ID。Core 的 download.list 会保留已取消任务
    * （state=canceled），若不过滤，下一秒 core_probe 就会把它拉回并映射成
    * error 卡——表现为"取消后又被重新添加、不断重试"。此集合与 Core 侧
@@ -742,7 +747,12 @@ class MockSource implements DataSource {
    * 成功时清除上一次错误。热插拔导致链路集合变化后也会重放。
    */
   private async applyLinkSelection(rollback?: Map<LinkId, boolean>): Promise<void> {
+    // HN-03：每次下发递增版本；旧请求无论成功失败，只要已有更新的请求
+    // 发出，就不得再改 UI（否则会用旧快照回滚掉用户最新选择）。
+    const rev = ++this.linkApplyRev
+    const stale = (): boolean => rev !== this.linkApplyRev
     const fail = (msg: string): void => {
+      if (stale()) return
       if (rollback) {
         for (const l of this.state.links) l.enabled = rollback.get(l.id) ?? l.enabled
         persistLinkPrefs(this.state.links)
@@ -756,6 +766,7 @@ class MockSource implements DataSource {
       const r = await invoke<{ ok: boolean; error?: string }>('set_link_indices', {
         ifIndices: this.enabledIfIndices(),
       })
+      if (stale()) return
       if (r && r.ok === false && r.error) {
         fail(r.error)
         return
@@ -974,7 +985,8 @@ class MockSource implements DataSource {
         0,
       )
     }
-    // 「今日加速」= 真实接管下载字节 + 代理侧累计的经代理字节（Core 启动至今）。
+    // 「今日加速」字段沿用旧名，口径实为「Core 本次启动以来」：
+    // 真实接管下载字节 + 代理侧累计的经代理字节，UI 标签已改为「本次运行加速」。
     // 早期实现在这里累加瞬时速率，界面开着不动也会涨到"1.4GB"，不是真实数据。
     this.state.todayBytes =
       realDownloads
