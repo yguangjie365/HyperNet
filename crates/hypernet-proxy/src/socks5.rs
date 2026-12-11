@@ -4,15 +4,18 @@
 //! 也会被吞进 TUN。HTTP CONNECT 代理只能承载 TCP，会让用户"能连 IP 但打不开网站"。
 //! SOCKS5 的 UDP ASSOCIATE 能在同一条隧道里转发 UDP，一次解决 DNS 与 QUIC。
 //!
-//! 每个 UDP 会话的出口按轮询选择，且**每个出口一个独立 socket**——
+//! 每个 UDP 会话的出口按**五元组亲和**选择（v4.66）：同一 `(远IP, 远端口)`
+//! 在生命周期内固定一个出口，避免逐包跨 WAN 导致服务器看到多个公网 IP / NAT
+//! 映射（QUIC 路径验证、游戏会话稳定性）。每个出口一个独立 socket——
 //! socket 绑定该网卡的源 IP，因此响应只会回到对应 socket，不会串包。
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::mem::MaybeUninit;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use socket2::{SockAddr, Socket};
@@ -220,6 +223,63 @@ fn do_connect(
 // UDP ASSOCIATE
 // ---------------------------------------------------------------------------
 
+/// UDP 会话亲和表（v4.66）。
+///
+/// 键为远端 `(IP, 端口)`——本 SOCKS5 会话已由 `client_udp` 锁定唯一客户端，
+/// 因此远端二元组即构成事实上的五元组 `(client_ip, client_port, remote_ip,
+/// remote_port, UDP)`。一个流在其生命周期内固定使用一个出口。
+///
+/// - `idle_timeout` 后未再出现的流被回收，下次包到达重新选路；
+/// - `max_flows` 上限防止长时间运行后表无限增长。
+struct UdpFlowTable {
+    flows: HashMap<(IpAddr, u16), (usize, Instant)>,
+    idle_timeout: Duration,
+    max_flows: usize,
+}
+
+impl UdpFlowTable {
+    fn new(idle_timeout: Duration, max_flows: usize) -> Self {
+        Self {
+            flows: HashMap::new(),
+            idle_timeout,
+            max_flows,
+        }
+    }
+
+    /// 取该流已绑定的出口；无记录或已过期返回 None。
+    fn get(&self, key: (IpAddr, u16), now: Instant) -> Option<usize> {
+        self.flows.get(&key).and_then(|(idx, seen)| {
+            if now.duration_since(*seen) <= self.idle_timeout {
+                Some(*idx)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 为新流绑定出口，并做空闲/容量回收。
+    fn bind(&mut self, key: (IpAddr, u16), idx: usize, now: Instant) {
+        self.reap(now);
+        if !self.flows.contains_key(&key) && self.flows.len() >= self.max_flows {
+            // 容量已满：丢掉最旧的条目，为新流腾位置。
+            if let Some(oldest) = self
+                .flows
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(k, _)| *k)
+            {
+                self.flows.remove(&oldest);
+            }
+        }
+        self.flows.insert(key, (idx, now));
+    }
+
+    fn reap(&mut self, now: Instant) {
+        self.flows
+            .retain(|_, (_, seen)| now.duration_since(*seen) <= self.idle_timeout);
+    }
+}
+
 fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
     // N-25：控制连接对端 IP，用于校验 UDP 来源，防止本机其他进程先发包抢占会话。
     let peer_ip = peer
@@ -281,7 +341,7 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
                     match s.recv_from(&mut buf) {
                         Ok((n, from)) => {
                             // 下行响应也进吞吐窗口（QUIC 下行常大于上行）
-                            pool.record_bytes(idx, n as u64);
+                            pool.record_down(idx, n as u64);
                             let dst = match *client_udp.lock().unwrap() {
                                 Some(a) => a,
                                 None => continue,
@@ -307,7 +367,9 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
         })
         .collect();
 
-    // 主循环：客户端 -> 出口。
+    // 主循环：客户端 -> 出口。UDP 会话亲和表：同一远端固定一个出口，
+    // 空闲 60s 回收，最多 4096 条流（防长时间运行内存无限增长）。
+    let mut flows = UdpFlowTable::new(Duration::from_secs(60), 4096);
     let mut sent: Vec<usize> = vec![0; pool.adapters().len()];
     let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); 65535];
     loop {
@@ -333,9 +395,20 @@ fn do_udp_associate(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) 
                 let data = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
                 match parse_udp_packet(data) {
                     Ok((ip, port, payload)) => {
-                        let (idx, adapter) = pool.pick();
+                        // v4.66：同一 UDP 流固定出口，不再逐包 pool.pick()。
+                        let key = (IpAddr::V4(ip), port);
+                        let now = Instant::now();
+                        let idx = match flows.get(key, now) {
+                            Some(i) if i < uplinks.len() => i,
+                            _ => {
+                                let (picked, _) = pool.pick();
+                                flows.bind(key, picked, now);
+                                picked
+                            }
+                        };
+                        let adapter = &pool.adapters()[idx];
                         // 上行也进吞吐窗口（QUIC/DNS 流量此前完全漏计）
-                        pool.record_bytes(idx, payload.len() as u64);
+                        pool.record_up(idx, payload.len() as u64);
                         let dst = SocketAddr::V4(SocketAddrV4::new(ip, port));
                         match uplinks[idx].send_to(payload, &SockAddr::from(dst)) {
                             Ok(_) => sent[idx] += 1,
@@ -438,6 +511,40 @@ fn parse_udp_packet(buf: &[u8]) -> Result<(Ipv4Addr, u16, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_flow_affinity_sticks_to_same_egress() {
+        // v4.66：同一 (IP, port) 在超时前必须始终返回同一出口。
+        let mut flows = UdpFlowTable::new(Duration::from_secs(60), 16);
+        let key = (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 27015);
+        let now = Instant::now();
+        assert_eq!(flows.get(key, now), None);
+        flows.bind(key, 1, now);
+        assert_eq!(flows.get(key, now + Duration::from_secs(30)), Some(1));
+        assert_eq!(flows.get(key, now + Duration::from_secs(50)), Some(1));
+    }
+
+    #[test]
+    fn udp_flow_expires_after_idle_timeout() {
+        let mut flows = UdpFlowTable::new(Duration::from_secs(10), 16);
+        let key = (IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        let now = Instant::now();
+        flows.bind(key, 0, now);
+        assert_eq!(flows.get(key, now + Duration::from_secs(11)), None);
+    }
+
+    #[test]
+    fn udp_flow_table_bounded() {
+        // 容量满时淘汰最旧条目，表长不超过上限。
+        let mut flows = UdpFlowTable::new(Duration::from_secs(60), 2);
+        let base = Instant::now();
+        flows.bind((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1), 0, base);
+        flows.bind((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 2)), 2), 1, base + Duration::from_millis(1));
+        flows.bind((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 3)), 3), 0, base + Duration::from_millis(2));
+        assert_eq!(flows.flows.len(), 2);
+        assert_eq!(flows.get((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1), base + Duration::from_millis(3)), None);
+        assert_eq!(flows.get((IpAddr::V4(Ipv4Addr::new(1, 1, 1, 3)), 3), base + Duration::from_millis(3)), Some(0));
+    }
 
     #[test]
     fn parse_udp_ipv4() {

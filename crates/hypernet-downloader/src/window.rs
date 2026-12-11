@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::http::HttpError;
@@ -207,6 +207,59 @@ impl DownloadGate {
     }
 }
 
+/// v4.66：每出口独立的并发闸门集合。
+///
+/// 与 `DownloadGate`（按目标主机）互补：同一出口可能被多个下载任务、多个
+/// 主机共用，必须单独限制在飞请求数，避免弱链路被过度并发拖垮。每个出口
+/// 一个 `HostWindow`，冷却/提升语义复用既有窗口逻辑。
+pub struct EgressGateSet {
+    gates: Vec<Arc<DownloadGate>>,
+}
+
+impl EgressGateSet {
+    /// 为 n 个出口各建一个窗口，硬上限与初始并发均由调用方给出。
+    pub fn new(n: usize, hard_cap: usize, initial: usize) -> Self {
+        let cap = hard_cap.max(1);
+        Self {
+            gates: (0..n.max(1))
+                .map(|i| Arc::new(DownloadGate::new(format!("egress-{i}"), cap, initial.min(cap))))
+                .collect(),
+        }
+    }
+
+    /// 为该出口申请一个在飞配额；出口索引越界时保守拒绝。
+    pub fn admit(&self, slot: usize, cancel: &AtomicBool) -> bool {
+        match self.gates.get(slot) {
+            Some(g) => g.admit(cancel),
+            None => false,
+        }
+    }
+
+    pub fn release(&self, slot: usize) {
+        if let Some(g) = self.gates.get(slot) {
+            g.release();
+        }
+    }
+
+    pub fn signal(&self, slot: usize, sig: FlowSignal, cooldown_ticks: u64) {
+        if let Some(g) = self.gates.get(slot) {
+            g.signal(sig, cooldown_ticks);
+        }
+    }
+
+    /// 推进所有出口窗口的 tick（冷却恢复 / 并发提升）。
+    pub fn tick_all(&self) {
+        for g in &self.gates {
+            g.tick();
+        }
+    }
+
+    /// 每出口的 (当前窗口, 在飞数, 是否冷却) 快照，供诊断/UI 使用。
+    pub fn snapshots(&self) -> Vec<(usize, usize, bool)> {
+        self.gates.iter().map(|g| g.snapshot()).collect()
+    }
+}
+
 /// 多主机窗口表。骨架阶段提供查询与信号入口，工作窃取队列在接入下载器时补齐。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HostWindowTable {
@@ -239,6 +292,44 @@ impl HostWindowTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_gates_limit_each_egress_independently() {
+        // v4.66：每出口硬上限 2，两个出口可各拿到 2 个配额，互不挤占。
+        let gates = EgressGateSet::new(2, 2, 2);
+        let cancel = AtomicBool::new(false);
+        assert!(gates.admit(0, &cancel));
+        assert!(gates.admit(0, &cancel));
+        assert!(gates.admit(1, &cancel));
+        assert!(gates.admit(1, &cancel));
+        let snapshots = gates.snapshots();
+        assert_eq!(snapshots[0].1, 2);
+        assert_eq!(snapshots[1].1, 2);
+        gates.release(0);
+        assert_eq!(gates.snapshots()[0].1, 1);
+        assert_eq!(gates.snapshots()[1].1, 2, "释放出口 0 不应影响出口 1");
+    }
+
+    #[test]
+    fn egress_gates_signal_only_affects_target_egress() {
+        let gates = EgressGateSet::new(2, 4, 4);
+        gates.signal(0, FlowSignal::Throttled, 6);
+        assert!(gates.snapshots()[0].2, "被限流的出口应进入冷却");
+        assert!(!gates.snapshots()[1].2, "另一出口不应受牵连");
+        for _ in 0..6 {
+            gates.tick_all();
+        }
+        assert!(!gates.snapshots()[0].2, "冷却到期后应恢复");
+    }
+
+    #[test]
+    fn egress_gates_out_of_range_is_safe() {
+        let gates = EgressGateSet::new(1, 2, 2);
+        let cancel = AtomicBool::new(false);
+        assert!(!gates.admit(5, &cancel));
+        gates.release(5);
+        gates.signal(5, FlowSignal::Throttled, 1);
+    }
 
     #[test]
     fn window_starts_within_design_range() {

@@ -20,7 +20,7 @@ use crate::integrity::{Validator, PartMetadata};
 use crate::scheduler::{
     hedge_target, AttemptView as HedgeAttempt, DiskWatch, TailPolicy, DISK_PATIENCE_MS,
 };
-use crate::window::{flow_signal_from_error, DownloadGate, FlowSignal};
+use crate::window::{flow_signal_from_error, DownloadGate, EgressGateSet, FlowSignal};
 
 /// 每主机并发硬上限（设计 §3.4：每卡 8 / 全局 32）。
 /// 注意语义是【每出口】的连接数：总并发 = 每出口并发 × 出口数，
@@ -1130,13 +1130,24 @@ fn run_ranged(
         total_connections.max(1),
         WINDOW_INITIAL.min(total_connections.max(1)),
     ));
+    // v4.66：每出口独立并发窗口。每出口硬上限 = 总连接数/出口数（至少 2），
+    // 防止弱链路被过多在飞请求拖垮；与 host gate 形成二级准入。
+    let n_egress = egress.len().max(1);
+    let per_egress_cap = (total_connections / n_egress).max(2);
+    let egress_gates = Arc::new(EgressGateSet::new(
+        n_egress,
+        per_egress_cap,
+        WINDOW_INITIAL.min(per_egress_cap),
+    ));
     let gate_stop = Arc::new(AtomicBool::new(false));
     let ticker_gate = Arc::clone(&gate);
+    let ticker_egress = Arc::clone(&egress_gates);
     let ticker_stop = Arc::clone(&gate_stop);
     let ticker = thread::spawn(move || {
         while !ticker_stop.load(Ordering::Acquire) {
             thread::sleep(WINDOW_TICK);
             ticker_gate.tick();
+            ticker_egress.tick_all();
         }
     });
 
@@ -1144,6 +1155,7 @@ fn run_ranged(
     for _ in 0..total_connections.min(chunks.len()) {
         let queue = Arc::clone(&queue);
         let gate = Arc::clone(&gate);
+        let egress_gates = Arc::clone(&egress_gates);
         let cancel = Arc::clone(cancel);
         let downloaded = Arc::clone(downloaded);
         let chunks = chunks.to_vec();
@@ -1243,7 +1255,8 @@ fn run_ranged(
                                 let d = dead.lock().expect("dead lock");
                                 (0..n_egress).filter(|&i| !d[i]).collect::<Vec<usize>>()
                             };
-                            let requester_slot = pick_live_slot(&live, n_egress, rotation + 1);
+                            let requester_slot =
+                                pick_weighted_slot(&live, n_egress, &egress_speeds(&sp, n_egress), rotation + 1);
                             if let Some(t) = hedge_target(
                                 now_ms,
                                 &fl,
@@ -1289,17 +1302,27 @@ fn run_ranged(
                         let d = dead.lock().expect("dead lock");
                         (0..n_egress).filter(|&i| !d[i]).collect::<Vec<usize>>()
                     };
-                    let s = pick_live_slot(
+                    // v4.66：按近期实测吞吐加权分配分块，弱链路保底参与。
+                    let weights = egress_speeds(&speeds.lock().expect("speeds lock"), n_egress);
+                    let s = pick_weighted_slot(
                         &live,
                         n_egress,
+                        &weights,
                         if is_hedge { rotation + 1 } else { idx + rotation },
                     );
                     (s, Some(egress[s].clone()))
                 };
                 let bind = bind_owned.as_deref();
-                // 准入：窗口 current 是软上限，冷却期间 available()=0 会阻塞在此，
-                // 由 ticker 推进冷却后唤醒；取消时立即退出。
+                // seek 在拿配额之前完成：避免 seek 失败时泄漏已申请的窗口配额。
+                file.seek(SeekFrom::Start(chunk.start))
+                    .map_err(|e| HttpError::Io(e.to_string()))?;
+                // 准入：先按主机、再按出口两级窗口。出口窗口冷却时阻塞等待，
+                // 由 ticker 推进后唤醒；任一级取消都要归还已拿到的配额。
                 if !gate.admit(&cancel) {
+                    return Err(HttpError::Io("已取消".into()));
+                }
+                if !egress_gates.admit(slot, &cancel) {
+                    gate.release();
                     return Err(HttpError::Io("已取消".into()));
                 }
                 let req_started_ms = started.elapsed().as_millis() as u64;
@@ -1311,8 +1334,6 @@ fn run_ranged(
                 });
                 let mine = (idx, slot, req_started_ms);
 
-                file.seek(SeekFrom::Start(chunk.start))
-                    .map_err(|e| HttpError::Io(e.to_string()))?;
                 let t0 = Instant::now();
                 let result = http::download_chunk_ctx(
                     &url,
@@ -1339,6 +1360,9 @@ fn run_ranged(
                 };
                 gate.signal(signal, WINDOW_COOLDOWN_TICKS);
                 gate.release();
+                // v4.66：出口级窗口同步反馈与归还配额。
+                egress_gates.signal(slot, signal, WINDOW_COOLDOWN_TICKS);
+                egress_gates.release(slot);
 
                 // 请求结束即移出在飞表（无论成败）。
                 {
@@ -1481,6 +1505,70 @@ fn pick_live_slot(live: &[usize], n_egress: usize, index: usize) -> usize {
     live[index % live.len()]
 }
 
+/// v4.66：按每出口近期实测吞吐加权选择分块出口。
+///
+/// `weights[slot]` 是该出口的近期中位速度（字节/秒），无样本或为 0 时用
+/// `FLOOR_WEIGHT` 保底——弱链路仍参与，但不会被分到与强链路相当的任务量。
+/// 采用确定性加权轮转（按权重份额累积 + `index` 取模），不引入跨线程可变
+/// 状态，便于单测与复现。
+fn pick_weighted_slot(live: &[usize], n_egress: usize, weights: &[f64], index: usize) -> usize {
+    const FLOOR_WEIGHT: f64 = 1.0;
+    if live.is_empty() {
+        return pick_live_slot(live, n_egress, index);
+    }
+    let w: Vec<f64> = live
+        .iter()
+        .map(|&slot| {
+            weights
+                .get(slot)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(FLOOR_WEIGHT)
+                .max(FLOOR_WEIGHT)
+        })
+        .collect();
+    let total: f64 = w.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return pick_live_slot(live, n_egress, index);
+    }
+    // 以最大权重为刻度把份额量化为整数槽位，保证确定性且不用浮点比较。
+    let scale = w.iter().cloned().fold(0.0, f64::max).max(FLOOR_WEIGHT);
+    let slots: Vec<u32> = w
+        .iter()
+        .map(|x| ((x / scale) * 1024.0).round().max(1.0) as u32)
+        .collect();
+    let total_slots: u32 = slots.iter().sum();
+    // 用质数跨步把递增的 index 映射到权重区间：避免 total_slots 与步进值
+    // 存在公约数时只命中少数出口（等权 + 按 1 步进会全落在第一个出口）。
+    const STRIDE: u64 = 7919;
+    let target = (index as u64).wrapping_mul(STRIDE) % total_slots as u64;
+    let target = target as u32;
+    let mut acc = 0u32;
+    for (i, &count) in slots.iter().enumerate() {
+        acc += count;
+        if target < acc {
+            return live[i];
+        }
+    }
+    *live.last().expect("live 非空")
+}
+
+/// 由每块的速度样本聚合出每个出口的近期中位速度，供加权分配使用。
+fn egress_speeds(samples: &[(usize, f64)], n_egress: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; n_egress];
+    for slot in 0..n_egress {
+        let v: Vec<f64> = samples
+            .iter()
+            .filter(|(s, _)| *s == slot)
+            .map(|(_, v)| *v)
+            .collect();
+        if !v.is_empty() {
+            out[slot] = median_f64(v);
+        }
+    }
+    out
+}
+
 /// 是否属于「出口链路」级失败（用于坏出口剔除）。
 ///
 /// 只有连接层面不可达才算链路问题：6=域名解析失败、7=连接失败、以及
@@ -1530,6 +1618,51 @@ fn sanitize_filename(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn weighted_chunk_pick_favors_faster_egress() {
+        // v4.66：80MB/s 与 15MB/s 的出口，快链路应拿到约 5/6 的分块。
+        let live = vec![0usize, 1usize];
+        let weights = vec![80_000_000.0, 15_000_000.0];
+        let mut counts = [0usize; 2];
+        for i in 0..6000 {
+            let slot = pick_weighted_slot(&live, 2, &weights, i);
+            counts[slot] += 1;
+        }
+        let ratio = counts[0] as f64 / 6000.0;
+        assert!(ratio > 0.7 && ratio < 0.9, "快出口份额应约 84%，实际 {ratio}");
+        assert!(counts[1] > 0, "弱链路必须保底参与，不能被饿死");
+    }
+
+    #[test]
+    fn weighted_chunk_pick_falls_back_when_no_samples() {
+        // 无速度样本时三个出口保底等权，不能全部分给一个出口。
+        let live = vec![0usize, 1usize, 2usize];
+        let weights = vec![0.0; 3];
+        let mut counts = [0usize; 3];
+        for i in 0..3000 {
+            counts[pick_weighted_slot(&live, 3, &weights, i)] += 1;
+        }
+        for c in counts {
+            assert!(c > 800, "等权保底时每个出口都应分到约 1/3，实际 {counts:?}");
+        }
+    }
+
+    #[test]
+    fn weighted_chunk_pick_skips_dead_and_handles_empty() {
+        let live = vec![2usize];
+        assert_eq!(pick_weighted_slot(&live, 3, &[10.0, 20.0, 30.0], 7), 2);
+        assert_eq!(pick_weighted_slot(&[], 3, &[1.0, 1.0, 1.0], 4), 1);
+    }
+
+    #[test]
+    fn egress_speeds_aggregates_median_per_slot() {
+        let samples = vec![(0usize, 100.0), (0usize, 200.0), (0usize, 300.0), (1usize, 50.0)];
+        let speeds = egress_speeds(&samples, 3);
+        assert_eq!(speeds[0], 200.0, "应取中位而非均值");
+        assert_eq!(speeds[1], 50.0);
+        assert_eq!(speeds[2], 0.0, "无样本出口为 0，由 pick 保底");
+    }
     use super::*;
 
     /// 审查建议 11：单流完成时以落盘字节覆盖进度，抹去 monitor 的中间采样

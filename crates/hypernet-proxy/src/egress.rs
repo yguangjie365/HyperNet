@@ -61,6 +61,8 @@ pub struct EgressPool {
     /// 复用后新进程继承旧进程的字节。HN-06：句柄可跨池共享，出口集合
     /// 变更重建池时累计值不归零。
     app_bytes: AppBytesHandle,
+    /// v4.66：每出口的上行/下行累计字节（不区分进程，用于链路容量估计与诊断）。
+    io_bytes: Vec<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
 }
 
 impl EgressPool {
@@ -91,6 +93,14 @@ impl EgressPool {
             meter: ThroughputMeter::new(n),
             started: Instant::now(),
             app_bytes,
+            io_bytes: (0..n)
+                .map(|_| {
+                    (
+                        std::sync::atomic::AtomicU64::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                    )
+                })
+                .collect(),
         })
     }
 
@@ -152,9 +162,38 @@ impl EgressPool {
     }
 
     /// 记录一次经 `idx` 出口转发的字节数（relay 结束时调用）。
+    ///
+    /// 默认计入下行（客户端下载方向）；上行请用 [`Self::record_up`]。
     pub fn record_bytes(&self, idx: usize, bytes: u64) {
+        self.record_down(idx, bytes);
+    }
+
+    /// v4.66：记录上行字节（客户端 → 目标）。
+    pub fn record_up(&self, idx: usize, bytes: u64) {
+        if let Some((up, _)) = self.io_bytes.get(idx) {
+            up.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         self.meter
             .record_at(idx, bytes, self.started.elapsed().as_secs());
+    }
+
+    /// v4.66：记录下行字节（目标 → 客户端）。
+    pub fn record_down(&self, idx: usize, bytes: u64) {
+        if let Some((_, down)) = self.io_bytes.get(idx) {
+            down.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.meter
+            .record_at(idx, bytes, self.started.elapsed().as_secs());
+    }
+
+    /// v4.66：每出口 (上行累计, 下行累计) 字节。
+    pub fn io_totals(&self, idx: usize) -> (u64, u64) {
+        self.io_bytes.get(idx).map_or((0, 0), |(up, down)| {
+            (
+                up.load(std::sync::atomic::Ordering::Relaxed),
+                down.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
     }
 
     /// `idx` 出口的滑动窗口吞吐（B/s）。

@@ -175,6 +175,9 @@ export interface Snapshot {
             cooldown_left_ms: number
             /** Core 出口窗口吞吐（字节/秒）；旧 Core 缺字段按 0 处理 */
             bytes_per_sec?: number
+            /** v4.66 出口累计上/下行字节 */
+            upload_bytes?: number
+            download_bytes?: number
           }[]
         | null
     } | null
@@ -192,6 +195,8 @@ export interface Snapshot {
             cooling: boolean
             cooldown_left_ms: number
             bytes_per_sec?: number
+            upload_bytes?: number
+            download_bytes?: number
           }[]
         | null
     } | null

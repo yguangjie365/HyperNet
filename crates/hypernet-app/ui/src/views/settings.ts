@@ -654,7 +654,11 @@ export function createSettings(): View {
       egressDs.textContent = eg
         .map((e) => {
           const rate = fmtSpeed((e.bytes_per_sec ?? 0) / (1024 * 1024))
-          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy} · ${rate}`
+          // v4.66：上下行累计（UDP 已精确分向；TCP relay 计入下行）
+          const io = e.upload_bytes || e.download_bytes
+            ? ` · ↑${fmtSpeed((e.upload_bytes ?? 0) / 1024 / 1024)} ↓${fmtSpeed((e.download_bytes ?? 0) / 1024 / 1024)}`
+            : ''
+          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy} · ${rate}${io}`
           if (e.cooling) return `${base} · 冷却 ${Math.ceil(e.cooldown_left_ms / 1000)}s`
           return e.consec_fail > 0 ? `${base} · 失败 ${e.consec_fail} 次` : `${base} · 正常`
         })

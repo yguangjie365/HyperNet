@@ -345,6 +345,12 @@ pub struct EgressHealthResult {
     /// 窗口吞吐（字节/秒），来自代理流式记账；旧客户端缺省为 0。
     #[serde(default)]
     pub bytes_per_sec: f64,
+    /// v4.66：该出口累计上行字节（旧版本缺省 0）。
+    #[serde(default)]
+    pub upload_bytes: u64,
+    /// v4.66：该出口累计下行字节（旧版本缺省 0）。
+    #[serde(default)]
+    pub download_bytes: u64,
 }
 
 /// `engine.status` 结果。
