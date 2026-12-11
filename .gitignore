@@ -12,9 +12,11 @@ node_modules/
 *.msi
 *.pdb
 
+# 项目内部文档（仅供本地使用，不入库）
+Doc/
+
 # 运行时状态与缓存
 *.log
-!Doc/evidence/*.log
 .cache/
 .tmp/
 *.part
