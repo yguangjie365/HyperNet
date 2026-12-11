@@ -28,7 +28,11 @@ export function createStatusbar(): HTMLElement {
 
   app.onSnapshot((s: Snapshot) => {
     coreDot.style.background = s.core.running ? 'var(--link-a)' : 'var(--danger)'
-    coreText.textContent = s.core.running ? '运行中' : '未运行'
+    // 建议 7：连不上时展示后端给出的真实原因（含 DACL 收紧时的 --install 引导），
+    // 不再只写笼统的「未运行」。title 承载完整文案，避免撑破状态栏布局。
+    const coreErr = !s.core.running && s.core.error ? s.core.error : ''
+    coreText.textContent = s.core.running ? '运行中' : coreErr ? '连接异常' : '未运行'
+    coreText.title = coreErr
 
     // 审查项 8：入口显示统一真源，TUN 运行时不再显示「系统代理」，
     // 系统代理启用但空闲时也不再显示未连接。

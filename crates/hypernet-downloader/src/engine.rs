@@ -743,10 +743,11 @@ fn run_download(
             ));
         }
         // 监控线程最后 50ms 可能少采一次，完成时以真实落盘字节为准覆盖。
+        // 抽成纯函数 finalize_single_stream_progress 便于单测「完成覆盖」语义，
+        // 真正的互斥仍在调用点的 progress 锁上完成（monitor 与完成共用同一把锁）。
         {
             let mut m = progress.lock().expect("progress lock");
-            m.clear();
-            m.insert(used_bind.flatten().unwrap_or_default(), vec![written]);
+            finalize_single_stream_progress(&mut m, &used_bind.flatten().unwrap_or_default(), written);
         }
         downloaded.store(total, Ordering::Release);
     }
@@ -779,6 +780,25 @@ fn sidecar_path(part_path: &Path, suffix: &str) -> PathBuf {
             .to_owned()
             + suffix,
     )
+}
+
+/// 单流下载完成时，用「真实落盘字节」覆盖进度表（审查建议 11）。
+///
+/// 背景：monitor 线程每 50ms 采样一次最后一块的写入量，完成瞬间可能少采一次，
+/// 导致 `per_egress_bytes` 落后于磁盘真实字节。curl `--fail` 已保证响应完整，
+/// 且调用方在调用本函数前已校验落盘字节 == Content-Length，因此这里直接以
+/// `written` 为准覆盖整个进度表：只保留绑定出口一条记录、值为最终落盘字节，
+/// 抹去 monitor 留下的中间采样（含此前分块降级残留的多出口条目）。
+///
+/// 纯函数：不持锁、不做 IO；互斥由调用方在同一把 progress 锁的临界区内保证，
+/// 因此 monitor 与完成不会交错写入，便于单测「完成覆盖」语义。
+fn finalize_single_stream_progress(
+    progress: &mut BTreeMap<String, Vec<u64>>,
+    egress_ip: &str,
+    written: u64,
+) {
+    progress.clear();
+    progress.insert(egress_ip.to_string(), vec![written]);
 }
 
 /// 落盘按块 + 按出口的进度（Plexo `savedProgress.ts` 的等价物）。
@@ -1379,6 +1399,34 @@ fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 审查建议 11：单流完成时以落盘字节覆盖进度，抹去 monitor 的中间采样
+    /// 与分块降级残留的多出口条目，只保留实际绑定出口一条最终值。
+    #[test]
+    fn finalize_single_stream_progress_overwrites_monitor_samples() {
+        let mut pg = BTreeMap::new();
+        // monitor 留下的多出口中间采样（含分块降级前的旧出口）。
+        pg.insert("192.168.1.2".to_string(), vec![1024, 2048, 4096]);
+        pg.insert("10.0.0.5".to_string(), vec![512]);
+        finalize_single_stream_progress(&mut pg, "192.168.1.2", 8192);
+        assert_eq!(pg.len(), 1, "完成覆盖后只应保留绑定出口一条记录");
+        let only = pg.get("192.168.1.2").expect("绑定出口应存在");
+        assert_eq!(only.len(), 1, "覆盖后每个出口只保留一个最终值");
+        assert_eq!(only[0], 8192, "值必须等于落盘字节，而非 monitor 最后一次采样");
+        assert!(!pg.contains_key("10.0.0.5"), "旧出口残留必须被清除");
+    }
+
+    /// 直连（空出口 IP）也必须以落盘字节覆盖，键为空串表示直连未加速。
+    #[test]
+    fn finalize_single_stream_progress_direct_connection() {
+        let mut pg = BTreeMap::new();
+        pg.insert("".to_string(), vec![100]);
+        pg.insert("192.168.1.2".to_string(), vec![999]);
+        finalize_single_stream_progress(&mut pg, "", 4096);
+        assert_eq!(pg.len(), 1, "直连覆盖后只保留空串键");
+        assert_eq!(pg.get(""), Some(&vec![4096u64]), "值必须等于落盘字节");
+        assert!(!pg.contains_key("192.168.1.2"));
+    }
 
     /// 坏出口剔除：死出口被跳过，剩余链路按轮转分担。
     #[test]

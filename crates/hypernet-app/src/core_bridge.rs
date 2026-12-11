@@ -74,7 +74,16 @@ fn rpc_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value
         .read(true)
         .write(true)
         .open(proto::CORE_PIPE_PATH)
-        .map_err(|e| format!("无法连接管道（Core 未运行？）: {e}"))?;
+        .map_err(|e| {
+            // 审查建议 7：区分「服务未启动」与「服务在跑但管道权限不足」。
+            // Windows 错误码 5 = ERROR_ACCESS_DENIED：服务模式 install.sid 缺失时
+            // DACL fail-closed 只留 SYSTEM/Administrators，普通 UI 连不上——
+            // 给出可操作的引导，而不是笼统的「Core 未运行」误导用户。
+            if e.raw_os_error() == Some(5) {
+                return "无法连接管道：权限不足（服务可能已在运行，但 install.sid 缺失导致 DACL 收紧）。请以管理员身份重新运行 hypernet-core.exe --install 恢复访问".to_string();
+            }
+            format!("无法连接管道（Core 未运行？）: {e}")
+        })?;
     let mut writer = file.try_clone().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(file);
 
