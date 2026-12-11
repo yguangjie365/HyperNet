@@ -40,34 +40,53 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
   const color = linkColor(l.id)
   const dot = h('i', { style: { background: color, width: '7px', height: '7px', borderRadius: '50%', display: 'block', flex: 'none' } })
   const name = h('div', { class: 'card-name' }, l.name)
+  const state = h('span', { class: 'card-state' })
   const kind = h('div', { class: 'card-kind' }, l.kind)
-  const idLine = h('div', { class: 'card-id' })
   const speedVal = h('div', { class: 'card-n' })
   const latVal = h('div', { class: 'card-n lat-n' })
+
+  // v4.59：把原本挤在一行的网卡名/IP/IfIndex 拆成带标签的信息区，
+  // 长网卡名与地址各自独立截断，鼠标悬浮可看全文。
+  const ifaceVal = h('div', { class: 'info-v' })
+  const ipVal = h('div', { class: 'info-v' })
+  const indexVal = h('div', { class: 'info-v' })
+  const infoRow = (key: string, value: HTMLElement): HTMLElement[] => [
+    h('div', { class: 'info-k' }, key),
+    value,
+  ]
+  const info = h('div', { class: 'card-info' }, ...infoRow('网卡', ifaceVal), ...infoRow('IPv4', ipVal), ...infoRow('接口', indexVal))
 
   const el = h(
     'div',
     { class: 'card' },
-    h('div', { class: 'card-head' }, dot, name, kind),
-    idLine,
+    h('div', { class: 'card-head' }, dot, name, state, kind),
+    info,
     h(
       'div',
-      { class: 'card-row' },
-      h('div', null, h('div', { class: 'card-k' }, '当前速率'), speedVal),
-      h('div', { style: { textAlign: 'right' } }, h('div', { class: 'card-k' }, '延迟'), latVal),
+      { class: 'card-metrics' },
+      h('div', { class: 'metric' }, h('div', { class: 'card-k' }, '当前速率'), speedVal),
+      h('div', { class: 'metric' }, h('div', { class: 'card-k' }, '延迟'), latVal),
     ),
-    h('div', { class: 'card-stat', style: { background: color } }),
   )
 
   function update(v: Link): void {
     const c = linkColor(v.id)
     dot.style.background = c
-    ;(el.querySelector('.card-stat') as HTMLElement).style.background = c
-    // v4.58：保留 jumpable（第 80 行 asJump 绑定点击，update 重设 class 时不能抹掉）。
+    // v4.58：保留 jumpable（asJump 绑定点击，update 重设 class 时不能抹掉）。
     el.className = `card jumpable ${v.id === 'other' ? '' : v.id}`
     name.textContent = v.name
     kind.textContent = v.kind
-    idLine.textContent = `${v.description || '—'} · ${v.ipv4 ?? '无地址'} · IfIndex ${v.ifIndex}`
+    const online = v.enabled && v.up
+    state.textContent = online ? '在线' : v.up ? '已禁用' : '离线'
+    state.className = `card-state ${online ? 'on' : 'off'}`
+
+    ifaceVal.textContent = v.description || v.name || '—'
+    ifaceVal.title = ifaceVal.textContent
+    ipVal.textContent = v.ipv4 ?? '未获取地址'
+    ipVal.title = ipVal.textContent
+    indexVal.textContent = v.ifIndex > 0 ? `IfIndex ${v.ifIndex}` : '—'
+    indexVal.title = v.guid ? `GUID ${v.guid}` : '无接口 GUID'
+
     const { v: sv, u: su } = splitSpeed(v.speed)
     replace(speedVal, sv, h('small', null, su))
     replace(latVal, v.latencyMs == null ? '—' : String(v.latencyMs), h('small', null, v.latencyMs == null ? '' : 'ms'))
@@ -75,7 +94,7 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
     latVal.title = v.latencyMs == null
       ? '当前数据面不做主动延迟探测，"—" 表示无实测数据，并非加载失败'
       : '来自客户端实测的 RTT'
-    el.style.opacity = v.enabled && v.up ? '1' : '0.55'
+    el.style.opacity = online ? '1' : '0.62'
   }
 
   asJump(el, 'p4', '打开「链路详情」查看出口绑定与接口明细')
@@ -156,7 +175,7 @@ export function createOverview(): View {
   const speedEl = h('div', { class: 'hero-speed' }, '0.0')
   const unitEl = h('div', { class: 'hero-unit' }, 'MB/s')
   const subEl = h('div', { class: 'hero-sub' })
-  const badge = h('div', { class: 'gain-badge' })
+  const badge = h('div', { class: 'gain-badge idle' }, '链路聚合待启用')
 
   const tasksWrap = h('div', { class: 'tasks' })
   const taskMeta = h('div', { class: 'meta' })
@@ -216,14 +235,14 @@ export function createOverview(): View {
         h(
           'div',
           null,
-          h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '活跃任务'), taskMeta),
-          tasksWrap,
+          h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '链路状态'), linkMeta),
+          cardsRow,
         ),
         h(
           'div',
           null,
-          h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '链路状态'), linkMeta),
-          cardsRow,
+          h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '活跃任务'), taskMeta),
+          tasksWrap,
         ),
       ),
     ),
@@ -245,10 +264,16 @@ export function createOverview(): View {
       h('b', null, fmtSpeed(s.peakSpeed)),
     )
 
+    // v4.59：原增益徽章按瞬时速率显隐，链路冷却时会反复跳变造成闪烁。
+    // 改为常驻、只表达聚合状态；数值增益保留在 title 中供需要时查看。
     const best = active.reduce((m, l) => Math.max(m, l.speed), 0)
     const gain = best > 0 ? s.totalSpeed / best : 0
-    badge.hidden = gain <= 1.05
-    badge.textContent = `${gain.toFixed(1)}× 单链路最优`
+    const on = active.length >= 2
+    badge.className = `gain-badge ${on ? 'on' : 'idle'}`
+    badge.textContent = on ? 'SWRR 自适应聚合' : '链路聚合待启用'
+    badge.title = on
+      ? `${active.length} 条链路参与聚合 · 当前增益 ${gain.toFixed(1)}× 单链路最优`
+      : '启用至少两条可用链路后自动进入 SWRR 聚合'
 
     // 任务
     // 应用卡只在真正运行时进入"活跃任务"列表，否则总览会被未启动的

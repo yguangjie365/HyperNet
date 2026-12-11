@@ -147,22 +147,27 @@
   opacity: 0.45;
 }
 
-/* Hero 增益徽章：仅在聚合增益 > 1.05 时显示 */
+/* Hero 聚合状态徽章：v4.59 常驻，避免按瞬时增益显隐造成视觉闪烁。 */
 .gain-badge {
   display: inline-block;
+  min-height: 22px;
   margin-top: 10px;
   padding: 4px 9px;
   border-radius: var(--radius-md);
-  background: var(--warn-bg);
-  border: 1px solid var(--warn-border);
-  color: var(--warn-text);
   font-family: var(--font-mono);
   font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
   font-weight: var(--fw-medium);
   letter-spacing: 0.06em;
 }
-.gain-badge[hidden] {
-  display: none;
+.gain-badge.on {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+.gain-badge.idle {
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-card);
+  color: var(--text-tertiary);
 }
 
 /* ---------- 卡片 ---------- */
@@ -170,7 +175,7 @@
   border: 1px solid var(--border-card);
   border-radius: var(--radius-card);
   background: var(--bg-secondary);
-  padding: 14px 16px 20px;
+  padding: 14px 16px 15px;
   position: relative;
 }
 /* v4.58 UX：语义色从整块底色收敛为左侧色条 + 状态点，
@@ -193,8 +198,22 @@
   font-size: calc(12.5px * var(--ui-font-scale));
   font-weight: var(--fw-semibold);
 }
-.card-kind {
+.card-state {
   margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card);
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
+  font-weight: var(--fw-medium);
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+.card-state.on {
+  border-color: var(--success);
+  background: var(--bg-tertiary);
+  color: var(--success);
+}
+.card-kind {
   font-family: var(--font-mono);
   font-size: max(10.5px, calc(8.5px * var(--ui-font-scale)));
   font-weight: var(--fw-medium);
@@ -236,18 +255,46 @@
   fill: none;
 }
 
-.card-id {
+/* v4.59：网卡名称 / IP / IfIndex 改为标签-值网格，独立列宽与截断。 */
+.card-info {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+  margin: 12px 0 13px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-tertiary);
+}
+.info-k {
+  font-family: var(--font-mono);
+  font-size: max(10.5px, calc(9px * var(--ui-font-scale)));
+  letter-spacing: 0.08em;
+  color: var(--text-tertiary);
+}
+.info-v {
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
-  color: var(--text-tertiary);
-  margin: 9px 0 12px;
-  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-
-.card-row {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
+.card-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.metric {
+  min-width: 0;
+}
+.metric + .metric {
+  border-left: 1px solid var(--border-subtle);
+  padding-left: 14px;
 }
 .card-k {
   font-family: var(--font-mono);
@@ -270,21 +317,6 @@
   color: var(--text-secondary);
   margin-left: 3px;
   letter-spacing: 0;
-}
-
-.card-stat {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  position: absolute;
-  right: 14px;
-  bottom: 14px;
-}
-.card.a .card-stat {
-  background: var(--link-a);
-}
-.card.b .card-stat {
-  background: var(--link-b);
 }
 
 .card-grid {
