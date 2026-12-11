@@ -137,6 +137,10 @@ export interface Snapshot {
   todayBytes: number
   savedSeconds: number
   completedTasks: number
+  /** Core download.list 因帧预算被裁剪/摘要化，UI 需提示仅保留最近任务 */
+  downloadsTruncated: boolean
+  /** 链路勾选下发 Core 失败的真实原因；开关已回滚，非空时必须显示 */
+  linkApplyError: string | null
   /** 今日应用加速流量 */
   todayAppBytes: number
   appConnections: number

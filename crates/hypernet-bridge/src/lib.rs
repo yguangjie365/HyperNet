@@ -212,6 +212,45 @@ fn downloads_dir() -> Option<String> {
     None
 }
 
+/// v4.56 R-06：把扩展传入的（可能含相对目录的）文件名收敛为下载目录下的安全基名，
+/// 与 Core 引擎 `sanitize_filename` 同语义；查询绝不越出下载目录。
+fn check_basename(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    base.chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+/// 只读查询接管文件是否已落盘，返回 (存在且非空, Unix 毫秒修改时间)。
+fn file_status_for(filename: &str) -> (bool, Option<u64>) {
+    let base = check_basename(filename);
+    if base.is_empty() || base == "." || base == ".." {
+        return (false, None);
+    }
+    let Some(dir) = downloads_dir() else {
+        return (false, None);
+    };
+    let path = std::path::PathBuf::from(dir).join(&base);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return (false, None);
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return (false, None);
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    (true, modified)
+}
+
 #[cfg(windows)]
 fn known_folder_downloads() -> Option<String> {
     #[repr(C)]
@@ -345,6 +384,19 @@ pub fn route<C: CoreClient>(client: &mut C, incoming: &Value) -> Value {
     else {
         return rejection(native_messages::REJECTED, "missing_type", "message type is required");
     };
+
+    // v4.56 R-06：Core 重启会丢失内存任务表，扩展查询失败有可能是"任务已完成但
+    // 表没了"。checkFile 是 Bridge 本地只读查询，不映射 Core RPC、不要求认证帧，
+    // 让扩展在回退前先确认文件是否已落盘，避免对已完成文件再下一次浏览器副本。
+    if msg_type == native_messages::CHECK_FILE {
+        let filename = incoming.get("filename").and_then(Value::as_str).unwrap_or("");
+        let (exists, modified_ms) = file_status_for(filename);
+        return serde_json::json!({
+            "type": native_messages::FILE_STATUS,
+            "exists": exists,
+            "modifiedMs": modified_ms,
+        });
+    }
 
     let Some(method) = native_to_rpc(msg_type) else {
         return rejection(native_messages::REJECTED, "unknown_type", msg_type);
@@ -681,6 +733,24 @@ mod tests {
         );
         assert_eq!(reply["type"], "failed");
         assert_eq!(reply["code"], "task_not_found");
+    }
+
+    #[test]
+    fn r06_check_basename_stays_inside_downloads_dir() {
+        // R-06：扩展传入的相对路径不得越出下载目录，且非法字符与 Core 同语义。
+        assert_eq!(check_basename("setup.exe"), "setup.exe");
+        assert_eq!(check_basename("sub\\dir\\setup.exe"), "setup.exe");
+        assert_eq!(check_basename("C:\\foo\\bar:baz?.exe"), "bar_baz_.exe");
+        assert_eq!(check_basename(".."), "", "父目录没有文件基名，必须被拒绝");
+
+        let mut client = MockCoreClient::ok(serde_json::json!({}));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "checkFile", "filename": "definitely-not-exists-hypernet.bin"}),
+        );
+        assert_eq!(reply["type"], "fileStatus");
+        assert_eq!(reply["exists"], false);
+        assert!(client.last_method.is_none(), "checkFile 不得调用 Core RPC");
     }
 
     #[test]

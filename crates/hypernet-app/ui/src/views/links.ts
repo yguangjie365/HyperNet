@@ -72,7 +72,8 @@ function bigCard(id: Link['id']) {
     )
     const tb = fmtBytes(l.totalBytes).split(' ')
     replace(kv.total, tb[0], h('small', null, tb[1]))
-    kv.weight.replaceChildren(document.createTextNode(l.enabled ? `${l.weight}×` : '—'))
+    // v4.56 R-05：权重由 Core 自动调度，本地 l.weight 未生效，不能展示为已生效值。
+    kv.weight.replaceChildren(document.createTextNode(l.enabled ? '自动' : '—'))
 
     if (!l.up) bind.textContent = '未连接 · 插入网线后自动启用'
     else if (!l.enabled) bind.textContent = '已在设置中停用'
@@ -164,7 +165,7 @@ export function createLinks(): View {
 
     const active = s.links.filter((l) => l.enabled && l.up)
     cards.style.gridTemplateColumns = `repeat(${Math.min(3, Math.max(1, s.links.length))}, 1fr)`
-    cardMeta.textContent = `${s.links.length} 张网卡 · ${active.length} 张已启用 · 权重 ${active.map((l) => `${l.weight}×`).join(' : ') || '—'}`
+    cardMeta.textContent = `${s.links.length} 张网卡 · ${active.length} 张已启用 · 自动权重（SWRR）`
 
     // 速率分布
     const sum = active.reduce((a, b) => a + b.speed, 0) || 1

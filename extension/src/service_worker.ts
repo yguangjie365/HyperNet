@@ -266,6 +266,26 @@ async function disarmTaskWatch(): Promise<void> {
   await chrome.alarms.clear(TASK_WATCH_ALARM);
 }
 
+/**
+ * v4.56 R-06：Core 重启会丢失内存任务表，queryStatus 的 task_not_found 会被
+ * Bridge 映射成 failed。若任务其实在重启前已完成，直接回退会对已落盘文件
+ * 再发起一次浏览器下载（uniquify 成副本）。回退前用 Bridge 只读查询文件
+ * 状态，并用 startedAt 限定时间窗，避免命中无关的旧同名文件。
+ */
+async function alreadyLanded(filename: string, startedAt?: string): Promise<boolean> {
+  if (!filename) return false;
+  try {
+    const reply = await sendToBridge({ type: Msg.CheckFile, filename });
+    if (reply.type !== Msg.FileStatus || reply["exists"] !== true) return false;
+    const modifiedMs = Number(reply["modifiedMs"] ?? 0);
+    const since = startedAt ? Date.parse(startedAt) - 60_000 : 0;
+    return Number.isFinite(modifiedMs) && modifiedMs >= since;
+  } catch (error) {
+    await diag("WATCH", `落盘检查暂不可用，按原逻辑回退：${String(error)}`);
+    return false;
+  }
+}
+
 async function watchTick(): Promise<void> {
   const values = await chrome.storage.local.get(["activeTask"]);
   const task = values["activeTask"] as
@@ -286,6 +306,11 @@ async function watchTick(): Promise<void> {
       await diag("WATCH", `task=${task.taskId} 失败，回退浏览器：${reply.reason ?? "?"}`);
       await chrome.storage.local.remove(["activeTask"]);
       await disarmTaskWatch();
+      // R-06：Core 重启后任务表丢失会伪装成失败；先确认文件没落盘再回退。
+      if (await alreadyLanded(task.filename, task.startedAt)) {
+        await diag("WATCH", `task=${task.taskId} 失败响应但文件已落盘（Core 重启），跳过回退避免重复下载`);
+        return;
+      }
       const stub = { id: -1, url: task.url, finalUrl: task.url, filename: task.filename } as
         chrome.downloads.DownloadItem;
       await fallbackToBrowser(stub, task.url, task.filename, String(reply.reason ?? "任务失败"));

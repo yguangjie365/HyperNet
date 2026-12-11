@@ -51,6 +51,14 @@ export function createDownloads(): View {
   // 浏览器原生通道（文件不丢）。这里给出常驻提示，避免用户以为"程序没反应"。
   const egressNotice = h('div', { class: 'notice-err', role: 'alert' })
   egressNotice.style.display = 'none'
+  // v4.56 R-04：Core 的任务列表按 64 KiB 帧预算裁剪/摘要化后必须显式提示，
+  // 否则用户会以为只下载过当前显示的几个文件。
+  const truncatedNotice = h(
+    'div',
+    { class: 'notice-warn', role: 'status' },
+    '任务列表超过单次传输上限，仅显示最近任务（超长诊断信息已省略）。',
+  )
+  truncatedNotice.style.display = 'none'
 
   const footHint = h('div', { class: 'hint' })
   const pauseBtn = h(
@@ -156,6 +164,7 @@ export function createDownloads(): View {
     'section',
     { class: 'view', id: 'p2' },
     h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed)),
+    truncatedNotice,
     egressNotice,
     scroll,
     footbar,
@@ -183,6 +192,7 @@ export function createDownloads(): View {
     } else {
       egressNotice.style.display = 'none'
     }
+    truncatedNotice.style.display = s.downloadsTruncated ? '' : 'none'
     // 有进行中任务时优先展示；否则展示最近完成的任务，供用户回看聚合统计。
     // 旧实现用 status !== 'complete' 过滤，任务一完成就显示空状态，无法查看
     // 每出口字节/分块/链路贡献等聚合证据。

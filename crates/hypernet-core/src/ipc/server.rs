@@ -11,6 +11,31 @@ use crate::ipc::pipe::{self, PipeInstance};
 use crate::{logging, process};
 use crate::state::CoreState;
 
+/// v4.56 R-04：单条任务仍超 64 KiB 帧预算时降级为摘要字段。
+/// 保留 UI 统计与链路归属必需字段（task_id/state/进度/出口贡献/分块），
+/// 剥离可能超长的 URL 与诊断文本；`severe` 再去掉 path/error。
+fn compact_download_status(st: &mut proto::DownloadStatusResult, severe: bool) {
+    st.url.clear();
+    if severe {
+        st.error = None;
+        st.path = None;
+    } else {
+        if let Some(e) = st.error.as_mut() {
+            if e.chars().count() > 160 {
+                *e = e.chars().take(160).collect();
+            }
+        }
+        if let Some(p) = st.path.as_mut() {
+            if p.chars().count() > 260 {
+                *p = p.chars().take(260).collect();
+            }
+        }
+    }
+    if st.filename.chars().count() > 255 {
+        st.filename = st.filename.chars().take(255).collect();
+    }
+}
+
 /// 接受连接的主循环。每连上一个客户端就新建一个实例继续等待。
 pub fn accept_loop(state: Arc<CoreState>, path: &str) {
     // N-02：服务模式按安装用户 SID 收紧 DACL；升级场景缺 install.sid 时
@@ -1276,7 +1301,27 @@ fn dispatch(
                 })
                 .unwrap_or_default();
                 let bytes = serde_json::to_string(&json).map(|s| s.len()).unwrap_or(0);
-                if bytes <= budget || tasks.len() <= 1 {
+                if bytes <= budget {
+                    break;
+                }
+                if tasks.len() <= 1 {
+                    // R-04：裁剪到一条仍超预算（极端长 URL/诊断文本）时不能
+                    // 直接 write_line——那会再次断连。降级摘要字段后再发。
+                    if let Some(first) = tasks.first_mut() {
+                        compact_download_status(first, false);
+                    }
+                    let still = serde_json::to_string(&proto::DownloadListResult {
+                        tasks: tasks.clone(),
+                        truncated: true,
+                    })
+                    .map(|s| s.len())
+                    .unwrap_or(usize::MAX);
+                    if still > budget {
+                        if let Some(first) = tasks.first_mut() {
+                            compact_download_status(first, true);
+                        }
+                    }
+                    truncated = true;
                     break;
                 }
                 // 去掉最早的一条（list() 按启动顺序返回，末尾为最新）。
@@ -1391,6 +1436,39 @@ fn validate_tun_ip(ip: std::net::Ipv4Addr, tun_name: &str) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r04_compact_download_status_keeps_attribution_drops_long_text() {
+        // v4.56 R-04：单条任务超帧预算时降级摘要，统计/归属字段必须保留。
+        let mut st = proto::DownloadStatusResult {
+            task_id: "dl-1".into(),
+            state: proto::DownloadState::Running,
+            downloaded: 1024,
+            total: Some(4096),
+            speed_bps: 512,
+            path: Some("D:\\".to_string() + &"p".repeat(400)),
+            error: Some("e".repeat(400)),
+            filename: "a".repeat(300) + ".bin",
+            url: "http://example/".to_string() + &"x".repeat(100_000),
+            egress: vec!["192.168.1.2".into()],
+            per_egress_bytes: vec![("192.168.1.2".into(), 1024)],
+            chunks_total: 8,
+            chunks_done: 2,
+        };
+        compact_download_status(&mut st, false);
+        assert!(st.url.is_empty(), "URL 必须剥离");
+        assert_eq!(st.error.as_ref().unwrap().chars().count(), 160);
+        assert_eq!(st.path.as_ref().unwrap().chars().count(), 260);
+        assert_eq!(st.downloaded, 1024);
+        assert_eq!(st.per_egress_bytes, vec![("192.168.1.2".to_string(), 1024)]);
+        assert_eq!(st.chunks_done, 2);
+        compact_download_status(&mut st, true);
+        assert!(st.error.is_none() && st.path.is_none(), "严重降级应去掉诊断文本");
+        assert_eq!(st.filename.chars().count(), 255);
+        assert_eq!(st.egress.len(), 1, "归属字段不能被裁掉");
+        let json = serde_json::to_string(&st).expect("摘要应可序列化");
+        assert!(json.len() < 1024, "摘要应远小于帧预算，实际 {}", json.len());
+    }
 
     #[test]
     fn subnet_matching_is_prefix_aware() {

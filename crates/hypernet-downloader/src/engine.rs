@@ -149,6 +149,16 @@ fn window_speed_bps(prev_bytes: u64, cur_bytes: u64, dt_secs: f64) -> u64 {
     ((cur_bytes - prev_bytes) as f64 / dt_secs) as u64
 }
 
+/// v4.56 R-07：把速率窗口基准重置到"当前已落盘字节"。
+/// 续传任务在 run_download 中一次性把已恢复字节写入 `downloaded`，若仍以 0
+/// 为基准，首个 ≥500ms 窗口会把历史字节当成瞬时新增，速率虚高一次。
+/// 降级单流/重试把下载计数清零时也必须重置，否则同理产生假尖峰。
+fn reset_speed_sample(sample: &Arc<std::sync::Mutex<(Instant, u64, u64)>>, bytes: u64) {
+    if let Ok(mut guard) = sample.lock() {
+        *guard = (Instant::now(), bytes, 0);
+    }
+}
+
 impl DownloadTask {
     pub fn status(&self) -> TaskStatus {
         let state = *self.state.lock().expect("state lock");
@@ -221,22 +231,49 @@ const MAX_TRACKED_TASKS: usize = 100;
 /// 幂等表上限（N-23）：按启动时间淘汰最旧项。
 const MAX_IDEMPOTENCY_ENTRIES: usize = 200;
 
-/// M-08：在"目标路径→任务"表中查找仍活跃（非终态）的任务。
-/// 抽成纯函数便于无时序依赖地单测同名并发语义。
-fn active_task_for_target(
+/// M-08 / v4.56 R-01：目标占用判定（纯函数，便于无时序依赖地单测）。
+///
+/// - 终态任务不占用目标，同名新任务可以创建；
+/// - 同 URL 的活跃任务可复用（SW 重启丢失 requestId 后继续同一下载）；
+/// - 同名但不同 URL 视为冲突：两个任务会交替写同一 `.part`/`.meta`，
+///   必须拒绝新任务（由 Core/Bridge 回退浏览器，浏览器会 uniquify 文件名）。
+enum TargetClaim {
+    Free,
+    Reuse(Arc<DownloadTask>),
+    Conflict,
+}
+
+fn classify_target(
     by_target: &std::collections::HashMap<String, Arc<DownloadTask>>,
     key: &str,
-) -> Option<Arc<DownloadTask>> {
-    by_target.get(key).and_then(|t| {
-        if matches!(
-            t.status().state,
-            TaskState::Completed | TaskState::Failed | TaskState::Canceled
-        ) {
-            None
-        } else {
-            Some(Arc::clone(t))
+    url: &str,
+) -> TargetClaim {
+    match by_target.get(key) {
+        None => TargetClaim::Free,
+        Some(t) => {
+            let terminal = matches!(
+                t.status().state,
+                TaskState::Completed | TaskState::Failed | TaskState::Canceled
+            );
+            if terminal {
+                TargetClaim::Free
+            } else if t.url == url {
+                TargetClaim::Reuse(Arc::clone(t))
+            } else {
+                TargetClaim::Conflict
+            }
         }
-    })
+    }
+}
+
+/// 目标比较键。Windows 路径大小写不敏感，统一小写避免 `D:\DL` 与 `d:\dl`
+/// 被当成两个目标而并发写同一个文件；实际落盘路径仍用原始大小写。
+fn target_key_for(request: &DownloadRequest) -> String {
+    format!(
+        "{}|{}",
+        request.target_dir.to_string_lossy().to_lowercase(),
+        sanitize_filename(&request.filename).to_lowercase()
+    )
 }
 
 /// 任务管理器：Core 持有其 Arc，通过 RPC 创建/查询/取消任务。
@@ -283,20 +320,11 @@ impl DownloadManager {
                 return Ok(existing);
             }
         }
-        // M-08：同名文件（同一目录 + 同一安全文件名）不得并发下载——即使
-        // request_id 不同（SW 重启后丢失内存态会生成新 ID）。复用现有活跃
-        // 任务，避免两个任务的多组 curl 交替写同一 .part/.meta 造成损坏。
-        let target_key = format!(
-            "{}|{}",
-            request.target_dir.to_string_lossy(),
-            sanitize_filename(&request.filename)
-        );
-        {
-            let by_target = self.by_target.lock().expect("by_target lock");
-            if let Some(existing) = active_task_for_target(&by_target, &target_key) {
-                return Ok(existing);
-            }
-        }
+        let target_key = target_key_for(&request);
+        // 先构造任务（纯本地分配，无外部副作用），再在**同一把锁持有期**内
+        // 完成"检查 + 登记"。原实现先加锁检查再解锁、构造后重新加锁插入，
+        // 两个近乎同时到达的同名 takeOver 可双双通过检查，各自 spawn 后
+        // 交替写同一 .part/.meta；现在单临界区彻底关闭 check-then-insert 窗口。
         let id = format!("dl-{}", self.next_id.fetch_add(1, Ordering::AcqRel));
         let state = Arc::new(std::sync::Mutex::new(TaskState::Pending));
         let downloaded = Arc::new(AtomicU64::new(0));
@@ -331,15 +359,26 @@ impl DownloadManager {
             chunks_total: Arc::clone(&chunks_total),
             speed_sample: Arc::new(std::sync::Mutex::new((Instant::now(), 0, 0))),
         });
-
-        // M-08：登记"目标路径 → 任务"，供同名并发检测复用。
+        {
+            let mut by_target = self.by_target.lock().expect("by_target lock");
+            match classify_target(&by_target, &target_key, &request.url) {
+                TargetClaim::Reuse(existing) => return Ok(existing),
+                // R-01：同名不同 URL 不能再复用，否则第二个浏览器副本被取消
+                // 却拿到第一个任务的 taskId，文件内容和请求不符。直接拒绝，
+                // Core/Bridge 回退浏览器原生下载（浏览器自动 uniquify 文件名）。
+                TargetClaim::Conflict => {
+                    return Err(anyhow::anyhow!(
+                        "目标文件正由另一个下载任务占用（同名不同源）：{}",
+                        request.filename
+                    ));
+                }
+                TargetClaim::Free => {}
+            }
+            by_target.insert(target_key.clone(), Arc::clone(&task));
+        }
         // 传 Arc 克隆进后台线程，终态时按 key 移除（仅当仍指向自己）。
         let by_target_for_thread = Arc::clone(&self.by_target);
         let target_key_for_thread = target_key.clone();
-        self.by_target
-            .lock()
-            .expect("by_target lock")
-            .insert(target_key, Arc::clone(&task));
 
         // 后台线程执行真实下载；状态通过 Arc 共享给查询方。
         let task_for_thread = Arc::clone(&task);
@@ -357,6 +396,7 @@ impl DownloadManager {
                 &progress,
                 &chunks_total,
                 &egress,
+                &task_for_thread.speed_sample,
             );
             match result {
                 Ok(final_path) => {
@@ -502,6 +542,7 @@ fn run_download(
     progress: &Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
     chunks_total_out: &Arc<std::sync::Mutex<usize>>,
     egress_out: &Arc<std::sync::Mutex<Vec<String>>>,
+    speed_sample: &Arc<std::sync::Mutex<(Instant, u64, u64)>>,
 ) -> anyhow::Result<PathBuf> {
     // 1) 探测（GET Range 优先，HEAD 兜底），得到最终 URL 与元信息。
     //    Cookie 按「原始 URL → 最终 URL」两次过滤，重定向不泄漏登录态。
@@ -632,6 +673,8 @@ fn run_download(
             _ => 0,
         }).sum();
         downloaded.store(resumed, Ordering::Release);
+        // R-07：基准同步到恢复字节，避免首窗口把历史进度当成瞬时速率。
+        reset_speed_sample(speed_sample, resumed);
     }
 
     // 恢复意图先落盘，发布成功后清除；崩溃/取消时留下线索供续传判定。
@@ -673,6 +716,7 @@ fn run_download(
                 // 重下使用当前 validator（本次探测的 ETag），不再带 If-Range，
                 // 避免无限循环；若再次变更则走常规块失败降级单流。
                 downloaded.store(0, Ordering::Release);
+                reset_speed_sample(speed_sample, 0);
                 *progress.lock().expect("progress lock") = BTreeMap::new();
                 if let Err(e) = file.set_len(0).and_then(|_| file.set_len(total)) {
                     return Err(anyhow::anyhow!("校验器变更后重置文件失败: {e}"));
@@ -700,6 +744,7 @@ fn run_download(
                 // 服务器对 Range 限速/封禁（如 voidtools 实测 14KB/s）：
                 // 如实降级单流，重置下载计数与文件偏移后重写。
                 downloaded.store(0, Ordering::Release);
+                reset_speed_sample(speed_sample, 0);
                 if let Err(e) = file.set_len(0).and_then(|_| file.set_len(total)) {
                     return Err(anyhow::anyhow!("降级单流时重置文件失败: {e}"));
                 }
@@ -720,6 +765,7 @@ fn run_download(
         file.seek(SeekFrom::Start(0))
             .map_err(|e| anyhow::anyhow!("降级单流 seek 失败: {e}"))?;
         downloaded.store(0, Ordering::Release);
+        reset_speed_sample(speed_sample, 0);
         // 分块计划的进度表在降级时已经作废；单流只有一个"块"，如实收敛块数，
         // 并把每出口贡献从零开始记录（旧实现完全不写，UI 下载页来源为空）。
         *chunks_total_out.lock().expect("chunks_total lock") = 1;
@@ -775,6 +821,7 @@ fn run_download(
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| anyhow::anyhow!("单流重试前 seek 失败: {e}"))?;
             downloaded.store(0, Ordering::Release);
+            reset_speed_sample(speed_sample, 0);
             match http::download_whole_ctx(
                 &head.final_url,
                 &file,
@@ -1648,11 +1695,11 @@ mod tests {
     }
 
     #[test]
-    fn m08_active_task_for_target_filters_terminal() {
-        // M-08：纯函数语义——同名目标的活跃任务被复用，终态任务不算占用。
-        // 用纯函数直接构造状态，避免真实下载线程的时序不确定性。
+    fn m08_classify_target_claims_url_and_terminal() {
+        // M-08 / R-01：纯函数语义——同 URL 活跃任务复用，终态不占用，
+        // 同名不同 URL 判冲突（不能让第二个请求复用错误任务）。
         use std::collections::HashMap;
-        let mk = |state: TaskState| {
+        let mk = |state: TaskState, url: &str| {
             Arc::new(DownloadTask {
                 id: "dl-x".into(),
                 state: Arc::new(std::sync::Mutex::new(state)),
@@ -1663,7 +1710,7 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(false)),
                 started: std::time::Instant::now(),
                 filename: "same.bin".into(),
-                url: "http://example/x".into(),
+                url: url.into(),
                 egress: Arc::new(std::sync::Mutex::new(Vec::new())),
                 progress: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 chunks_total: Arc::new(std::sync::Mutex::new(0)),
@@ -1671,16 +1718,38 @@ mod tests {
             })
         };
         let mut map: HashMap<String, Arc<DownloadTask>> = HashMap::new();
-        let pending = mk(TaskState::Pending);
+        let pending = mk(TaskState::Pending, "http://example/x");
         map.insert("dir|same.bin".into(), Arc::clone(&pending));
-        assert!(Arc::ptr_eq(
-            &active_task_for_target(&map, "dir|same.bin").expect("活跃任务应被复用"),
-            &pending
+        match classify_target(&map, "dir|same.bin", "http://example/x") {
+            TargetClaim::Reuse(t) => assert!(Arc::ptr_eq(&t, &pending)),
+            _ => panic!("同 URL 活跃任务应被复用"),
+        }
+        // 同名不同源：冲突，禁止复用（R-01）。
+        assert!(matches!(
+            classify_target(&map, "dir|same.bin", "http://other/y"),
+            TargetClaim::Conflict
         ));
-        assert!(active_task_for_target(&map, "dir|other.bin").is_none());
+        assert!(matches!(
+            classify_target(&map, "dir|other.bin", "http://example/x"),
+            TargetClaim::Free
+        ));
         // 终态任务不占用目标，同名新任务可以创建。
-        map.insert("dir|same.bin".into(), mk(TaskState::Completed));
-        assert!(active_task_for_target(&map, "dir|same.bin").is_none());
+        map.insert("dir|same.bin".into(), mk(TaskState::Completed, "http://example/x"));
+        assert!(matches!(
+            classify_target(&map, "dir|same.bin", "http://example/x"),
+            TargetClaim::Free
+        ));
+    }
+
+    #[test]
+    fn r07_reset_speed_sample_uses_resumed_bytes_as_baseline() {
+        // R-07：续传后基准应为恢复字节，首窗口不会把历史字节算作新增。
+        let sample = Arc::new(std::sync::Mutex::new((Instant::now(), 0u64, 0u64)));
+        reset_speed_sample(&sample, 42_000_000);
+        let (_, last_bytes, cached) = *sample.lock().expect("speed sample lock");
+        assert_eq!(last_bytes, 42_000_000);
+        assert_eq!(cached, 0);
+        assert_eq!(window_speed_bps(last_bytes, last_bytes, 1.0), 0);
     }
 
     #[test]

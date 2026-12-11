@@ -35,6 +35,9 @@ pub struct CoreProbe {
     /// 真实接管任务列表（download.list），UI 任务卡数据源。
     #[serde(default)]
     pub downloads: Vec<proto::DownloadStatusResult>,
+    /// download.list 因 64 KiB 帧预算被裁剪/摘要化时为 true，UI 需如实提示。
+    #[serde(default)]
+    pub downloads_truncated: bool,
     /// 进程级连接与经代理吞吐（app.stats），应用加速页数据源。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<proto::AppStatsResult>,
@@ -210,7 +213,7 @@ pub async fn core_probe() -> CoreProbe {
                 .ok();
                 // 下载任务是 UI 任务卡的唯一真实数据源；失败时给空列表，
                 // 由前端保留演示卡而非误判 Core 离线。
-                let downloads = fetch_downloads().unwrap_or_default();
+                let (downloads, downloads_truncated) = fetch_downloads().unwrap_or_default();
                 // 应用加速统计：失败时给 None，前端保留"未接入"而非显示 0。
                 let apps = run_with_timeout(FAST_TIMEOUT, || {
                     rpc_call(proto::methods::APP_STATS, serde_json::Value::Null)
@@ -223,6 +226,7 @@ pub async fn core_probe() -> CoreProbe {
                     tunnel,
                     proxy,
                     downloads,
+                    downloads_truncated,
                     apps,
                     error: None,
                 }
@@ -233,6 +237,7 @@ pub async fn core_probe() -> CoreProbe {
                 tunnel: None,
                 proxy: None,
                 downloads: Vec::new(),
+                downloads_truncated: false,
                 apps: None,
                 error: Some(format!("状态字段解析失败: {e}")),
             },
@@ -243,20 +248,22 @@ pub async fn core_probe() -> CoreProbe {
             tunnel: None,
             proxy: None,
             downloads: Vec::new(),
+            downloads_truncated: false,
             apps: None,
             error: Some(e),
         },
     }
 }
 
-/// 读取全部接管任务（download.list）。单独封装以便超时/解析失败时降级为空。
-fn fetch_downloads() -> Result<Vec<proto::DownloadStatusResult>, String> {
+/// 读取全部接管任务（download.list）及其裁剪标志。
+/// 单独封装以便超时/解析失败时降级为空列表。
+fn fetch_downloads() -> Result<(Vec<proto::DownloadStatusResult>, bool), String> {
     let v = run_with_timeout(FAST_TIMEOUT, || {
         rpc_call(proto::methods::DOWNLOAD_LIST, serde_json::Value::Null)
     })?;
     let list: proto::DownloadListResult =
         serde_json::from_value(v).map_err(|e| format!("download.list 解析失败: {e}"))?;
-    Ok(list.tasks)
+    Ok((list.tasks, list.truncated))
 }
 
 /// 启动数据面。

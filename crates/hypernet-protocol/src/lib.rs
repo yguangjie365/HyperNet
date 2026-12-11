@@ -128,6 +128,9 @@ pub mod native_messages {
     pub const QUERY_STATUS: &str = "queryStatus";
     /// 扩展 → Bridge：取消任务。
     pub const CANCEL: &str = "cancel";
+    /// v4.56 R-06：扩展 → Bridge，查询接管文件是否已落盘（Core 重启后任务表丢失时用）。
+    /// 这是 Bridge 本地只读查询，不映射为 Core RPC。
+    pub const CHECK_FILE: &str = "checkFile";
 
     /// Bridge → 扩展：`probeSize` 的成功响应。
     pub const SIZE: &str = "size";
@@ -141,6 +144,8 @@ pub mod native_messages {
     pub const COMPLETED: &str = "completed";
     /// Bridge → 扩展：任务失败。
     pub const FAILED: &str = "failed";
+    /// Bridge → 扩展：`checkFile` 的只读结果。
+    pub const FILE_STATUS: &str = "fileStatus";
 
     /// 消息类型字段名（所有 Native Messaging 帧统一使用）。
     pub const TYPE_FIELD: &str = "type";

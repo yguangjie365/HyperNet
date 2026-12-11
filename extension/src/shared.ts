@@ -14,6 +14,8 @@ export const Msg = {
   TakeOver: "takeOver",
   QueryStatus: "queryStatus",
   Cancel: "cancel",
+  // v4.56 R-06：Core 重启后查询文件是否已落盘（Bridge 本地只读）
+  CheckFile: "checkFile",
   // Bridge → 扩展
   Size: "size",
   Accepted: "accepted",
@@ -21,6 +23,7 @@ export const Msg = {
   Progress: "progress",
   Completed: "completed",
   Failed: "failed",
+  FileStatus: "fileStatus",
 } as const;
 
 /**

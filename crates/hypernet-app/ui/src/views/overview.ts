@@ -263,7 +263,9 @@ export function createOverview(): View {
     const shown = Math.min(s.links.length, 3)
     cardsRow.style.gridTemplateColumns = shown >= 3 ? 'repeat(3, 1fr)' : shown === 2 ? '1fr 1fr' : '1fr'
 
-    linkMeta.textContent = `${active.length} 已启用 · 权重 ${active.map((l) => `${l.weight}×`).join(' : ') || '—'}`
+    // v4.56 R-05：Core 使用容量探测的自动 SWRR 权重，本地保存的 l.weight 未下发，
+    // 不能再把它当生效值展示，与设置页「自动」口径保持一致。
+    linkMeta.textContent = `${active.length} 已启用 · 自动权重（SWRR）`
 
     // 统计
     const today = fmtBytes(s.todayBytes)

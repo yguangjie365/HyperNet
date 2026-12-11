@@ -120,6 +120,8 @@ export interface CoreStatusProbe {
     chunks_total: number
     chunks_done: number
   }[]
+  /** download.list 因 64 KiB 帧预算被裁剪/摘要化时为 true。 */
+  downloads_truncated?: boolean
   /**
    * 进程级连接与经代理吞吐（app.stats）。`proxied > 0` 才是真的被加速；
    * `connections > 0 && proxied === 0` 说明该进程在直连。
@@ -565,6 +567,8 @@ class MockSource implements DataSource {
       todayBytes: demo ? 12.4 * GB : 0,
       savedSeconds: demo ? 504 : 0,
       completedTasks: demo ? 6 : 0,
+      downloadsTruncated: false,
+      linkApplyError: null,
       todayAppBytes: demo ? 8.6 * GB : 0,
       appConnections: demo ? 36 : 0,
       rulesHit: demo ? 9 : 0,
@@ -711,12 +715,14 @@ class MockSource implements DataSource {
     // 不允许把所有链路都关掉：Core 没有出口时只能退回默认路由，
     // 那会让"禁用 LAN"变成"聚合整体失效"而非"只用 WLAN"。
     if (!on && this.enabledIfIndices().length <= 1 && l.enabled) return
+    // R-03：下发失败时回滚到点击前的开关状态，避免 UI 与 Core 出口池静默分歧。
+    const before = new Map<LinkId, boolean>(this.state.links.map((x) => [x.id, x.enabled]))
     l.enabled = on
     if (!on) l.speed = 0
     persistLinkPrefs(this.state.links)
     for (const fn of this.listeners) fn(this.state)
     // 真实客户端必须把选择下发 Core；旧实现只改 UI，禁用 LAN 后下载仍绑 LAN。
-    if (this.tauri) void this.applyLinkSelection()
+    if (this.tauri) void this.applyLinkSelection(before)
   }
 
   /**
@@ -738,16 +744,36 @@ class MockSource implements DataSource {
       .map((l) => l.ifIndex)
   }
 
-  /** 把当前启用链路子集应用到正在运行的 Core 数据面。 */
-  private async applyLinkSelection(): Promise<void> {
+  /**
+   * 把当前启用链路子集应用到 Core 数据面。
+   * R-03：失败不再只写控制台——回滚开关（若提供）并在设置页显示真实原因，
+   * 成功时清除上一次错误。热插拔导致链路集合变化后也会重放。
+   */
+  private async applyLinkSelection(rollback?: Map<LinkId, boolean>): Promise<void> {
+    const fail = (msg: string): void => {
+      if (rollback) {
+        for (const l of this.state.links) l.enabled = rollback.get(l.id) ?? l.enabled
+        persistLinkPrefs(this.state.links)
+      }
+      this.state.linkApplyError = msg
+      console.warn('[HyperNet] 链路选择下发失败:', msg)
+      for (const fn of this.listeners) fn(this.state)
+    }
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       const r = await invoke<{ ok: boolean; error?: string }>('set_link_indices', {
         ifIndices: this.enabledIfIndices(),
       })
-      if (r && r.ok === false && r.error) console.warn('[HyperNet] 链路选择下发失败:', r.error)
+      if (r && r.ok === false && r.error) {
+        fail(r.error)
+        return
+      }
+      if (this.state.linkApplyError !== null) {
+        this.state.linkApplyError = null
+        for (const fn of this.listeners) fn(this.state)
+      }
     } catch (e) {
-      console.warn('[HyperNet] 链路选择下发失败:', e)
+      fail(String(e))
     }
   }
 
@@ -828,6 +854,8 @@ class MockSource implements DataSource {
       }
       this.lastCoreUptime = uptime
     }
+    // R-04：Core 按帧预算裁剪任务时必须如实告诉用户，不能静默少显示。
+    this.state.downloadsTruncated = probe.downloads_truncated === true
     // 真实接管任务：用 download.list 替换演示下载卡。
     // 每出口字节贡献来自引擎分块进度，是聚合加速是否生效的直接证据。
     const realTasks = (probe.downloads ?? []).filter((t) => {
@@ -1019,6 +1047,9 @@ class MockSource implements DataSource {
           this.state.links = merged
           console.info('[HyperNet] 链路列表已刷新:', merged.map((l) => `${l.name}#${l.ifIndex}`).join(', '))
           for (const fn of this.listeners) fn(this.state)
+          // R-03：网卡热插拔会改变 IfIndex/IP，Core 出口池里的旧索引随之失效。
+          // 链路集合变化时重放一次用户勾选（5s 枚举节流本身即防抖）。
+          if (this.tauri) void this.applyLinkSelection()
         }
       }
     } catch (e) {

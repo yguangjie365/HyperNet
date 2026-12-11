@@ -57,6 +57,10 @@ function switchEl(on: boolean, onChange: (v: boolean) => void): HTMLElement {
 export function createSettings(): View {
   const linkRows = h('div', { class: 'panel-body' })
   const linkMeta = h('div', { class: 'meta' })
+  // v4.56 R-03：链路勾选下发 Core 失败时，回滚已完成但要让用户看到真实原因，
+  // 不再只在控制台 warn。与 TUN 错误提示共用 notice-err 样式。
+  const linkApplyNotice = h('div', { class: 'notice-err', role: 'alert' })
+  linkApplyNotice.style.display = 'none'
 
   // 接管阈值真实由浏览器扩展决定（extension/options.html），桌面端无法读取
   // 或改写扩展存储。这里只做只读展示，避免一个"拖了却不生效"的假滑块。
@@ -341,6 +345,7 @@ export function createSettings(): View {
       'div',
       { class: 'panel' },
       h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '链路管理'), linkMeta),
+      linkApplyNotice,
       linkRows,
     ),
     h(
@@ -520,6 +525,12 @@ export function createSettings(): View {
     entryHint.className = entry.active ? 'meta is-ok' : 'meta'
 
     linkMeta.textContent = `${s.links.length} 张网卡`
+    if (s.linkApplyError) {
+      linkApplyNotice.textContent = `链路选择下发失败，开关已回滚：${s.linkApplyError}`
+      linkApplyNotice.style.display = ''
+    } else {
+      linkApplyNotice.style.display = 'none'
+    }
     replace(
       linkRows,
       ...s.links.map((l) =>
