@@ -3,10 +3,30 @@
 import { h, icon, replace } from '../lib/dom'
 import { fmtBytes, fmtSpeed, progressPct, splitDuration, splitSpeed } from '../lib/format'
 import { linkColor } from '../lib/link'
+import { app, type ViewId } from '../lib/app'
 import type { Link, Snapshot, Task } from '../lib/types'
 import { createMergeDiagram } from '../components/mergeDiagram'
 import { createThroughputChart } from '../components/throughputChart'
 import type { View } from './types'
+
+/**
+ * v4.58 UX：把总览的"监控项"变成可跳转到对应操作页的入口，打通闭环。
+ * 用 role/tabindex + Enter/Space 保持键盘可达，title 说明去向。
+ */
+function asJump(el: HTMLElement, view: ViewId, tip: string): HTMLElement {
+  el.classList.add('jumpable')
+  el.setAttribute('role', 'button')
+  el.setAttribute('tabindex', '0')
+  el.title = tip
+  el.addEventListener('click', () => app.setView(view))
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      app.setView(view)
+    }
+  })
+  return el
+}
 
 const IC_DOWNLOAD = '<path d="M12 4v10"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/>'
 const IC_APP =
@@ -43,16 +63,22 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
     const c = linkColor(v.id)
     dot.style.background = c
     ;(el.querySelector('.card-stat') as HTMLElement).style.background = c
-    el.className = `card ${v.id === 'other' ? '' : v.id}`
+    // v4.58：保留 jumpable（第 80 行 asJump 绑定点击，update 重设 class 时不能抹掉）。
+    el.className = `card jumpable ${v.id === 'other' ? '' : v.id}`
     name.textContent = v.name
     kind.textContent = v.kind
     idLine.textContent = `${v.description || '—'} · ${v.ipv4 ?? '无地址'} · IfIndex ${v.ifIndex}`
     const { v: sv, u: su } = splitSpeed(v.speed)
     replace(speedVal, sv, h('small', null, su))
     replace(latVal, v.latencyMs == null ? '—' : String(v.latencyMs), h('small', null, v.latencyMs == null ? '' : 'ms'))
+    // v4.58 UX：与链路详情页一致，"—"要说明来源，避免误以为是加载失败。
+    latVal.title = v.latencyMs == null
+      ? '当前数据面不做主动延迟探测，"—" 表示无实测数据，并非加载失败'
+      : '来自客户端实测的 RTT'
     el.style.opacity = v.enabled && v.up ? '1' : '0.55'
   }
 
+  asJump(el, 'p4', '打开「链路详情」查看出口绑定与接口明细')
   update(l)
   return { el, update, id: l.id }
 }
@@ -97,7 +123,7 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
       h('div', null, h('div', { class: 'bar' }, h('i', { style: { width: `${ratio}%` } }))),
       h('div', { class: 'val' }, isDone || isError || t.status === 'paused' ? '—' : fmtSpeed(t.speed)),
     )
-    return row
+    return asJump(row, 'p2', '打开「下载接管」查看分块与链路贡献')
   }
 
   const row = h(
@@ -120,7 +146,7 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
       t.rules > 0 && t.speed <= 0 && tunnelRunning ? '—' : fmtSpeed(t.speed),
     ),
   )
-  return row
+  return asJump(row, 'p3', '打开「应用加速」查看该进程的策略与连接')
 }
 
 export function createOverview(): View {
@@ -140,7 +166,10 @@ export function createOverview(): View {
   const emptyLink = (id: 'a' | 'b' | 'c'): Link => ({ id, name: `链路 ${id.toUpperCase()}`, kind: 'NET', ifIndex: 0, guid: '', ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
   const cards = [linkCard(emptyLink('a')), linkCard(emptyLink('b')), linkCard(emptyLink('c'))]
   const cardsRow = h('div', { class: 'card-grid' }, ...cards.map((c) => c.el))
-  const linkMeta = h('div', { class: 'meta' })
+  const linkMeta = h('div', {
+    class: 'meta',
+    title: 'SWRR（Smooth Weighted Round-Robin）：Core 按各链路实时容量自动分配下载份额，无需手动设置权重。',
+  })
 
   const statVals = {
     today: h('div', { class: 'v' }),

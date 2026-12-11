@@ -173,13 +173,15 @@
   padding: 14px 16px 20px;
   position: relative;
 }
+/* v4.58 UX：语义色从整块底色收敛为左侧色条 + 状态点，
+   避免大面积彩底造成长时间盯屏疲劳，也保留双链路辨识度。 */
 .card.a {
-  background: var(--link-a-bg);
-  border-color: var(--link-a-border);
+  background: var(--bg-secondary);
+  border-left: 3px solid var(--link-a);
 }
 .card.b {
-  background: var(--link-b-bg);
-  border-color: var(--link-b-border);
+  background: var(--bg-secondary);
+  border-left: 3px solid var(--link-b);
 }
 
 .card-head {

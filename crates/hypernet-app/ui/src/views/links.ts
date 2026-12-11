@@ -13,7 +13,11 @@ function bigCard(id: Link['id']) {
   const name = h('div', { class: 'nm' }, '链路')
   const kind = h('div', { class: 'kind' }, 'NET')
   const big = h('div', { class: 'big' })
-  const sub = h('div', { class: 'sub' })
+  // v4.58 UX：IfIndex 是Windows 网络接口索引，普通用户无需理解，放进 title。
+  const sub = h('div', {
+    class: 'sub',
+    title: 'IfIndex 是 Windows 给每张网卡分配的内部编号，用于把下载流精确绑定到这块网卡。',
+  })
   const kv = {
     lat: h('div', { class: 'v' }),
     loss: h('div', { class: 'v' }),
@@ -63,6 +67,13 @@ function bigCard(id: Link['id']) {
         ? [document.createTextNode('—')]
         : [document.createTextNode(String(l.latencyMs)), h('small', null, 'ms')]),
     )
+    // v4.58 UX：真实客户端没有主动 RTT/丢包探测，"—"表示无实测数据，
+    // 不是加载失败或 Bug。把原因放进 title，正文保持简洁（术语渐进披露）。
+    const probeTip = l.latencyMs == null
+      ? '当前数据面不做主动延迟/丢包探测，"—" 表示无实测数据，并非加载失败'
+      : '来自客户端实测的 RTT / 丢包统计'
+    kv.lat.title = probeTip
+    kv.loss.title = probeTip
     // M-11：真实客户端无 RTT/丢包探测（latencyMs=null），不得把 lossPct=0
     // 冒充"实测 0% 丢包"。无探测数据时与延迟一致显示"—"。
     const hasProbe = l.latencyMs != null
@@ -80,7 +91,14 @@ function bigCard(id: Link['id']) {
     else {
       bind.replaceChildren(
         '出口绑定 ',
-        h('b', { style: { color: linkText(l.id) } }, 'IP_UNICAST_IF'),
+        h(
+          'b',
+          {
+            style: { color: linkText(l.id) },
+            title: 'Windows Socket 选项：把该链路的流量绑定到指定网卡的 IPv4 地址，防止多网卡场景下走错出口。',
+          },
+          'IP_UNICAST_IF',
+        ),
         ' · Network 序',
       )
     }
@@ -94,7 +112,10 @@ export function createLinks(): View {
   const cardB = bigCard('b')
   const cardC = bigCard('c')
   const cards = h('div', { class: 'link-cards' }, cardA.el, cardB.el, cardC.el)
-  const cardMeta = h('div', { class: 'meta' })
+  const cardMeta = h('div', {
+    class: 'meta',
+    title: 'SWRR（Smooth Weighted Round-Robin）：Core 按各链路实时容量自动分配下载份额，无需手动设置权重。',
+  })
 
   const distRows = h('div', { class: 'dist' })
   const distMeta = h('div', { class: 'meta' })

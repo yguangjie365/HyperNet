@@ -415,13 +415,14 @@
   background: var(--bg-secondary);
   padding: 16px;
 }
+/* v4.58 UX：同总览卡，语义色改左侧色条；logo 仍是链路色入口。 */
 .app.a {
-  background: var(--link-a-bg);
-  border-color: var(--link-a-border);
+  background: var(--bg-secondary);
+  border-left: 3px solid var(--link-a);
 }
 .app.b {
-  background: var(--link-b-bg);
-  border-color: var(--link-b-border);
+  background: var(--bg-secondary);
+  border-left: 3px solid var(--link-b);
 }
 .app .hd {
   display: flex;
@@ -569,13 +570,14 @@
   padding: 15px;
   position: relative;
 }
+/* v4.58 UX：同总览卡，语义色改左侧色条；头部状态点保留链路色。 */
 .lcard.a {
-  background: var(--link-a-bg);
-  border-color: var(--link-a-border);
+  background: var(--bg-secondary);
+  border-left: 3px solid var(--link-a);
 }
 .lcard.b {
-  background: var(--link-b-bg);
-  border-color: var(--link-b-border);
+  background: var(--bg-secondary);
+  border-left: 3px solid var(--link-b);
 }
 .lcard.c {
   opacity: 0.6;

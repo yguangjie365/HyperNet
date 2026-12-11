@@ -196,6 +196,12 @@
   color: var(--link-a-text);
   font-weight: var(--fw-medium);
 }
+/* v4.58：侧栏 Core 区块可点击进诊断，仅做颜色反馈，不整体上浮。 */
+.side-foot.jumpable:hover {
+  transform: none;
+  box-shadow: none;
+  color: var(--link-a-text);
+}
 
 .main {
   flex: 1;

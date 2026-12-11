@@ -145,6 +145,20 @@ svg {
   border: 0;
 }
 
+/* v4.58 UX：总览的监控项可点击跳转到对应操作页。
+   只给光标/悬停反馈，不改变语义色与布局（避免与卡片配色冲突）。 */
+.jumpable {
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+.jumpable:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-popover);
+}
+.jumpable:active {
+  transform: translateY(0);
+}
+
 /* 通用聚焦环 */
 :focus-visible {
   outline: 2px solid var(--accent);

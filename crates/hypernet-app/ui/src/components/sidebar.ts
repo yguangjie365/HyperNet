@@ -2,7 +2,6 @@
 
 import { h, icon } from '../lib/dom'
 import { app, type ViewId } from '../lib/app'
-import { getEntryState } from '../lib/entry'
 import type { Snapshot } from '../lib/types'
 import { fmtSpeed } from '../lib/format'
 
@@ -63,9 +62,28 @@ export function createSidebar(): HTMLElement {
     nav.appendChild(btn)
   }
 
+  // v4.58 UX：侧栏底部只保留精简的 Core 服务状态（不再重复入口信息，
+  // 入口由顶栏胶囊与底栏统一表达）。点击跳转到设置页查看服务与权限诊断。
   const coreState = h('b', null, '● RUNNING')
-  const entryState = h('span', null, '入口 —')
-  const foot = h('div', { class: 'side-foot' }, 'CORE SERVICE', h('br'), coreState, h('br'), entryState)
+  const foot = h(
+    'div',
+    {
+      class: 'side-foot jumpable',
+      role: 'button',
+      tabindex: '0',
+      title: 'Core 服务状态 · 点击查看服务与权限诊断',
+      onclick: () => app.setView('p5'),
+      onkeydown: (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          app.setView('p5')
+        }
+      },
+    },
+    'CORE SERVICE',
+    h('br'),
+    coreState,
+  )
 
   app.onView((v) => {
     for (const [id, btn] of buttons) {
@@ -80,8 +98,11 @@ export function createSidebar(): HTMLElement {
   app.onSnapshot((s: Snapshot) => {
     coreState.textContent = s.core.running ? '● RUNNING' : '● STOPPED'
     coreState.style.color = s.core.running ? 'var(--link-a-text)' : 'var(--danger)'
-    // 审查项 8：入口状态只读统一真源，与标题栏/状态栏完全一致。
-    entryState.textContent = getEntryState(s).detail
+    // v4.58：连接异常时把真实原因挂到 tooltip，点击仍能进设置诊断。
+    const footEl = coreState.parentElement
+    if (footEl) footEl.title = !s.core.running && s.core.error
+      ? `Core 连接异常：${s.core.error} · 点击查看诊断`
+      : 'Core 服务状态 · 点击查看服务与权限诊断'
   })
 
   return h('aside', { class: 'sidebar' }, nav, foot)

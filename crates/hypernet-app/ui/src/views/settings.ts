@@ -404,7 +404,7 @@ export function createSettings(): View {
             'div',
             { style: { flex: '1' } },
             h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统代理', h('span', { class: 'tag ok' }, 'E1 推荐')),
-            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, '无需管理员 · 覆盖 WinINET 的 HTTP/HTTPS'),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' }, title: 'WinINET 是 Windows 应用常用的 HTTP/HTTPS 网络库，系统代理模式通过它覆盖浏览器等程序的网页流量。' }, '无需管理员 · 覆盖 WinINET 的 HTTP/HTTPS'),
             h(
               'div',
               { class: 'ds', style: { marginTop: '4px', display: 'flex', alignItems: 'center' } },
@@ -436,7 +436,7 @@ export function createSettings(): View {
             h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, 'WFP 进程重定向', h('span', { class: 'tag' }, 'E3 · 未实装')),
             h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Callout 驱动 · 精确到进程 · 尚未实现，当前由 TUN 全局分流覆盖'),
           ),
-          h('div', { class: 'rt' }, h('span', { class: 'tag', title: '该模式尚未实现，未提供开关' }, '规划中')),
+          h('div', { class: 'rt' }, h('span', { class: 'tag', title: 'WFP Callout 是 Windows 过滤平台的驱动级回调，可按进程精确分流。该模式尚未实现，未提供开关；当前由 TUN 全局分流覆盖。' }, '规划中')),
         ),
       ),
     ),
@@ -474,7 +474,7 @@ export function createSettings(): View {
         h(
           'div',
           { class: 'srow' },
-          h('div', null, h('div', { class: 'nm' }, '命名管道'), h('div', { class: 'ds' }, '\\\\.\\pipe\\hypernet-core · DACL 已加固')),
+          h('div', null, h('div', { class: 'nm' }, '命名管道'), h('div', { class: 'ds', title: 'DACL（自主访问控制列表）限定只有安装用户和 SYSTEM 能连接该管道，防止本机其他程序伪造控制指令。' }, '\\\\.\\pipe\\hypernet-core · DACL 已加固')),
           h('div', { class: 'rt' }, pipeTag),
         ),
         h(
