@@ -584,8 +584,9 @@ export function createSettings(): View {
     }
     pipeTag.textContent = s.core.running ? '已连接' : '断开'
     pipeTag.className = s.core.running ? 'tag ok' : 'tag'
-    // 出口池健康（真实快照回填）
-    const eg = t?.egress
+    // 出口池健康（真实快照回填）：TUN 未运行时，内置代理也可能正在为
+    // 接管下载维护出口池，必须回退到 proxy.egress 才不会误报"未运行"。
+    const eg = t?.egress ?? s.core.proxy?.egress
     if (eg && eg.length > 0) {
       egressDs.textContent = eg
         .map((e) => {

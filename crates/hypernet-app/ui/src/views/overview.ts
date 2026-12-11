@@ -65,11 +65,13 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
     const isError = t.status === 'error'
     const statusTag = isError
       ? h('span', { class: 'tag err' }, '失败')
-      : isDone
-        ? h('span', { class: 'tag ok' }, '已完成')
-        : t.status === 'paused'
-          ? h('span', { class: 'tag' }, '已暂停')
-          : h('span', { class: 'tag ok' }, '下载接管')
+      : t.direct
+        ? h('span', { class: 'tag warn' }, '直连未加速')
+        : isDone
+          ? h('span', { class: 'tag ok' }, '已完成')
+          : t.status === 'paused'
+            ? h('span', { class: 'tag' }, '已暂停')
+            : h('span', { class: 'tag ok' }, '下载接管')
     const row = h(
       'div',
       { class: `task${t.status === 'paused' || isDone || isError ? ' dim' : ''}` },

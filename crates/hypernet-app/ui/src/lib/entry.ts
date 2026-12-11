@@ -57,15 +57,26 @@ export function getEntryState(s: Snapshot): EntryState {
     }
   }
 
-  // 系统代理已启用即视为数据面在运行：空闲时速率为 0 是正常状态，
-  // 不是「未连接」。这一条修复了审查指出的假阴性。
-  if (s.core.running && systemProxyOn()) {
+  // v4.51：链路开关在入口未启用时也会启动 Core 内置代理来准备出口池，
+  // 此时下载已经能归属到物理链路，不能再显示「入口未启用」。
+  const proxyRunning = s.core.proxy?.running === true
+  if (s.core.running && proxyRunning && systemProxyOn()) {
     return {
       ...base,
       mode: 'proxy',
       active: true,
       detail: '入口 系统代理 · HTTP/HTTPS',
       badge: '系统代理',
+    }
+  }
+
+  if (s.core.running && proxyRunning) {
+    return {
+      ...base,
+      mode: 'proxy',
+      active: true,
+      detail: '入口 内置代理 · 下载链路已就绪（系统代理未启用）',
+      badge: '链路就绪',
     }
   }
 

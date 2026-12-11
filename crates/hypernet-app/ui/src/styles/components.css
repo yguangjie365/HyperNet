@@ -706,6 +706,17 @@
   stroke-width: 1.7;
   fill: none;
 }
+.notice-warn {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-family: var(--font-mono);
+  font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
+  line-height: 1.5;
+}
 .ds.is-error,
 .meta.is-error {
   color: var(--danger);

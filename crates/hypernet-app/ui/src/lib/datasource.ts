@@ -86,6 +86,23 @@ export interface CoreStatusProbe {
         }[]
       | null
   } | null
+  /** engine.proxy.status：链路开关会自动准备内置代理，入口状态必须读它。 */
+  proxy?: {
+    running: boolean
+    port: number | null
+    egress?:
+      | {
+          if_index: number
+          name: string
+          ipv4: string | null
+          busy: number
+          consec_fail: number
+          cooling: boolean
+          cooldown_left_ms: number
+          bytes_per_sec?: number
+        }[]
+      | null
+  } | null
   /** 真实接管任务列表（download.list），驱动任务卡。 */
   downloads?: {
     task_id: string
@@ -306,13 +323,23 @@ function realDownloadTask(
   // 数均摊总字节作为估算，并用 estimated 标记，避免下载页整块空白又不冒充
   // 实测证据。单出口场景（最常见）均摊即精确值。
   const measured = t.per_egress_bytes
-  const estimated = measured.length === 0 && t.egress.length > 0
-  const entries: [string, number][] = estimated
-    ? t.egress.map((ip, i) => [
-        ip,
-        i === 0 ? doneBytes - Math.floor(doneBytes / t.egress.length) * (t.egress.length - 1) : Math.floor(doneBytes / t.egress.length),
-      ])
-    : measured
+  // 空出口 IP 是 Core 在"数据面未启动、只能直连"时写入的占位键，
+  // 不代表链路贡献；必须标记为直连，否则 UI 会显示"未归属"并把
+  // 直连字节算进今日加速。
+  const direct =
+    t.egress.length === 0 &&
+    (measured.length === 0 || measured.every(([ip]) => ip.trim().length === 0))
+  const estimated = !direct && measured.length === 0 && t.egress.length > 0
+  const entries: [string, number][] = direct
+    ? measured.length > 0
+      ? measured
+      : [['', doneBytes]]
+    : estimated
+      ? t.egress.map((ip, i) => [
+          ip,
+          i === 0 ? doneBytes - Math.floor(doneBytes / t.egress.length) * (t.egress.length - 1) : Math.floor(doneBytes / t.egress.length),
+        ])
+      : measured
   const shares: LinkShare[] = entries.map(([ip, bytes]) => {
     const link = links.find((l) => l.ipv4 === ip)
     const shareSpeed = t.speed_bps > 0 && doneBytes > 0
@@ -372,6 +399,7 @@ function realDownloadTask(
     fromCore: true,
     // N-20：把 Core 的失败原因带到 UI，否则 failed 只能显示成一个空错误态。
     error: t.error ?? undefined,
+    direct,
     shares,
     chunks,
     streams,
@@ -535,6 +563,7 @@ class MockSource implements DataSource {
         pipe: '\\\\.\\pipe\\hypernet-core',
         version: '0.1.0',
         tunnel: null,
+        proxy: null,
         uptimeSeconds: 0,
         sessions: 0,
         requests: 0,
@@ -793,17 +822,20 @@ class MockSource implements DataSource {
      * 聚合速率/吞吐曲线恒为 0，无法观察聚合效果。
      */
     const handoffByLink = new Map<LinkId, number>()
+    let realDownloads: DownloadTask[] = []
     if (realTasks.length > 0) {
       this.liveDownloads = true
-      const realDownloads = realTasks.map((t) => realDownloadTask(t, this.state.links))
+      realDownloads = realTasks.map((t) => realDownloadTask(t, this.state.links))
       const appTasks = this.state.tasks.filter((t) => t.kind === 'app')
       // 最新任务在前；同一任务下次轮询用新对象整体替换，避免旧进度残留。
       this.state.tasks = [...realDownloads.reverse(), ...appTasks]
-      const allSpeed = realDownloads.reduce((sum, d) => sum + d.speed, 0)
+      const allSpeed = realDownloads
+        .filter((d) => !d.direct)
+        .reduce((sum, d) => sum + d.speed, 0)
       if (allSpeed > this.state.peakSpeed) this.state.peakSpeed = allSpeed
-      // 仅活跃任务的每出口速率参与链路回填；已完成任务的 shares 是累计快照。
+      // 仅活跃且确有出口归属的任务参与链路回填；直连任务没有链路证据。
       for (const d of realDownloads) {
-        if (d.status !== 'active') continue
+        if (d.direct || d.status !== 'active') continue
         for (const sh of d.shares) {
           handoffByLink.set(sh.id, (handoffByLink.get(sh.id) ?? 0) + sh.speed)
         }
@@ -904,11 +936,14 @@ class MockSource implements DataSource {
     // 「今日加速」= 真实接管下载字节 + 代理侧累计的经代理字节（Core 启动至今）。
     // 早期实现在这里累加瞬时速率，界面开着不动也会涨到"1.4GB"，不是真实数据。
     this.state.todayBytes =
-      realTasks.reduce((n, t) => n + (t.downloaded ?? 0), 0) + this.state.todayAppBytes
+      realDownloads
+        .filter((d) => !d.direct)
+        .reduce((n, d) => n + d.doneBytes, 0) + this.state.todayAppBytes
     // 「已完成任务」= download.list 中 state=completed 的真实数量（含本次会话之前完成的）。
     this.state.completedTasks = (probe.downloads ?? []).filter((t) => t.state === 'completed').length
-    // 数据面状态（真实值，来自 Core 的 TunnelManager）
+    // 数据面状态（真实值，来自 Core 的 TunnelManager / ProxyManager）
     c.tunnel = probe.tunnel ?? null
+    c.proxy = probe.proxy ?? null
     if (probe.running && probe.status) {
       c.running = true
       c.mode = probe.status.mode

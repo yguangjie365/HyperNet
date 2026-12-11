@@ -28,6 +28,10 @@ pub struct CoreProbe {
     /// `TunnelStatusResult`（原样透传给前端）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<serde_json::Value>,
+    /// `ProxyStatusResult`（原样透传给前端）。链路开关会自动准备内置代理，
+    /// UI 必须据此显示真实入口状态，而不是只看 HKCU 系统代理意图。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<serde_json::Value>,
     /// 真实接管任务列表（download.list），UI 任务卡数据源。
     #[serde(default)]
     pub downloads: Vec<proto::DownloadStatusResult>,
@@ -191,6 +195,10 @@ pub async fn core_probe() -> CoreProbe {
                     rpc_call(proto::methods::TUNNEL_STATUS, serde_json::Value::Null)
                 })
                 .ok();
+                let proxy = run_with_timeout(FAST_TIMEOUT, || {
+                    rpc_call(proto::methods::PROXY_STATUS, serde_json::Value::Null)
+                })
+                .ok();
                 // 下载任务是 UI 任务卡的唯一真实数据源；失败时给空列表，
                 // 由前端保留演示卡而非误判 Core 离线。
                 let downloads = fetch_downloads().unwrap_or_default();
@@ -204,6 +212,7 @@ pub async fn core_probe() -> CoreProbe {
                     running: true,
                     status: Some(status),
                     tunnel,
+                    proxy,
                     downloads,
                     apps,
                     error: None,
@@ -213,6 +222,7 @@ pub async fn core_probe() -> CoreProbe {
                 running: true,
                 status: None,
                 tunnel: None,
+                proxy: None,
                 downloads: Vec::new(),
                 apps: None,
                 error: Some(format!("状态字段解析失败: {e}")),
@@ -222,6 +232,7 @@ pub async fn core_probe() -> CoreProbe {
             running: false,
             status: None,
             tunnel: None,
+            proxy: None,
             downloads: Vec::new(),
             apps: None,
             error: Some(e),
@@ -366,6 +377,31 @@ pub async fn tunnel_status() -> TunnelRpc {
     }
 }
 
+/// 以已校验的出口子集启动内置代理（不写 HKCU、不建 TUN）。
+///
+/// 供链路开关在"入口未启用"时准备出口池使用：接管下载据此拿到真实
+/// 源 IP，才能把字节归属到用户选中的物理网卡。
+async fn proxy_start_with_indices(port: u16, indices: Vec<u32>) -> TunnelRpc {
+    let params = serde_json::json!({
+        "if_indices": indices,
+        "proxy_port": port,
+    });
+    match run_with_timeout(TUNNEL_START_TIMEOUT, || {
+        rpc_call(proto::methods::PROXY_START, params)
+    }) {
+        Ok(v) => TunnelRpc {
+            ok: true,
+            result: Some(v),
+            error: None,
+        },
+        Err(e) => TunnelRpc {
+            ok: false,
+            result: None,
+            error: Some(e),
+        },
+    }
+}
+
 /// 仅启动内置代理（E1 系统代理模式，不建 TUN）。
 #[tauri::command]
 pub async fn proxy_start(port: u16, if_indices: Option<Vec<u32>>) -> TunnelRpc {
@@ -454,12 +490,12 @@ pub async fn set_link_indices(if_indices: Vec<u32>) -> TunnelRpc {
             .and_then(|v| v.get("running"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // TUN 与系统代理都未运行时，链路开关仍必须真正改变数据面，否则
+        // 下载接管取不到出口 IP，只能直连并在 UI 显示"未归属"。这里以
+        // 用户勾选的子集启动内置代理（不写 HKCU 系统代理、不建 TUN，不需
+        // 管理员）：它只负责建立出口池，供 `download.start` 绑定源 IP。
         if !proxy_running {
-            return TunnelRpc {
-                ok: true,
-                result: None,
-                error: None,
-            };
+            return proxy_start_with_indices(cfg.proxy_port, indices).await;
         }
         let port = proxy
             .as_ref()

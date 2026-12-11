@@ -72,6 +72,11 @@ export interface DownloadTask {
   fromCore?: boolean
   /** 失败原因（Core 的 `error` 字段）。error 状态时用于渲染错误条。 */
   error?: string
+  /**
+   * Core 无可用出口时接管任务走系统直连：没有任何链路贡献证据，
+   * 不能计入"今日加速"/峰值，也不应伪装成"未归属的加速流量"。
+   */
+  direct?: boolean
   /** 各链路字节/速率/流数 */
   shares: LinkShare[]
   chunks: Chunk[]
@@ -163,6 +168,23 @@ export interface Snapshot {
             cooling: boolean
             cooldown_left_ms: number
             /** Core 出口窗口吞吐（字节/秒）；旧 Core 缺字段按 0 处理 */
+            bytes_per_sec?: number
+          }[]
+        | null
+    } | null
+    /** Core 内置代理状态；链路开关可能自动启动它（不写系统代理）。 */
+    proxy: {
+      running: boolean
+      port: number | null
+      egress?:
+        | {
+            if_index: number
+            name: string
+            ipv4: string | null
+            busy: number
+            consec_fail: number
+            cooling: boolean
+            cooldown_left_ms: number
             bytes_per_sec?: number
           }[]
         | null

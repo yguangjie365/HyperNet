@@ -4,7 +4,7 @@ import { h, icon, replace } from '../lib/dom'
 import { app } from '../lib/app'
 import { fmtBytes, fmtRemain, fmtSpeed, pct, progressPct, splitSpeed } from '../lib/format'
 import { linkColor, linkLabel, linkText } from '../lib/link'
-import type { DownloadTask, Snapshot } from '../lib/types'
+import type { DownloadTask, LinkId, Snapshot } from '../lib/types'
 import { createBlockGrid } from '../components/blockGrid'
 import type { View } from './types'
 
@@ -41,6 +41,12 @@ export function createDownloads(): View {
 
   const tblBody = h('div')
   const streamBody = h('div', { class: 'streams' })
+  const directNotice = h(
+    'div',
+    { class: 'notice-warn' },
+    '当前下载走系统直连：数据面未启动，没有链路贡献证据。请在「设置 → 流量入口」启用 TUN 或系统代理，或重新打开链路开关让出口池就绪。',
+  )
+  directNotice.style.display = 'none'
 
   const footHint = h('div', { class: 'hint' })
   const pauseBtn = h(
@@ -86,6 +92,7 @@ export function createDownloads(): View {
   const body = h(
     'div',
     { class: 'content' },
+    directNotice,
     h(
       'div',
       { class: 'grid-wrap' },
@@ -174,6 +181,13 @@ export function createDownloads(): View {
     const isDone = dl.status === 'complete'
     // N-20：失败是终态，不应继续显示速率/剩余时间，也不应提供暂停/取消。
     const isError = dl.status === 'error'
+    const shareName = (id: LinkId | null): string =>
+      dl.direct
+        ? '直连（入口未启用）'
+        : id
+          ? (s.links.find((x) => x.id === id)?.name ?? linkLabel(id))
+          : '未归属'
+    directNotice.style.display = dl.direct ? '' : 'none'
     ext.textContent = dl.ext
     name.textContent = dl.name
     const ratio = progressPct(dl.doneBytes, dl.totalBytes, isDone)
@@ -217,13 +231,12 @@ export function createDownloads(): View {
     replace(
       contribRows,
       ...dl.shares.map((sh) => {
-        const l = s.links.find((x) => x.id === sh.id)
         const prefix = sh.estimated ? '≈' : ''
         return h(
           'div',
           { class: 'crow' },
           h('i', { style: { background: linkColor(sh.id) } }),
-          l?.name ?? linkLabel(sh.id),
+          shareName(sh.id),
           h('span', { class: 'r' }, `${prefix}${fmtBytes(sh.bytes)} · ${pct(sh.bytes, totalBytes)}%`),
         )
       }),
@@ -233,7 +246,6 @@ export function createDownloads(): View {
     replace(
       tblBody,
       ...dl.shares.map((sh) => {
-        const l = s.links.find((x) => x.id === sh.id)
         const share = pct(sh.bytes, totalBytes)
         const prefix = sh.estimated ? '≈' : ''
         return h(
@@ -243,7 +255,7 @@ export function createDownloads(): View {
             'div',
             { class: 'cell-name' },
             h('i', { style: { background: linkColor(sh.id) } }),
-            h('span', { class: 'txt' }, l?.name ?? linkLabel(sh.id)),
+            h('span', { class: 'txt' }, shareName(sh.id)),
             h('span', { class: 'streampill' }, `${sh.streams} 流`),
           ),
           h(
@@ -274,7 +286,7 @@ export function createDownloads(): View {
             'div',
             { class: 'ln' },
             h('i', { style: { background: linkColor(st.link) } }),
-            s.links.find((x) => x.id === st.link)?.name ?? linkLabel(st.link),
+            shareName(st.link),
           ),
           h('div', null, `Stream #${st.id}`),
           h('div', { class: 'd' }, `Chunk #${st.chunk} · 分块范围请求`),
