@@ -609,3 +609,14 @@ HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
 4. **浅色修正**：`--accent` 调为 `#b45309`（白字 5.02:1），`--danger` 调为 `#b91c1c`（淡底 5.91:1）；卡片面与背景拉开轻微层次。
 5. **圆角统一**：所有卡片类容器统一 `--radius-card: 10px`，不再混用 11.2px。
 
+### 13.5 v1.4 入口状态、空态与可访问性（2026-12-11，v4.49）
+
+完成 ui-ux-pro-max 审查全部剩余项：
+
+1. **入口状态唯一真源**：`lib/entry.ts` 的 `getEntryState(s)` 综合 TUN 数据面、系统代理意图与 Core 运行状态，输出 `{ mode, active, detail, badge, aggregated, linkCount }`。标题栏胶囊、状态栏、侧栏、设置面板头四处只读此函数，不再各自用 `tunnel.running || totalSpeed > 0` / `core.entry` 推断。判断与瞬时速率解耦：系统代理已启用但空闲（速率 0）仍视为运行中。
+2. **中文标签排版**：`.lbl`（mono + 0.16em）仅用于拉丁/数字；新增 `.lbl-cn`（sans、0.05em、不转大写）用于所有中文分区标题，避免中文被拉开字距。主题按钮视觉 26px、命中区 44×44。
+3. **空态 / 完成态**：统一「图标 + 说明 + 操作」空态（下载/任务/规则表），阈值文案改为「达到当前阈值时」不再写死 MB 数；下载完成态提供「打开文件夹」主操作。
+4. **分块网格**：三态图例（未开始/下载中/已完成）+ hover/focus outline + `data-tip` 自定义浮层（Chunk 号/状态/链路）+ `role="img"` 与 `aria-label` 摘要。
+5. **首帧与可访问性**：`index.html` 阻塞式主题脚本先于首帧确定 `data-theme` 与 `color-scheme`（与 `app.ts` 逻辑一致）；Tauri 窗口 `background_color` 设为 `#1b1e20` 减少白闪；值文本（IP/路径/管道名/错误）放行 `user-select`；开关 `role="switch"`+`aria-checked`、分段 `aria-pressed`、导航 `aria-current`、各视图隐藏 `h1` + region 语义。
+6. **数值边界**：进度 `progressPct()` 完成前封顶 99%（避免 99.6%→100% 与「进行中」矛盾）；剩余时间 `fmtRemain()` 不足 1 分钟显示 `<1m`。
+

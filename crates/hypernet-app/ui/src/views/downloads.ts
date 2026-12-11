@@ -1,19 +1,27 @@
 /** P2 下载接管：文件头 + 分块网格 + 链路贡献 + 链路表格 + 连接明细。 */
 
-import { h, replace } from '../lib/dom'
+import { h, icon, replace } from '../lib/dom'
 import { app } from '../lib/app'
-import { fmtBytes, fmtSpeed, pct, splitSpeed } from '../lib/format'
+import { fmtBytes, fmtRemain, fmtSpeed, pct, progressPct, splitSpeed } from '../lib/format'
 import { linkColor, linkLabel, linkText } from '../lib/link'
 import type { DownloadTask, Snapshot } from '../lib/types'
 import { createBlockGrid } from '../components/blockGrid'
 import type { View } from './types'
 
+const IC_EMPTY_DOWNLOAD =
+  '<path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/>'
+
 function emptyState(): HTMLElement {
+  // 审查项 13：空态 = 图标 + 说明 + 主操作。阈值由扩展配置，UI 不再写死
+  // 「≥100 MB」这类会与设置页可配置值矛盾的数字，改为「达到当前阈值时」。
+  const goSettings = h('button', { class: 'btn sm sec', onclick: () => app.setView('p5') }, '查看入口设置')
   return h(
     'div',
     { class: 'empty' },
+    icon(IC_EMPTY_DOWNLOAD, 44, 1.2),
     h('div', { class: 't' }, '当前没有进行中的下载接管任务'),
-    h('div', { class: 'meta' }, '浏览器扩展检测到 ≥ 100 MB 的下载时会自动接管'),
+    h('div', { class: 'meta' }, '当浏览器下载达到扩展配置的阈值时，HyPerNet 会自动接管并多链路分块'),
+    h('div', { class: 'act' }, goSettings),
   )
 }
 
@@ -45,7 +53,33 @@ export function createDownloads(): View {
     { class: 'btn dgr', onclick: () => current && app.source.cancelDownload(current.id) },
     '取消',
   )
-  const footbar = h('div', { class: 'footbar' }, footHint, h('div', { class: 'sp' }), pauseBtn, cancelBtn)
+  // 审查项 14：完成态提供最常用的「打开文件夹」主操作（设置页已有同款能力）。
+  const openFolderBtn = h(
+    'button',
+    {
+      class: 'btn pri',
+      onclick: () => void (async () => {
+        if (!current?.savePath) return
+        try {
+          const { invoke } = await import('@tauri-apps/api/core')
+          await invoke('reveal_path', { path: current.savePath })
+        } catch {
+          /* 浏览器预览模式无 Tauri，忽略 */
+        }
+      })(),
+    },
+    '打开文件夹',
+  )
+  openFolderBtn.style.display = 'none'
+  const footbar = h(
+    'div',
+    { class: 'footbar' },
+    footHint,
+    h('div', { class: 'sp' }),
+    openFolderBtn,
+    pauseBtn,
+    cancelBtn,
+  )
 
   let current: DownloadTask | null = null
 
@@ -64,7 +98,7 @@ export function createDownloads(): View {
       h(
         'div',
         { class: 'sec-head', style: { marginBottom: '0' } },
-        h('div', { class: 'lbl' }, '各链路贡献'),
+        h('div', { class: 'lbl-cn' }, '各链路贡献'),
         h('div', { class: 'meta' }, '按字节占比'),
       ),
       contribBar,
@@ -90,7 +124,7 @@ export function createDownloads(): View {
       h(
         'div',
         { class: 'sec-head' },
-        h('div', { class: 'lbl' }, '连接明细'),
+        h('div', { class: 'lbl-cn' }, '连接明细'),
         h('div', { class: 'meta' }, '按链路分配的并发流'),
       ),
       streamBody,
@@ -110,7 +144,7 @@ export function createDownloads(): View {
   const el = h(
     'section',
     { class: 'view', id: 'p2' },
-    h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed)),
+    h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed)),
     scroll,
     footbar,
   )
@@ -142,7 +176,7 @@ export function createDownloads(): View {
     const isError = dl.status === 'error'
     ext.textContent = dl.ext
     name.textContent = dl.name
-    const ratio = pct(dl.doneBytes, dl.totalBytes)
+    const ratio = progressPct(dl.doneBytes, dl.totalBytes, isDone)
     const remainSec = dl.speed > 0 ? (dl.totalBytes - dl.doneBytes) / (dl.speed * 1024 * 1024) : 0
     meta.textContent =
       `${fmtBytes(dl.doneBytes)} / ${fmtBytes(dl.totalBytes)} · ${ratio}%` +
@@ -152,19 +186,20 @@ export function createDownloads(): View {
           ? ' · 已完成'
           : dl.status === 'paused'
             ? ' · 已暂停'
-            : remainSec > 0
-              ? ` · 剩余 ${Math.ceil(remainSec / 60)}m`
-              : '')
+            : ` · 剩余 ${fmtRemain(remainSec) || '—'}`)
 
     const sp = splitSpeed(isDone || isError || dl.status === 'paused' ? 0 : dl.speed)
     replace(bigSpeed, sp.v, h('small', null, sp.u))
 
-    // 图例
+    // 图例：链路身份色 + 审查项 16 要求的三态说明（未开始/下载中/已完成）
     replace(
       legend,
       ...s.links
         .filter((l) => l.enabled)
         .map((l) => h('span', null, h('i', { style: { background: linkColor(l.id) } }), l.name)),
+      h('span', { class: 'lg-state' }, h('i', { class: 'pending' }), '未开始'),
+      h('span', { class: 'lg-state' }, h('i', { class: 'active' }), '下载中'),
+      h('span', { class: 'lg-state' }, h('i', { class: 'done' }), '已完成'),
     )
     const chunkMb = dl.chunks.length > 0 ? dl.totalBytes / dl.chunks.length / (1024 * 1024) : 0
     chunkMeta.textContent = `${dl.chunks.length} 块${chunkMb > 0 ? ` · 约 ${chunkMb.toFixed(1)} MB/块` : ''}`
@@ -258,6 +293,8 @@ export function createDownloads(): View {
     const canPause = !isDone && !isError && !dl.fromCore
     pauseBtn.style.display = canPause ? '' : 'none'
     cancelBtn.style.display = isDone || isError ? 'none' : ''
+    // 完成态：暂停/取消无意义，显示「打开文件夹」主操作。
+    openFolderBtn.style.display = isDone && !!dl.savePath ? '' : 'none'
     pauseBtn.textContent = dl.status === 'paused' ? '继续' : '暂停'
     pauseBtn.onclick = () => {
       if (dl.status === 'paused') app.source.resumeDownload(dl.id)

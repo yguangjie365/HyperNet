@@ -7,6 +7,7 @@
 
 import { h, icon } from '../lib/dom'
 import { app } from '../lib/app'
+import { getEntryState } from '../lib/entry'
 import type { Snapshot } from '../lib/types'
 
 const ICON_MOON = '<path d="M13.5 9.85A5.6 5.6 0 0 1 6.15 2.5a5.6 5.6 0 1 0 7.35 7.35Z"/>'
@@ -84,31 +85,24 @@ export function createTitlebar(): HTMLElement {
   )
 
   app.onSnapshot((s: Snapshot) => {
-    const active = s.links.filter((l) => l.enabled && l.up)
-    const n = active.length
-    // T-10：物理网卡 Up 不等于数据面已聚合。Core 未连或没有真实流量时，
-    // 不再显示「2 条链路已聚合」制造已生效的错觉。
-    const dataPlane = s.core.running && (s.core.tunnel?.running === true || s.totalSpeed > 0)
-    if (!dataPlane) {
+    // 审查项 8：入口状态只读统一真源。系统代理已启用但空闲（速率 0）时
+    // 不再误报「数据面未运行」；TUN / 代理哪种生效都如实标注。
+    const entry = getEntryState(s)
+    if (!entry.active) {
       pill.className = 'pill neutral'
       pillDot.className = 'dot'
       pillDot.style.background = 'var(--neutral)'
-      pillText.textContent = '未连接 · 数据面未运行'
-    } else if (n >= 2) {
+      pillText.textContent = entry.detail
+    } else if (entry.aggregated) {
       pill.className = 'pill'
       pillDot.style.background = ''
       pillDot.className = 'dot glow'
-      pillText.textContent = `${n} 条链路已聚合`
-    } else if (n === 1) {
-      pill.className = 'pill neutral'
-      pillDot.className = 'dot'
-      pillDot.style.background = 'var(--neutral)'
-      pillText.textContent = '单链路模式'
+      pillText.textContent = `${entry.linkCount} 条链路已聚合 · ${entry.badge}`
     } else {
       pill.className = 'pill neutral'
       pillDot.className = 'dot'
       pillDot.style.background = 'var(--neutral)'
-      pillText.textContent = '未启用链路'
+      pillText.textContent = `${entry.badge} · ${entry.linkCount} 条链路`
     }
   })
 

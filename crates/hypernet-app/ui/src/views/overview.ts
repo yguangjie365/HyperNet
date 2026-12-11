@@ -1,7 +1,8 @@
 /** P1 总览：Hero（合并图 / 聚合速率 / 吞吐曲线）+ 活跃任务 + 链路状态 + 今日统计。 */
 
 import { h, icon, replace } from '../lib/dom'
-import { fmtBytes, fmtSpeed, pct, splitDuration, splitSpeed } from '../lib/format'
+import { fmtBytes, fmtSpeed, progressPct, splitDuration, splitSpeed } from '../lib/format'
+import { linkColor } from '../lib/link'
 import type { Link, Snapshot, Task } from '../lib/types'
 import { createMergeDiagram } from '../components/mergeDiagram'
 import { createThroughputChart } from '../components/throughputChart'
@@ -14,9 +15,10 @@ const IC_APP =
   '<path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/>'
 const IC_PAUSE = '<rect x="6" y="5" width="3.4" height="14" rx="1"/><rect x="14.6" y="5" width="3.4" height="14" rx="1"/>'
 
-function linkCard(l: Link): { el: HTMLElement; update(l: Link): void } {
-  const isA = l.id === 'a'
-  const dot = h('i', { style: { background: isA ? 'var(--link-a)' : 'var(--link-b)', width: '7px', height: '7px', borderRadius: '50%', display: 'block', flex: 'none' } })
+function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string } {
+  // 审查项 12：按链路 id 取色，支持第三条链路（c）在总览可见。
+  const color = linkColor(l.id)
+  const dot = h('i', { style: { background: color, width: '7px', height: '7px', borderRadius: '50%', display: 'block', flex: 'none' } })
   const name = h('div', { class: 'card-name' }, l.name)
   const kind = h('div', { class: 'card-kind' }, l.kind)
   const idLine = h('div', { class: 'card-id' })
@@ -25,7 +27,7 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void } {
 
   const el = h(
     'div',
-    { class: `card ${isA ? 'a' : 'b'}` },
+    { class: 'card' },
     h('div', { class: 'card-head' }, dot, name, kind),
     idLine,
     h(
@@ -34,10 +36,14 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void } {
       h('div', null, h('div', { class: 'card-k' }, '当前速率'), speedVal),
       h('div', { style: { textAlign: 'right' } }, h('div', { class: 'card-k' }, '延迟'), latVal),
     ),
-    h('div', { class: `card-stat`, style: { background: isA ? 'var(--link-a)' : 'var(--link-b)' } }),
+    h('div', { class: 'card-stat', style: { background: color } }),
   )
 
   function update(v: Link): void {
+    const c = linkColor(v.id)
+    dot.style.background = c
+    ;(el.querySelector('.card-stat') as HTMLElement).style.background = c
+    el.className = `card ${v.id === 'other' ? '' : v.id}`
     name.textContent = v.name
     kind.textContent = v.kind
     idLine.textContent = `${v.description || '—'} · ${v.ipv4 ?? '无地址'} · IfIndex ${v.ifIndex}`
@@ -48,12 +54,12 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void } {
   }
 
   update(l)
-  return { el, update }
+  return { el, update, id: l.id }
 }
 
 function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
   if (t.kind === 'download') {
-    const ratio = pct(t.doneBytes, t.totalBytes)
+    const ratio = progressPct(t.doneBytes, t.totalBytes, t.status === 'complete')
     const isDone = t.status === 'complete'
     // N-20：失败是终态，不能继续按"下载接管 + 速率"渲染。
     const isError = t.status === 'error'
@@ -127,9 +133,11 @@ export function createOverview(): View {
   const tasksWrap = h('div', { class: 'tasks' })
   const taskMeta = h('div', { class: 'meta' })
 
-  const cardA = linkCard({ id: 'a', name: '链路 A', kind: 'NET', ifIndex: 0, ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
-  const cardB = linkCard({ id: 'b', name: '链路 B', kind: 'NET', ifIndex: 0, ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
-  const cardsRow = h('div', { class: 'card-grid' }, cardA.el, cardB.el)
+  // 审查项 12：预建 3 张链路卡（a/b/c），update 时按真实链路数显示，
+  // 第三条链路不再在总览不可见。
+  const emptyLink = (id: 'a' | 'b' | 'c'): Link => ({ id, name: `链路 ${id.toUpperCase()}`, kind: 'NET', ifIndex: 0, ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
+  const cards = [linkCard(emptyLink('a')), linkCard(emptyLink('b')), linkCard(emptyLink('c'))]
+  const cardsRow = h('div', { class: 'card-grid' }, ...cards.map((c) => c.el))
   const linkMeta = h('div', { class: 'meta' })
 
   const statVals = {
@@ -159,13 +167,15 @@ export function createOverview(): View {
       h(
         'div',
         null,
-        h('div', { class: 'lbl', style: { marginBottom: '9px' } }, '聚合速率'),
+        h('div', { class: 'lbl-cn', style: { marginBottom: '9px' } }, '聚合速率'),
         h('div', { class: 'hero-speed-wrap' }, speedEl, unitEl),
         subEl,
         badge,
       ),
-      h('div', null, h('div', { class: 'lbl', style: { marginBottom: '6px' } }, '吞吐 · 最近 60 秒'), chart.el),
+      h('div', null, h('div', { class: 'lbl-cn', style: { marginBottom: '6px' } }, '吞吐 · 最近 60 秒'), chart.el),
     ),
+    // 审查项 12：今日统计上移为首屏固定条，1180×760 下不再被滚动区裁掉。
+    stats,
     h(
       'div',
       { class: 'view-scroll' },
@@ -175,16 +185,15 @@ export function createOverview(): View {
         h(
           'div',
           null,
-          h('div', { class: 'sec-head' }, h('div', { class: 'lbl' }, '活跃任务'), taskMeta),
+          h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '活跃任务'), taskMeta),
           tasksWrap,
         ),
         h(
           'div',
           null,
-          h('div', { class: 'sec-head' }, h('div', { class: 'lbl' }, '链路状态'), linkMeta),
+          h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '链路状态'), linkMeta),
           cardsRow,
         ),
-        stats,
       ),
     ),
   )
@@ -221,31 +230,36 @@ export function createOverview(): View {
       0,
     )
     const tunnelRunning = s.core.tunnel?.running === true
-    replace(
-      tasksWrap,
-      ...visible.map((t) =>
-        taskRow(
-          t,
-          t.kind === 'app' && appConns > 0 ? t.connections / appConns : 0,
-          tunnelRunning,
+    // 审查项 13：无活跃任务时给出说明性空态，避免只剩一个空边框。
+    if (visible.length === 0) {
+      replace(
+        tasksWrap,
+        h('div', { class: 'task-empty' }, '暂无活跃任务 · 浏览器下载或应用加速启动后显示于此'),
+      )
+    } else {
+      replace(
+        tasksWrap,
+        ...visible.map((t) =>
+          taskRow(
+            t,
+            t.kind === 'app' && appConns > 0 ? t.connections / appConns : 0,
+            tunnelRunning,
+          ),
         ),
-      ),
-    )
+      )
+    }
     const dl = visible.filter((t) => t.kind === 'download').length
     const app = visible.filter((t) => t.kind === 'app').length
     taskMeta.textContent = `${visible.length} 项 · ${dl} 下载 / ${app} 应用`
 
-    // 链路卡
-    const [l0, l1] = s.links
-    if (l0) {
-      cardA.update(l0)
-      cardA.el.style.display = ''
-    } else cardA.el.style.display = 'none'
-    if (l1) {
-      cardB.update(l1)
-      cardB.el.style.display = ''
-    } else cardB.el.style.display = 'none'
-    cardsRow.style.gridTemplateColumns = s.links.length >= 2 ? '1fr 1fr' : '1fr'
+    // 链路卡：按真实链路数显示（审查项 12，第三条链路可见）
+    s.links.slice(0, 3).forEach((l, i) => {
+      cards[i].update(l)
+      cards[i].el.style.display = ''
+    })
+    for (let i = s.links.length; i < cards.length; i++) cards[i].el.style.display = 'none'
+    const shown = Math.min(s.links.length, 3)
+    cardsRow.style.gridTemplateColumns = shown >= 3 ? 'repeat(3, 1fr)' : shown === 2 ? '1fr 1fr' : '1fr'
 
     linkMeta.textContent = `${active.length} 已启用 · 权重 ${active.map((l) => `${l.weight}×`).join(' : ') || '—'}`
 

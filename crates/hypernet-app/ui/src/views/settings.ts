@@ -2,6 +2,7 @@
 
 import { h, icon, replace } from '../lib/dom'
 import { app } from '../lib/app'
+import { getEntryState } from '../lib/entry'
 import { linkColor } from '../lib/link'
 import { fmtSpeed } from '../lib/format'
 import type { LinkId, Snapshot } from '../lib/types'
@@ -18,6 +19,7 @@ function weightSeg(current: number, onChange: (w: number) => void): HTMLElement 
         'button',
         {
           class: w === current ? 'on' : '',
+          'aria-pressed': w === current ? 'true' : 'false',
           onclick: (e: Event) => {
             e.stopPropagation()
             onChange(w)
@@ -32,10 +34,18 @@ function weightSeg(current: number, onChange: (w: number) => void): HTMLElement 
 
 
 function switchEl(on: boolean, onChange: (v: boolean) => void): HTMLElement {
-  const sw = h('button', { class: `sw${on ? ' on' : ''}`, 'aria-label': '启用/停用' }, h('i'))
+  // 审查项 20：开关用 role=switch + aria-checked，状态变化同步到辅助技术。
+  const sw = h('button', {
+    class: `sw${on ? ' on' : ''}`,
+    role: 'switch',
+    'aria-checked': on ? 'true' : 'false',
+    'aria-label': '启用/停用',
+  }, h('i'))
   sw.addEventListener('click', (e) => {
     e.stopPropagation()
-    onChange(!sw.classList.contains('on'))
+    const next = !sw.classList.contains('on')
+    sw.setAttribute('aria-checked', next ? 'true' : 'false')
+    onChange(next)
   })
   return sw
 }
@@ -109,12 +119,16 @@ export function createSettings(): View {
   ]
   for (const o of themeOpts) {
     themeSeg.append(
-      h('button', { class: '', onclick: () => app.setTheme(o.id) }, o.label),
+      h('button', { class: '', 'aria-pressed': app.theme === o.id ? 'true' : 'false', onclick: () => app.setTheme(o.id) }, o.label),
     )
   }
   function paintTheme(): void {
     const btns = themeSeg.querySelectorAll('button')
-    themeOpts.forEach((o, i) => btns[i].classList.toggle('on', app.theme === o.id))
+    themeOpts.forEach((o, i) => {
+      const on = app.theme === o.id
+      btns[i].classList.toggle('on', on)
+      btns[i].setAttribute('aria-pressed', on ? 'true' : 'false')
+    })
   }
   app.onTheme(() => paintTheme())
   paintTheme()
@@ -124,7 +138,6 @@ export function createSettings(): View {
   // T-15：面板头由真实 Core 状态驱动，Core 未运行时不再写死「健康」。
   const healthTag = h('div', { class: 'meta is-ok' }, '检测中')
   const tunnelTag = h('span', { class: 'tag' }, '已停止')
-  const tunnelBtn = h('button', { class: 'btn sm sec', onclick: () => void toggleTunnel() }, '启动')
   const tunnelNote = h('div', { class: 'ds' }, '')
   // 流量入口区的 TUN 开关与「服务与权限」区的启动按钮共用同一真实逻辑，
   // 不再是一个点了没反应的假开关。
@@ -267,7 +280,7 @@ export function createSettings(): View {
   async function toggleTunnel(): Promise<void> {
     if (tunnelBusy) return
     tunnelBusy = true
-    tunnelBtn.textContent = '…'
+    entryTunnelSw.style.opacity = '0.5'
     // TUN 启动失败最常见的原因是 Core 进程（不是 UI）没提权。旧实现把
     // 错误静默吞掉，用户只看到"开关没反应"，无法自行排障。
     tunnelError = ''
@@ -281,7 +294,7 @@ export function createSettings(): View {
       tunnelError = e instanceof Error ? e.message : String(e)
     }
     tunnelBusy = false
-    tunnelBtn.textContent = app.snapshot.core.tunnel?.running === true ? '停止' : '启动'
+    entryTunnelSw.style.opacity = ''
     paintTunnelError()
   }
 
@@ -306,6 +319,8 @@ export function createSettings(): View {
   }
   const pipeTag = h('span', { class: 'tag ok' }, '已连接')
   const runningModeTag = h('span', { class: 'tag' }, '未运行')
+  // 审查项 8：面板头显示当前生效入口，与标题栏/状态栏/侧栏读同一真源。
+  const entryHint = h('div', { class: 'meta' }, '推荐 E1')
   // 出口池健康行（P1）：每出口 busy/冷却状态，由 tunnel.status 的 egress 快照驱动
   const egressDs = h('div', { class: 'ds' }, '出口池未运行')
 
@@ -315,13 +330,13 @@ export function createSettings(): View {
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '链路管理'), linkMeta),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '链路管理'), linkMeta),
       linkRows,
     ),
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '下载接管阈值'), thValue),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '下载接管阈值'), thValue),
       h(
         'div',
         { class: 'panel-body' },
@@ -331,7 +346,7 @@ export function createSettings(): View {
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '下载行为')),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '下载行为')),
       h(
         'div',
         { class: 'panel-body' },
@@ -363,7 +378,7 @@ export function createSettings(): View {
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '流量入口模式'), h('div', { class: 'meta is-ok' }, '推荐 E1')),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '流量入口模式'), entryHint),
       h(
         'div',
         { class: 'panel-body' },
@@ -388,12 +403,12 @@ export function createSettings(): View {
         ),
         h(
           'div',
-          { class: 'srow', style: { alignItems: 'flex-start', opacity: '0.7' } },
+          { class: 'srow', style: { alignItems: 'flex-start' } },
           h(
             'div',
             { style: { flex: '1' } },
-            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统级 TUN', h('span', { class: 'tag' }, 'E2')),
-            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Wintun 虚拟网卡 + 定向路由 · 需提权 Core（不是只提权界面）'),
+            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统级 TUN', h('span', { class: 'tag' }, 'E2'), h('span', { class: 'tag warn' }, '需管理员')),
+            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Wintun 虚拟网卡 + 定向路由 · 需提权的 Core 进程（不是只提权界面）'),
           ),
           h('div', { class: 'rt' }, entryTunnelSw),
         ),
@@ -413,7 +428,7 @@ export function createSettings(): View {
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '服务与权限'), healthTag),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '服务与权限'), healthTag),
       h(
         'div',
         { class: 'panel-body' },
@@ -430,9 +445,10 @@ export function createSettings(): View {
             'div',
             null,
             h('div', { class: 'nm' }, '数据面（TUN + 分流）'),
-            h('div', { class: 'ds' }, 'tun2socks + Wintun + /1 路由 · 经 Core 托管'),
+            h('div', { class: 'ds' }, 'tun2socks + Wintun + /1 路由 · 经 Core 托管 · 启停请用上方入口开关'),
           ),
-          h('div', { class: 'rt' }, tunnelTag, tunnelBtn),
+          // 审查项 15：服务区只做状态/诊断，启停统一由「流量入口模式」的开关负责。
+          h('div', { class: 'rt' }, tunnelTag),
           tunnelNote,
         ),
         h(
@@ -457,7 +473,7 @@ export function createSettings(): View {
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '外观')),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '外观')),
       h(
         'div',
         { class: 'panel-body' },
@@ -487,6 +503,12 @@ export function createSettings(): View {
         ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
         : '未启用 · HTTP/HTTPS 走直连')
     }
+    const entry = getEntryState(s)
+    entryHint.textContent = entry.active
+      ? `当前生效 · ${entry.badge}`
+      : '推荐 E1 · 系统代理'
+    entryHint.className = entry.active ? 'meta is-ok' : 'meta'
+
     linkMeta.textContent = `${s.links.length} 张网卡`
     replace(
       linkRows,
@@ -532,7 +554,6 @@ export function createSettings(): View {
         : '已停止'
     tunnelTag.className = tRunning ? 'tag ok' : t?.error || tunnelError ? 'tag err' : 'tag'
     tunnelTag.title = tRunning === false && t?.error ? t.error : tunnelError
-    tunnelBtn.textContent = tRunning ? '停止' : '启动'
     // Core 侧探测到的错误同样要可见；本地操作错误优先，避免互相覆盖。
     setTunnelErrorNote(tunnelError || t?.error || '')
     // 流量入口区的 TUN 开关与数据面真实状态同步

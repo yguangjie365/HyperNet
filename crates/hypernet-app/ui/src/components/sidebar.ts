@@ -2,6 +2,7 @@
 
 import { h, icon } from '../lib/dom'
 import { app, type ViewId } from '../lib/app'
+import { getEntryState } from '../lib/entry'
 import type { Snapshot } from '../lib/types'
 import { fmtSpeed } from '../lib/format'
 
@@ -67,22 +68,20 @@ export function createSidebar(): HTMLElement {
   const foot = h('div', { class: 'side-foot' }, 'CORE SERVICE', h('br'), coreState, h('br'), entryState)
 
   app.onView((v) => {
-    for (const [id, btn] of buttons) btn.classList.toggle('on', id === v)
+    for (const [id, btn] of buttons) {
+      const on = id === v
+      btn.classList.toggle('on', on)
+      // 审查项 20：当前导航项对辅助技术显式标注。
+      if (on) btn.setAttribute('aria-current', 'page')
+      else btn.removeAttribute('aria-current')
+    }
   })
 
   app.onSnapshot((s: Snapshot) => {
     coreState.textContent = s.core.running ? '● RUNNING' : '● STOPPED'
     coreState.style.color = s.core.running ? 'var(--link-a-text)' : 'var(--danger)'
-    // 流量入口以 Core 真实探测为准，不再写死「E1 · 系统代理」。
-    const t = s.core.tunnel
-    // T-10：Core 连上 ≠ 数据面在跑；没有 TUN 也没有真实吞吐时如实显示未运行。
-    entryState.textContent = t?.running
-      ? '入口 TUN · 全局分流'
-      : s.core.running && s.totalSpeed > 0
-        ? s.core.entry
-        : s.core.running
-          ? '入口 未运行（数据面未启动）'
-          : '入口 未连接'
+    // 审查项 8：入口状态只读统一真源，与标题栏/状态栏完全一致。
+    entryState.textContent = getEntryState(s).detail
   })
 
   return h('aside', { class: 'sidebar' }, nav, foot)

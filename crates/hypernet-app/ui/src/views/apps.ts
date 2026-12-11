@@ -108,7 +108,7 @@ export function createApps(): View {
       h(
         'div',
         { class: 'sec-head' },
-        h('div', { class: 'lbl' }, '应用加速'),
+        h('div', { class: 'lbl-cn' }, '应用加速'),
         h('div', { class: 'meta' }, '连接级加速 · 不接管文件下载'),
       ),
       h('div', { class: 'app-cards' }, steamCard.el, wegameCard.el),
@@ -130,7 +130,7 @@ export function createApps(): View {
       h(
         'div',
         { class: 'sec-head' },
-        h('div', { class: 'lbl' }, '加速规则'),
+        h('div', { class: 'lbl-cn' }, '加速规则'),
         h('div', { class: 'meta' }, '按进程名匹配'),
       ),
       h(
@@ -153,7 +153,7 @@ export function createApps(): View {
       h(
         'div',
         { class: 'sec-head' },
-        h('div', { class: 'lbl' }, '浏览器接管通道'),
+        h('div', { class: 'lbl-cn' }, '浏览器接管通道'),
         h('div', { class: 'meta' }, 'Native Messaging'),
       ),
       h(
@@ -204,8 +204,8 @@ export function createApps(): View {
         const tag = !running
           ? h('span', { class: 'tag' }, '未运行')
           : proxied
-            ? h('span', { class: 'tag ' + (r.link === 'b' ? 'b' : 'a') }, '加速中')
-            : h('span', { class: 'tag' }, '直连 · 未加速')
+            ? h('span', { class: 'tag ok' }, '加速中')
+            : h('span', { class: 'tag warn' }, '直连 · 未加速')
         return h(
           'div',
           { class: 'trow cols-rules' },
@@ -221,6 +221,10 @@ export function createApps(): View {
           h('div', { style: { textAlign: 'right' } }, tag),
         )
       }),
+      // 审查项 13：规则表无数据时给出说明行，避免只剩表头。
+      ...(s.rules.length === 0
+        ? [h('div', { class: 'trow-empty' }, '暂无加速规则')]
+        : []),
     )
 
     // 扩展通道：只报告可证实的事实（Native Messaging host 是否注册）。

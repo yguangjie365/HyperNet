@@ -106,7 +106,7 @@ export function createLinks(): View {
     h(
       'div',
       null,
-      h('div', { class: 'sec-head' }, h('div', { class: 'lbl' }, '链路详情'), cardMeta),
+      h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '链路详情'), cardMeta),
       cards,
     ),
     h(
@@ -115,13 +115,13 @@ export function createLinks(): View {
       h(
         'div',
         { class: 'panel' },
-        h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '实时速率分布'), distMeta),
+        h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '实时速率分布'), distMeta),
         h('div', { class: 'panel-body' }, distRows),
       ),
       h(
         'div',
         { class: 'panel' },
-        h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '出口绑定验证'), verifyMeta),
+        h('div', { class: 'panel-head' }, h('div', { class: 'lbl-cn' }, '出口绑定验证'), verifyMeta),
         h('div', { class: 'panel-body', style: { paddingTop: '4px', paddingBottom: '6px' } }, vlist),
       ),
     ),
@@ -131,7 +131,7 @@ export function createLinks(): View {
       h(
         'div',
         { class: 'sec-head' },
-        h('div', { class: 'lbl' }, '接口明细'),
+        h('div', { class: 'lbl-cn' }, '接口明细'),
         h('div', { class: 'meta' }, 'IPv4 · MTU 来自系统网卡'),
       ),
       h(

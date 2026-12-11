@@ -53,6 +53,23 @@ async function boot(): Promise<void> {
     createSettings(),
   ]
 
+  // 审查项 20：给每个视图补无障碍标题与 landmark 语义。各 view 根节点是
+  // section，这里统一设置 role/aria-label 并插入视觉隐藏的 h1，不改内部布局。
+  const viewTitles: Record<string, string> = {
+    p1: '总览',
+    p2: '下载接管',
+    p3: '应用加速',
+    p4: '链路详情',
+    p5: '设置',
+  }
+  for (const v of views) {
+    const title = viewTitles[v.el.id] || '页面'
+    v.el.setAttribute('role', 'region')
+    v.el.setAttribute('aria-label', title)
+    const heading = h('h1', { class: 'sr-only' }, title)
+    v.el.insertBefore(heading, v.el.firstChild)
+  }
+
   const main = h('main', { class: 'main' }, ...views.map((v) => v.el))
   const root = document.getElementById('app')
   if (!root) throw new Error('缺少 #app 容器')

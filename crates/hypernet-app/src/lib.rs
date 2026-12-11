@@ -77,6 +77,9 @@ pub fn run() {
                 .decorations(false)
                 .resizable(true)
                 .center()
+                // 审查项 18：窗口背景与默认深色主题一致，减少启动白闪。
+                // 前端 index.html 的阻塞脚本会在首帧确定实际主题并覆盖 DOM。
+                .background_color(tauri::window::Color(27, 30, 32, 255))
                 .additional_browser_args(&webview_args())
                 .build()?;
 

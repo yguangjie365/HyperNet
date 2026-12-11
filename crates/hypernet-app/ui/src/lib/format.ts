@@ -55,6 +55,26 @@ export function pct(part: number, whole: number): number {
   return Math.round((part / whole) * 100)
 }
 
+/**
+ * 下载进度百分比（审查项 17）：未完成时封顶 99%，避免 99.6% 被四舍五入成
+ * 100% 却仍显示「进行中」的矛盾；只有终态 complete 才显示 100%。
+ */
+export function progressPct(part: number, whole: number, complete: boolean): number {
+  if (!whole) return 0
+  if (complete) return 100
+  return Math.min(99, Math.round((part / whole) * 100))
+}
+
+/** 剩余时间：不足 1 分钟显示 <1m，避免一律向上取整成「1m」（审查项 17）。 */
+export function fmtRemain(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return ''
+  const s = Math.round(seconds)
+  if (s < 60) return '<1m'
+  const m = Math.ceil(s / 60)
+  if (m < 60) return `${m}m`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
 export function pad2(n: number): string {
   return String(n).padStart(2, '0')
 }

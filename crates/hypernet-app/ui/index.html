@@ -4,6 +4,37 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>HyPerNet</title>
+    <script>
+      // 审查项 18：在首个绘制前同步确定主题，避免浅色/跟随系统用户先看到深色闪一下。
+      // 逻辑必须与 app.ts 的 initTheme() 保持一致：?theme= 强制 > localStorage > 系统偏好 > dark。
+      (function () {
+        try {
+          var forced = new URLSearchParams(location.search).get('theme')
+          var stored = localStorage.getItem('hypernet.theme')
+          var mode =
+            forced === 'light' || forced === 'dark' || forced === 'system'
+              ? forced
+              : stored === 'light' || stored === 'dark' || stored === 'system'
+                ? stored
+                : 'dark'
+          var resolved =
+            mode === 'system'
+              ? window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light'
+              : mode
+          document.documentElement.setAttribute('data-theme', resolved)
+          document.documentElement.style.colorScheme = resolved
+        } catch (e) {
+          /* 隐私保护导致 localStorage 不可用时保留默认深色 */
+        }
+      })()
+    </script>
+    <style>
+      /* 让 WebView2 背景与主题一致，进一步减少启动白闪 */
+      :root { color-scheme: dark; }
+      :root[data-theme='light'] { color-scheme: light; }
+    </style>
   </head>
   <body>
     <div id="app"></div>

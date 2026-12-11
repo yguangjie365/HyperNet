@@ -833,3 +833,13 @@ P1 剩余核心项一次做完，单测 20→28：
 - **错误态**：TUN 错误改为 `.notice-err`（危险色 + 图标 + `role="alert"`），系统代理失败改为 `.ds.is-error`，失败标签统一 `.tag.err`；琥珀只保留警告语义。
 - **token 分级**：新增 `--border-card` / `--control-border`，容器边框与控件边框分离（浅色控件 3.02–3.26:1）；新增 `.tag.ok/.warn/.err/.neutral`，`.tag.a/.b/.c` 只用于链路身份；新增 `--radius-card` 统一 10px 圆角；浅色 `--accent` 调为 `#b45309`（白字 5.02:1）、`--danger` 调为 `#b91c1c`（淡底 5.91:1）。
 - **验证**：`tsc --noEmit && vite build` 通过；浏览器实测 P1/P5 在暗/亮主题下增益徽章、端口输入、路径行与小按钮均正常呈现；release 重建 `hypernet-app`，v4.48 安装包 `HyPerNet-0.1.0-v4.48-setup.exe` 编译成功（7.88 MB，SHA256 `C30E034FE1801B927770695814DA23A333B243C2A181EDBBCB21CF75F07118B7`）。
+
+## v4.49 UI 审查剩余项收口（2026-12-11）
+
+完成 ui-ux-pro-max 审查报告的全部剩余项（8、9 残留、10、12–20）：
+
+- **入口状态统一（项 8）**：新增 `lib/entry.ts` 的 `getEntryState()` 作为唯一真源，综合 TUN 数据面、系统代理意图（localStorage）与 Core 运行状态；标题栏/状态栏/侧栏/设置面板头四处只读它，消除「系统代理空闲被误报未连接」「TUN 运行时状态栏仍写系统代理」等矛盾。
+- **排版（项 9/10）**：新增 `.lbl-cn`（中文 sans + 0.05em 字距、不转大写），全部中文分区标签切换过去，不再被 mono 的 0.16em 拉成「活 跃 任 务」；主题按钮命中区补到 44×44。
+- **体验与空态（项 12–17）**：今日统计上移为首屏固定条；总览链路卡支持第三条链路；下载/任务/规则表补齐「图标 + 说明 + 操作」空态；完成态增加「打开文件夹」主操作；服务区 TUN 改为纯状态、启停统一由入口开关负责并补「需管理员」标签；分块网格补三态图例 + hover/focus outline + 自定义 tooltip + `aria-label`；进度封顶 99%（完成前不显示 100%）、剩余时间 <1m 显示 `<1m`。
+- **首帧与可访问性（项 18–20）**：`index.html` 加阻塞式主题脚本（与 `app.ts` 逻辑一致）+ `color-scheme`，Tauri 窗口 `background_color` 设为深色减少白闪；IP/路径/管道名/错误信息放行选中复制；开关补 `role="switch"` + `aria-checked`、分段补 `aria-pressed`、导航补 `aria-current`、各视图补隐藏 `h1` 与 region 语义。
+- **验证**：`tsc --noEmit && vite build`、`cargo build --release -p hypernet-app` 均通过；浏览器实测 P1/P2/P5 暗/亮主题无溢出，入口状态、空态、图例、单一 TUN 入口均正常；v4.49 安装包 `HyPerNet-0.1.0-v4.49-setup.exe` 编译成功（7.89 MB，SHA256 `18B21E85442DD3F6596F9EC8E31E7C32087EF359EEED4FC8FC4B2A0D2A0D080B`）。
