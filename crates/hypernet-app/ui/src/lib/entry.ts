@@ -42,6 +42,27 @@ function systemProxyOn(): boolean {
   }
 }
 
+/**
+ * v4.65 严格互斥的判定真源（纯函数，便于单测）。
+ *
+ * 两个入口不能同时生效：E1 = 系统代理，E2 = TUN 数据面。
+ * - 开 E1 时若 TUN 正在运行 → 必须先停 E2（`closeBefore='tun'`）
+ * - 开 E2 时若系统代理已启用 → 必须先关 E1（`closeBefore='proxy'`）
+ * - 关闭任一入口、或目标入口本就未开 → 无需互斥动作
+ */
+export type EntryConflict = 'tun' | 'proxy' | null
+
+export function entryConflictFor(
+  target: 'proxy' | 'tun',
+  enabling: boolean,
+  tunRunning: boolean,
+  proxyOn: boolean,
+): EntryConflict {
+  if (!enabling) return null
+  if (target === 'proxy') return tunRunning ? 'tun' : null
+  return proxyOn ? 'proxy' : null
+}
+
 export function getEntryState(s: Snapshot): EntryState {
   const t = s.core.tunnel
   const linkCount = s.links.filter((l) => l.enabled && l.up).length

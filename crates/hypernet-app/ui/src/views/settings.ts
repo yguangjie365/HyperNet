@@ -2,7 +2,7 @@
 
 import { h, icon, replace } from '../lib/dom'
 import { app } from '../lib/app'
-import { getEntryState } from '../lib/entry'
+import { entryConflictFor, getEntryState } from '../lib/entry'
 import { linkColor } from '../lib/link'
 import { fmtSpeed } from '../lib/format'
 import type { LinkId, Snapshot } from '../lib/types'
@@ -150,7 +150,15 @@ export function createSettings(): View {
   // 流量入口区的 TUN 开关与「服务与权限」区的启动按钮共用同一真实逻辑，
   // 不再是一个点了没反应的假开关。
   const entryTunnelSw = switchEl(false, () => void toggleTunnel())
-  let tunnelBusy = false
+  /**
+   * v4.65：E1/E2 严格互斥入口锁。
+   *
+   * 两个开关共用一把 busy 锁，避免「关 E2 → 开 E1」的多步流程被用户连点
+   * 打断；互斥对象由各自流程在真正变更前读取，成功后即写入真源：
+   * - E1 真源 = localStorage hypernet.sysproxy（getEntryState 读它）
+   * - E2 真源 = core.tunnel.running（Core 快照，下一轮 core_probe 回填）
+   */
+  let entryBusy = false
   let tunnelError = ''
 
   // ---- E1 系统代理（HTTP/HTTPS，HKCU）----
@@ -163,7 +171,6 @@ export function createSettings(): View {
   let sysProxyPort =
     Number.isInteger(storedPort) && storedPort >= 1024 && storedPort <= 65535 ? storedPort : 8080
   let sysProxyOn = localStorage.getItem(SYS_PROXY_KEY) === '1'
-  let sysProxyBusy = false
   const sysProxyPortInput = h('input', {
     class: 'inp-sm',
     type: 'number',
@@ -245,7 +252,7 @@ export function createSettings(): View {
   })()
 
   async function toggleSysProxy(): Promise<void> {
-    if (sysProxyBusy) return
+    if (entryBusy) return
     const target = !sysProxyOn
     const port = Number(sysProxyPortInput.value)
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
@@ -253,61 +260,59 @@ export function createSettings(): View {
       sysProxySw.classList.toggle('on', sysProxyOn)
       return
     }
-    sysProxyPort = port
-    localStorage.setItem(SYS_PROXY_PORT_KEY, String(port))
-    sysProxyBusy = true
+    entryBusy = true
     sysProxySw.classList.toggle('on', target)
     setSysProxyStatus(target ? '正在启用…' : '正在关闭…')
     try {
       const mod = await import('@tauri-apps/api/core')
-      // E2(TUN) 运行时内置代理由数据面托管，Core 明确拒绝独立 proxy.start/stop。
-      // 旧实现无条件调用，导致「先开 E2 再开 E1」报错，而反序正常——顺序依赖。
-      // 修复：数据面运行时 E1 开关只负责系统代理注册，端口取 Core 实际监听值，
-      // 不碰代理生命周期；关闭时同理跳过 proxy_stop。两个顺序最终状态一致。
+      // v4.65 严格互斥：开 E1 前必须先停 E2。tunnel.stop 保留代理运行，
+      // 所以下面的 proxy_start 走 ensure_proxy 幂等复用/重建，不会冲突。
       const tunnelRunning = app.snapshot.core.tunnel?.running === true
+      if (entryConflictFor('proxy', target, tunnelRunning, sysProxyOn) === 'tun') {
+        setSysProxyStatus('正在关闭 TUN 数据面…')
+        const stopped = await mod.invoke<{ ok: boolean; error?: string }>('tunnel_stop')
+        if (stopped && stopped.ok === false && stopped.error) {
+          throw new Error(`关闭 E2 失败：${stopped.error}`)
+        }
+        tunnelError = ''
+        entryTunnelSw.classList.remove('on')
+      }
       let effectivePort = port
       if (target) {
-        if (tunnelRunning) {
-          effectivePort = app.snapshot.core.tunnel?.proxy_port
-            ?? app.snapshot.core.proxy?.port
-            ?? port
-          if (!Number.isInteger(effectivePort) || effectivePort < 1024 || effectivePort > 65535) {
-            throw new Error('数据面代理端口未知，请稍后重试或先停止 TUN')
-          }
-        } else {
-          const started = await mod.invoke<{ ok: boolean; error?: string }>('proxy_start', {
-            port,
-            ifIndices: app.source.enabledIfIndices(),
-          })
-          if (!started.ok) throw new Error(started.error || '代理启动失败')
+        // E2 刚被关闭（或本就未开）：独立启动代理并注册系统代理。
+        const started = await mod.invoke<{ ok: boolean; error?: string }>('proxy_start', {
+          port,
+          ifIndices: app.source.enabledIfIndices(),
+        })
+        if (started && started.ok === false && started.error) {
+          throw new Error(started.error)
         }
+        effectivePort = port
         await mod.invoke('system_proxy_enable', { port: effectivePort })
-        // 回填数据面真实端口，避免输入框保留一个并未监听的端口误导用户。
         sysProxyPort = effectivePort
         sysProxyPortInput.value = String(effectivePort)
         localStorage.setItem(SYS_PROXY_PORT_KEY, String(effectivePort))
         localStorage.setItem(SYS_PROXY_ENABLED_PORT_KEY, String(effectivePort))
       } else {
         await mod.invoke('system_proxy_disable')
-        if (!tunnelRunning) await mod.invoke('proxy_stop')
         localStorage.removeItem(SYS_PROXY_ENABLED_PORT_KEY)
       }
       sysProxyOn = target
       localStorage.setItem(SYS_PROXY_KEY, target ? '1' : '0')
       setSysProxyStatus(target
-        ? `已启用 · 127.0.0.1:${effectivePort}（HTTP/HTTPS）${tunnelRunning ? ' · 代理由 TUN 数据面托管' : ''}`
+        ? `已启用 · 127.0.0.1:${effectivePort}（HTTP/HTTPS）`
         : '未启用 · HTTP/HTTPS 走直连')
     } catch (e) {
       sysProxySw.classList.toggle('on', sysProxyOn)
       setSysProxyStatus(`切换失败：${e instanceof Error ? e.message : String(e)}`, true)
     } finally {
-      sysProxyBusy = false
+      entryBusy = false
     }
   }
 
   async function toggleTunnel(): Promise<void> {
-    if (tunnelBusy) return
-    tunnelBusy = true
+    if (entryBusy) return
+    entryBusy = true
     entryTunnelSw.style.opacity = '0.5'
     // TUN 启动失败最常见的原因是 Core 进程（不是 UI）没提权。旧实现把
     // 错误静默吞掉，用户只看到"开关没反应"，无法自行排障。
@@ -315,6 +320,20 @@ export function createSettings(): View {
     try {
       const mod = await import('@tauri-apps/api/core')
       const running = app.snapshot.core.tunnel?.running === true
+      if (entryConflictFor('tun', !running, running, sysProxyOn) === 'proxy') {
+        // v4.65 严格互斥：开 E2 前必须先关 E1（还原系统代理 + 停内置代理）。
+        // 两步都完成后再启动 TUN，避免两者同时注册出口。
+        await mod.invoke('system_proxy_disable')
+        const stopped = await mod.invoke<{ ok: boolean; error?: string }>('proxy_stop')
+        if (stopped && stopped.ok === false && stopped.error) {
+          throw new Error(`关闭 E1 失败：${stopped.error}`)
+        }
+        sysProxyOn = false
+        sysProxySw.classList.remove('on')
+        localStorage.setItem(SYS_PROXY_KEY, '0')
+        localStorage.removeItem(SYS_PROXY_ENABLED_PORT_KEY)
+        setSysProxyStatus('未启用 · HTTP/HTTPS 走直连')
+      }
       const cmd = running ? 'tunnel_stop' : 'tunnel_start'
       // 启动时带上用户已启用的链路子集：禁用 LAN 后新建的 TUN/代理池
       // 不再把 LAN 偷偷加回来。stop 不需要参数。
@@ -326,7 +345,7 @@ export function createSettings(): View {
     } catch (e) {
       tunnelError = e instanceof Error ? e.message : String(e)
     }
-    tunnelBusy = false
+    entryBusy = false
     entryTunnelSw.style.opacity = ''
     paintTunnelError()
   }
@@ -530,7 +549,16 @@ export function createSettings(): View {
 
   function update(s: Snapshot): void {
     // 系统代理可能被后台守卫关闭（Core 退出/代理停止），保持开关同步
-    const sysOn = localStorage.getItem(SYS_PROXY_KEY) === '1'
+    let sysOn = localStorage.getItem(SYS_PROXY_KEY) === '1'
+    // v4.65 互斥不变式：E2(TUN) 运行时 E1 必须为关。外部（CLI/服务）启动
+    // TUN 时 localStorage 可能仍留着 E1=1，这里强制校正真源与开关，
+    // 保证 getEntryState 读到的也是唯一生效的入口。
+    const tunRunning = s.core.tunnel?.running === true
+    if (tunRunning && sysOn) {
+      sysOn = false
+      localStorage.setItem(SYS_PROXY_KEY, '0')
+      localStorage.removeItem(SYS_PROXY_ENABLED_PORT_KEY)
+    }
     if (sysOn !== sysProxyOn) {
       sysProxyOn = sysOn
       sysProxySw.classList.toggle('on', sysOn)
