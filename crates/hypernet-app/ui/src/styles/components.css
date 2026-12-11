@@ -282,39 +282,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* v4.62：链路卡只保留延迟一项（速率已在 Hero 展示），单列避免右侧留空。 */
-.card-metrics {
-  display: grid;
-  grid-template-columns: 1fr;
-  padding-top: 12px;
-  border-top: 1px solid var(--border-subtle);
-}
-.metric {
-  min-width: 0;
-}
-.card-k {
-  font-family: var(--font-mono);
-  font-size: max(10.5px, calc(8.5px * var(--ui-font-scale)));
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--text-tertiary);
-  margin-bottom: 4px;
-}
-.card-n {
-  font-family: var(--font-mono);
-  font-size: calc(18px * var(--ui-font-scale));
-  font-weight: var(--fw-semibold);
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-}
-.card-n small {
-  font-size: max(10.5px, calc(9.5px * var(--ui-font-scale)));
-  font-weight: var(--fw-medium);
-  color: var(--text-secondary);
-  margin-left: 3px;
-  letter-spacing: 0;
-}
-
 .card-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -492,11 +459,17 @@
   margin-top: 3px;
   letter-spacing: 0.02em;
 }
+/* v4.64：左侧文字块吃掉剩余空间，保证右侧状态标签贴齐面板右边缘。 */
+.srow .sc {
+  flex: 1;
+  min-width: 0;
+}
 .srow .rt {
   margin-left: auto;
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: none;
 }
 
 /* ---------- 分段控件 ---------- */
@@ -657,10 +630,6 @@
   color: var(--text-secondary);
   line-height: 1.6;
 }
-.lat-n {
-  font-size: calc(14px * var(--ui-font-scale));
-}
-
 /* ---------- 滑块 ---------- */
 .slider {
   height: 6px;

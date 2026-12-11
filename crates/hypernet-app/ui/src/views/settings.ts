@@ -477,13 +477,14 @@ export function createSettings(): View {
           { class: 'srow' },
           h(
             'div',
-            null,
+            { class: 'sc' },
             h('div', { class: 'nm' }, '数据面（TUN + 分流）'),
             h('div', { class: 'ds' }, 'tun2socks + Wintun + /1 路由 · 经 Core 托管 · 启停请用上方入口开关'),
+            // 错误提示归入左侧文字块，避免占用 .rt 后的 flex 空间导致状态标签无法贴右。
+            tunnelNote,
           ),
           // 审查项 15：服务区只做状态/诊断，启停统一由「流量入口模式」的开关负责。
           h('div', { class: 'rt' }, tunnelTag),
-          tunnelNote,
         ),
         h(
           'div',

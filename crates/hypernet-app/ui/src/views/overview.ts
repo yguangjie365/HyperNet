@@ -42,7 +42,6 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
   const name = h('div', { class: 'card-name' }, l.name)
   const state = h('span', { class: 'card-state' })
   const kind = h('div', { class: 'card-kind' }, l.kind)
-  const latVal = h('div', { class: 'card-n lat-n' })
 
   // v4.59：把原本挤在一行的网卡名/IP/IfIndex 拆成带标签的信息区，
   // 长网卡名与地址各自独立截断，鼠标悬浮可看全文。
@@ -60,13 +59,8 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
     { class: 'card' },
     h('div', { class: 'card-head' }, dot, name, state, kind),
     info,
-    // v4.62：链路卡不再重复展示「当前速率」——Hero 顶部已按链路显示实时速率，
-    // 这里再写一遍既冗余又多一次每帧 DOM 更新。只保留延迟（低频、非 Hero 覆盖）。
-    h(
-      'div',
-      { class: 'card-metrics' },
-      h('div', { class: 'metric' }, h('div', { class: 'card-k' }, '延迟'), latVal),
-    ),
+    // v4.64：链路卡不再展示延迟——数据面不做主动探测，该字段恒为"—"，
+    // 只是无效占位。速率（Hero 已展示）与延迟都已移除，卡片只保留真实信息。
   )
 
   function update(v: Link): void {
@@ -87,11 +81,6 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
     indexVal.textContent = v.ifIndex > 0 ? `IfIndex ${v.ifIndex}` : '—'
     indexVal.title = v.guid ? `GUID ${v.guid}` : '无接口 GUID'
 
-    replace(latVal, v.latencyMs == null ? '—' : String(v.latencyMs), h('small', null, v.latencyMs == null ? '' : 'ms'))
-    // v4.58 UX：与链路详情页一致，"—"要说明来源，避免误以为是加载失败。
-    latVal.title = v.latencyMs == null
-      ? '当前数据面不做主动延迟探测，"—" 表示无实测数据，并非加载失败'
-      : '来自客户端实测的 RTT'
     el.style.opacity = online ? '1' : '0.62'
   }
 
