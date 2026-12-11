@@ -15,9 +15,13 @@
 //! - 零流量不等于零容量，调度不得把无样本路径判死（与 v4.67 口径一致）；
 //! - 第一版不做 FEC / 预测调度，先做可靠发送、确认、重组、故障迁移。
 
+pub mod codec;
+pub mod e2e;
 pub mod frame;
 pub mod reassembly;
+pub mod scheduler;
 pub mod traits;
+pub mod transport;
 
 /// 客户端侧（Windows）：负责按物理网卡建立多条 UDP 路径。
 pub mod client {

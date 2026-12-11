@@ -12,3 +12,4 @@ description = "E3 prototype: multipath QUIC tunnel (Windows client + Linux VPS s
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
