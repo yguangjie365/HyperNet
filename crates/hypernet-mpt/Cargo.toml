@@ -13,3 +13,7 @@ description = "E3 prototype: multipath QUIC tunnel (Windows client + Linux VPS s
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+quinn = "0.11"
+rcgen = "0.13"
+rustls = { version = "0.23", features = ["ring"] }

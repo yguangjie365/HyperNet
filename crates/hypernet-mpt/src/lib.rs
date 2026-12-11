@@ -18,6 +18,8 @@
 pub mod codec;
 pub mod e2e;
 pub mod frame;
+pub mod quic;
+pub mod quic_e2e;
 pub mod reassembly;
 pub mod scheduler;
 pub mod traits;
