@@ -856,7 +856,7 @@ P1 剩余核心项一次做完，单测 20→28：
 
 - **现场证据**：安装 v4.50 后用户禁用 LAN、只保留 WLAN，下载 Everything 安装包仍在下载页显示「未归属」。运行中的 Core `download.list` 显示 `egress=[]`、`per_egress_bytes=[["",1998736]]`；`engine.tunnel.status` / `engine.proxy.status` 均为 `running=false`，界面标题栏也显示「入口未启用」。
 - **根因**：v4.50 的链路开关只把 IfIndex 子集应用到**已经运行**的数据面；TUN 与系统代理都未启动时，`set_link_indices` 直接返回 ok，Core 出口池仍为空，`download.start` 只能直连。引擎如实把直连字节记为空出口 IP，UI 既有映射只能显示为「未归属」。此前「今日加速 / 峰值速率」还把这类直连字节统计进去，进一步误导。
-- **出口池自动准备**：链路开关现在在数据面未启动时，以用户勾选的物理网卡子集启动 Core 内置代理（不写 HKCU 系统代理、不建 TUN、不需管理员），使接管下载能拿到真实源 IP 并按 WLAN/LAN 归属。若启动失败，错误回传到 Tauri 日志，不静默假装成功。
+- **出口池自动准备**：链路开关现在在数据面未启动时，以用户勾选的物理网卡子集启动 Core 内置代理（不写 HKCU 系统代理、不建 TUN、不需管理员），使接管下载能拿到真实源 IP 并按 WLAN/LAN 归属。启动时也会应用已持久化的链路选择，用户安装后直接下载无需再拨一次开关。若启动失败，错误回传到 Tauri 日志，不静默假装成功。
 - **真实入口状态**：`core_probe` 新增 `engine.proxy.status` 透传；`getEntryState()` 优先 TUN，其次「内置代理 + 系统代理」，再其次「内置代理已就绪但系统代理未启用（显示"链路就绪"）」，不再在出口池已工作时仍显示「入口未启用」。设置页出口池健康行在 TUN 未运行时回退读取 `proxy.egress`。
 - **直连如实展示**：空出口 IP 的接管任务标记为 `direct`，下载页显示琥珀提示「当前下载走系统直连」、贡献/表格/连接明细显示「直连（入口未启用）」；总览任务标签显示「直连未加速」。直连任务不再计入今日加速流量、峰值速率与链路回填速率，只保留完成数量统计。
-- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.51 安装包 `HyPerNet-0.1.0-v4.51-setup.exe` 编译成功（7.54 MB，SHA256 `E93A19BAF5F8D95225107A6580B0E9A0E85C0DA29E7181A0BDC8843138D8B919`）。
+- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.51 安装包 `HyPerNet-0.1.0-v4.51-setup.exe` 编译成功（7.53 MB，SHA256 `EE39781EDCCF85DE06870A166B60056A1C6EAE08D43DDA8D5865371CA921D9E9`）。

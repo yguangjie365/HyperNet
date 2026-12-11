@@ -578,6 +578,9 @@ class MockSource implements DataSource {
       probeFailed: false,
     },
     }
+    // v4.51：启动时也要把已持久化的链路选择应用到 Core。否则用户安装后
+    // 直接下载（没再去设置页拨开关）时出口池仍为空，任务只能走直连。
+    if (tauri && this.enabledIfIndices().length > 0) void this.applyLinkSelection()
   }
 
   snapshot(): Snapshot {
