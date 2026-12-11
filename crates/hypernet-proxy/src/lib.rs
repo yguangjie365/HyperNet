@@ -25,7 +25,9 @@
 
 pub mod clientid;
 pub mod egress;
+pub mod link_quality;
 pub mod scheduler;
+pub mod traffic_class;
 pub mod http;
 pub mod socks5;
 

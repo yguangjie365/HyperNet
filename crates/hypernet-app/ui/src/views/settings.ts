@@ -658,7 +658,11 @@ export function createSettings(): View {
           const io = e.upload_bytes || e.download_bytes
             ? ` · ↑${fmtSpeed((e.upload_bytes ?? 0) / 1024 / 1024)} ↓${fmtSpeed((e.download_bytes ?? 0) / 1024 / 1024)}`
             : ''
-          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy} · ${rate}${io}`
+          // v4.67：仅在有实测样本时显示 RTT，避免把无样本的 0ms 当成实测值。
+          const q = (e.confidence ?? 0) > 0 && (e.rtt_ms ?? 0) > 0
+            ? ` · RTT ${Math.round(e.rtt_ms ?? 0)}ms`
+            : ''
+          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy} · ${rate}${io}${q}`
           if (e.cooling) return `${base} · 冷却 ${Math.ceil(e.cooldown_left_ms / 1000)}s`
           return e.consec_fail > 0 ? `${base} · 失败 ${e.consec_fail} 次` : `${base} · 正常`
         })

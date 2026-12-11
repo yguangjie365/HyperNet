@@ -351,6 +351,15 @@ pub struct EgressHealthResult {
     /// v4.66：该出口累计下行字节（旧版本缺省 0）。
     #[serde(default)]
     pub download_bytes: u64,
+    /// v4.67：链路质量（旧版本缺省 0；样本不足时 confidence=0）。
+    #[serde(default)]
+    pub rtt_ms: f64,
+    #[serde(default)]
+    pub loss_rate: f64,
+    #[serde(default)]
+    pub health_score: f64,
+    #[serde(default)]
+    pub confidence: f64,
 }
 
 /// `engine.status` 结果。

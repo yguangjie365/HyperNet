@@ -63,6 +63,8 @@ pub struct EgressPool {
     app_bytes: AppBytesHandle,
     /// v4.66：每出口的上行/下行累计字节（不区分进程，用于链路容量估计与诊断）。
     io_bytes: Vec<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
+    /// v4.67：链路质量采样（RTT/抖动/丢包/置信度），由 HealthProber 写入。
+    quality: Arc<crate::link_quality::LinkQualityManager>,
 }
 
 impl EgressPool {
@@ -101,6 +103,7 @@ impl EgressPool {
                     )
                 })
                 .collect(),
+            quality: Arc::new(crate::link_quality::LinkQualityManager::new(if_indices)),
         })
     }
 
@@ -194,6 +197,11 @@ impl EgressPool {
                 down.load(std::sync::atomic::Ordering::Relaxed),
             )
         })
+    }
+
+    /// v4.67：链路质量管理器（HealthProber 采样写入，UI/调度只读）。
+    pub fn quality(&self) -> &Arc<crate::link_quality::LinkQualityManager> {
+        &self.quality
     }
 
     /// `idx` 出口的滑动窗口吞吐（B/s）。
@@ -301,6 +309,40 @@ impl EgressPool {
         Err(last_err.unwrap_or_else(|| std::io::Error::other("无探测目标")))
             .with_context(|| format!("出口 {} 探测失败", adapter.name))
     }
+
+    /// v4.67：带 RTT 的探测。返回 `(rtt_ms, ok)`，供链路质量管理器采样。
+    /// 逐目标计时，任一成功即返回该目标耗时；全部失败时 rtt 为 None。
+    pub fn probe_rtt(&self, idx: usize, timeout: Duration) -> (Option<f64>, bool) {
+        let targets = [
+            SocketAddrV4::new(std::net::Ipv4Addr::new(223, 5, 5, 5), 53),
+            SocketAddrV4::new(std::net::Ipv4Addr::new(114, 114, 114, 114), 53),
+        ];
+        let adapter = match self.adapters.get(idx) {
+            Some(a) => a,
+            None => return (None, false),
+        };
+        let src = match adapter.ipv4 {
+            Some(v) => v,
+            None => return (None, false),
+        };
+        for target in targets {
+            let sock = match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if sock.bind(&SockAddr::from(SocketAddrV4::new(src, 0))).is_err() {
+                continue;
+            }
+            if set_unicast_if(&sock, adapter.if_index, ByteOrder::Network).is_err() {
+                continue;
+            }
+            let t0 = Instant::now();
+            if sock.connect_timeout(&SockAddr::from(target), timeout).is_ok() {
+                return (Some(t0.elapsed().as_secs_f64() * 1000.0), true);
+            }
+        }
+        (None, false)
+    }
 }
 
 /// 解析 `host` 为 IPv4：优先字面量，失败则走系统解析（**仅 TCP 用**）。
@@ -388,6 +430,35 @@ mod link_failure_tests {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+
+    fn q(health: f64, conf: f64) -> Option<crate::link_quality::LinkQuality> {
+        Some(crate::link_quality::LinkQuality {
+            if_index: 1,
+            rtt_ms: 20.0,
+            jitter_ms: 1.0,
+            loss_rate: 0.0,
+            up_bps: 0.0,
+            down_bps: 0.0,
+            health_score: health,
+            confidence: conf,
+        })
+    }
+
+    #[test]
+    fn quality_fusion_skips_low_confidence() {
+        // v4.67：样本不足时不能用质量分误伤容量。
+        let ema = vec![Some(100.0), Some(100.0)];
+        let out = apply_quality_to_capacity(&ema, &[q(0.0, 0.1), q(0.0, 0.9)]);
+        assert_eq!(out[0], Some(100.0), "低置信度不改容量");
+        assert_eq!(out[1], Some(50.0), "高置信度质量 0 → 降到 0.5 倍");
+    }
+
+    #[test]
+    fn quality_fusion_never_zeroes_capacity() {
+        let ema = vec![Some(80.0)];
+        let out = apply_quality_to_capacity(&ema, &[q(0.0, 1.0)]);
+        assert_eq!(out[0], Some(40.0), "最差质量也只降到 0.5 倍，不归零");
+    }
 
     #[test]
     fn meter_accumulates_within_same_second() {
@@ -636,6 +707,38 @@ impl ThroughputMeter {
 /// 返回**相对权重**（最大者为 1.0），慢链路相对比例不低于
 /// [`AUTO_WEIGHT_MIN`]。绝对值无意义，SWRR 只消费相对比例，
 /// 约束必须作用在比例上（对归一化后的绝对值做 clamp 无效）。
+/// v4.67：把链路质量分融合进容量估计（仅高置信度样本生效）。
+///
+/// - `confidence < 0.3` 或 `health_score` 非有限：不改容量（样本不足不可误伤）；
+/// - 质量差（health_score 低）按 `[QUALITY_MIN_FACTOR, 1.0]` 线性降权；
+/// - 不直接置零，配合 AdaptiveAllocator 的步长封顶实现平滑降权。
+pub const QUALITY_MIN_FACTOR: f64 = 0.5;
+pub const QUALITY_MIN_CONFIDENCE: f64 = 0.3;
+
+pub fn apply_quality_to_capacity(
+    ema: &[Option<f64>],
+    quality: &[Option<crate::link_quality::LinkQuality>],
+) -> Vec<Option<f64>> {
+    ema.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let cap = match v { Some(c) => *c, None => return None };
+            let q = match quality.get(i).and_then(|q| q.as_ref()) {
+                Some(q) => q,
+                None => return Some(cap),
+            };
+            if !q.confidence.is_finite() || q.confidence < QUALITY_MIN_CONFIDENCE
+                || !q.health_score.is_finite()
+            {
+                return Some(cap);
+            }
+            let factor = QUALITY_MIN_FACTOR
+                + (1.0 - QUALITY_MIN_FACTOR) * q.health_score.clamp(0.0, 1.0);
+            Some(cap * factor)
+        })
+        .collect()
+}
+
 pub fn auto_weights(ema: &[Option<f64>]) -> Option<Vec<f64>> {
     if ema.len() < 2 || ema.iter().any(Option::is_none) {
         return None;
@@ -814,9 +917,14 @@ impl AutoWeighter {
                             None => tput,
                         });
                     }
-                    let total: f64 = ema.iter().map(|v| v.unwrap_or(0.0)).sum();
+                    // v4.67：仅在质量样本可信时按 health_score 降权，样本不足不改。
+                    let quality: Vec<Option<crate::link_quality::LinkQuality>> = (0..n)
+                        .map(|i| pool.quality().snapshot(i))
+                        .collect();
+                    let adjusted = apply_quality_to_capacity(&ema, &quality);
+                    let total: f64 = adjusted.iter().map(|v| v.unwrap_or(0.0)).sum();
                     // observe 内部已处理吞吐守卫（回退均分 + 冷却）与步长封顶。
-                    allocator.observe(&ema, total, Instant::now());
+                    allocator.observe(&adjusted, total, Instant::now());
                     for (i, weight) in allocator.weights().iter().enumerate() {
                         pool.scheduler().set_weight_auto(i, *weight);
                     }
@@ -863,7 +971,13 @@ impl HealthProber {
                             continue;
                         }
                         last_probe[idx] = Some(now);
-                        if pool.probe(idx, PROBE_TIMEOUT).is_ok() {
+                        // v4.67：探测结果连 RTT 一起写入链路质量管理器。
+                        let (rtt, ok) = pool.probe_rtt(idx, PROBE_TIMEOUT);
+                        pool.quality().record(
+                            idx,
+                            crate::link_quality::QualitySample::probe(rtt, ok),
+                        );
+                        if ok {
                             // 提前解除冷却（report_success 同时清零失败计数）
                             pool.scheduler().report_success(idx);
                         }

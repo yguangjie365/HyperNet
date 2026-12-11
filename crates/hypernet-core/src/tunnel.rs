@@ -461,6 +461,10 @@ impl TunnelManager {
                     bytes_per_sec: p.pool.throughput(i),
                     upload_bytes: p.pool.io_totals(i).0,
                     download_bytes: p.pool.io_totals(i).1,
+                    rtt_ms: p.pool.quality().snapshot(i).map(|q| q.rtt_ms).unwrap_or(0.0),
+                    loss_rate: p.pool.quality().snapshot(i).map(|q| q.loss_rate).unwrap_or(0.0),
+                    health_score: p.pool.quality().snapshot(i).map(|q| q.health_score).unwrap_or(0.5),
+                    confidence: p.pool.quality().snapshot(i).map(|q| q.confidence).unwrap_or(0.0),
                 })
                 .collect()
         });
@@ -634,6 +638,10 @@ impl TunnelManager {
                         bytes_per_sec: p.pool.throughput(i),
                         upload_bytes: p.pool.io_totals(i).0,
                         download_bytes: p.pool.io_totals(i).1,
+                        rtt_ms: p.pool.quality().snapshot(i).map(|q| q.rtt_ms).unwrap_or(0.0),
+                        loss_rate: p.pool.quality().snapshot(i).map(|q| q.loss_rate).unwrap_or(0.0),
+                        health_score: p.pool.quality().snapshot(i).map(|q| q.health_score).unwrap_or(0.5),
+                        confidence: p.pool.quality().snapshot(i).map(|q| q.confidence).unwrap_or(0.0),
                     })
                     .collect();
                 ProxyStatus {

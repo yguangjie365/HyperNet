@@ -178,6 +178,11 @@ export interface Snapshot {
             /** v4.66 出口累计上/下行字节 */
             upload_bytes?: number
             download_bytes?: number
+            /** v4.67 链路质量（样本不足 confidence=0） */
+            rtt_ms?: number
+            loss_rate?: number
+            health_score?: number
+            confidence?: number
           }[]
         | null
     } | null
@@ -197,6 +202,10 @@ export interface Snapshot {
             bytes_per_sec?: number
             upload_bytes?: number
             download_bytes?: number
+            rtt_ms?: number
+            loss_rate?: number
+            health_score?: number
+            confidence?: number
           }[]
         | null
     } | null
