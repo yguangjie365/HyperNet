@@ -260,23 +260,42 @@ export function createSettings(): View {
     setSysProxyStatus(target ? '正在启用…' : '正在关闭…')
     try {
       const mod = await import('@tauri-apps/api/core')
+      // E2(TUN) 运行时内置代理由数据面托管，Core 明确拒绝独立 proxy.start/stop。
+      // 旧实现无条件调用，导致「先开 E2 再开 E1」报错，而反序正常——顺序依赖。
+      // 修复：数据面运行时 E1 开关只负责系统代理注册，端口取 Core 实际监听值，
+      // 不碰代理生命周期；关闭时同理跳过 proxy_stop。两个顺序最终状态一致。
+      const tunnelRunning = app.snapshot.core.tunnel?.running === true
+      let effectivePort = port
       if (target) {
-        const started = await mod.invoke<{ ok: boolean; error?: string }>('proxy_start', {
-          port,
-          ifIndices: app.source.enabledIfIndices(),
-        })
-        if (!started.ok) throw new Error(started.error || '代理启动失败')
-        await mod.invoke('system_proxy_enable', { port })
-        localStorage.setItem(SYS_PROXY_ENABLED_PORT_KEY, String(port))
+        if (tunnelRunning) {
+          effectivePort = app.snapshot.core.tunnel?.proxy_port
+            ?? app.snapshot.core.proxy?.port
+            ?? port
+          if (!Number.isInteger(effectivePort) || effectivePort < 1024 || effectivePort > 65535) {
+            throw new Error('数据面代理端口未知，请稍后重试或先停止 TUN')
+          }
+        } else {
+          const started = await mod.invoke<{ ok: boolean; error?: string }>('proxy_start', {
+            port,
+            ifIndices: app.source.enabledIfIndices(),
+          })
+          if (!started.ok) throw new Error(started.error || '代理启动失败')
+        }
+        await mod.invoke('system_proxy_enable', { port: effectivePort })
+        // 回填数据面真实端口，避免输入框保留一个并未监听的端口误导用户。
+        sysProxyPort = effectivePort
+        sysProxyPortInput.value = String(effectivePort)
+        localStorage.setItem(SYS_PROXY_PORT_KEY, String(effectivePort))
+        localStorage.setItem(SYS_PROXY_ENABLED_PORT_KEY, String(effectivePort))
       } else {
         await mod.invoke('system_proxy_disable')
-        await mod.invoke('proxy_stop')
+        if (!tunnelRunning) await mod.invoke('proxy_stop')
         localStorage.removeItem(SYS_PROXY_ENABLED_PORT_KEY)
       }
       sysProxyOn = target
       localStorage.setItem(SYS_PROXY_KEY, target ? '1' : '0')
       setSysProxyStatus(target
-        ? `已启用 · 127.0.0.1:${port}（HTTP/HTTPS）`
+        ? `已启用 · 127.0.0.1:${effectivePort}（HTTP/HTTPS）${tunnelRunning ? ' · 代理由 TUN 数据面托管' : ''}`
         : '未启用 · HTTP/HTTPS 走直连')
     } catch (e) {
       sysProxySw.classList.toggle('on', sysProxyOn)
