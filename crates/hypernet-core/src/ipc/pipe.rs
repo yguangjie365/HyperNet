@@ -2,7 +2,10 @@
 //!
 //! 设计要点：
 //! - 服务端实例用 `PIPE_REJECT_REMOTE_CLIENTS`，远端无法连接。
-//! - DACL 通过 SDDL 显式设置：SYSTEM / Administrators 完全控制，Authenticated Users 读写。
+//! - DACL 通过 SDDL 显式设置：SYSTEM / Administrators 完全控制，交互用户（IU）读写。
+//!   注意 `IU` 是 Interactive Users 而非 Authenticated Users；服务模式下由
+//!   `service_sddl()` 按安装用户 SID 收紧，缺 `install.sid` 时 fail-closed
+//!   （仅 SYSTEM/Administrators，不回退 IU），见 `DEFAULT_SDDL` / `service_sddl_with`。
 //! - 阻塞模式（PIPE_WAIT），每连接一线程；连接数上限由实例数控制。
 //! - 读侧按行切分，处理粘包与半包。
 

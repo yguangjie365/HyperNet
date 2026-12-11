@@ -309,9 +309,41 @@ fn tunnel_if_indices() -> Vec<u32> {
         .unwrap_or_default()
         .into_iter()
         .filter(|a| a.is_candidate() && !a.looks_virtual)
-        .take(3)
+        // 审查 H-01：原实现在此硬编码 `.take(3)`，会在动态枚举路径静默
+        // 截断候选出口。UI 侧链路选择最多 3 条，但两侧过滤规则不同
+        // （UI 排除蓝牙/Hyper-V 等、Core 仅按 is_candidate+looks_virtual），
+        // 排序靠后的用户勾选链路可能被无条件丢弃，且 resolve_if_indices
+        // 只判空不判缺失，形成"上层成功、下层未生效"。这里返回全部候选，
+        // 由 resolve_requested_indices 按用户子集精确校验并 fail-closed。
         .map(|a| a.if_index)
         .collect()
+}
+
+/// 把用户勾选的 IfIndex 子集映射到当前候选物理网卡集合（纯函数，便于单测）。
+///
+/// fail-closed：只要 want 中有任一 IfIndex 不在 allowed 中（已拔掉、被判为
+/// 虚拟网卡、或枚举变化），就返回 Err 并列出被拒项，不静默丢弃后仍报成功。
+fn resolve_requested_indices(want: &[u32], allowed: &[u32]) -> Result<Vec<u32>, String> {
+    let picked: Vec<u32> = allowed
+        .iter()
+        .copied()
+        .filter(|i| want.contains(i))
+        .collect();
+    if picked.is_empty() {
+        return Err("所选链路没有可用物理网卡，至少保留一条已启用链路".into());
+    }
+    let rejected: Vec<u32> = want
+        .iter()
+        .copied()
+        .filter(|i| !allowed.contains(i))
+        .collect();
+    if !rejected.is_empty() {
+        return Err(format!(
+            "所选链路含不可用网卡（IfIndex {:?}），请刷新链路列表后重试",
+            rejected
+        ));
+    }
+    Ok(picked)
 }
 
 /// 解析实际启用的出口 IfIndex。
@@ -325,11 +357,7 @@ fn resolve_if_indices(
 ) -> Result<Vec<u32>, String> {
     if let Some(want) = requested {
         let allowed = tunnel_if_indices();
-        let picked: Vec<u32> = allowed.into_iter().filter(|i| want.contains(i)).collect();
-        if picked.is_empty() {
-            return Err("所选链路没有可用物理网卡，至少保留一条已启用链路".into());
-        }
-        return Ok(picked);
+        return resolve_requested_indices(&want, &allowed);
     }
     if !cfg.if_indices.is_empty() {
         return Ok(cfg.if_indices.clone());
@@ -733,5 +761,31 @@ mod tests {
         ));
         assert!(!is_real_extension_origin("chrome-extension://short/"));
         assert!(!is_real_extension_origin("https://example.com"));
+    }
+
+    // 审查 H-01：用户勾选链路不得被静默丢弃。
+    #[test]
+    fn requested_indices_all_allowed() {
+        let picked = resolve_requested_indices(&[11, 14], &[11, 14, 20]).unwrap();
+        assert_eq!(picked, vec![11, 14]);
+    }
+
+    #[test]
+    fn requested_indices_rejects_missing_link_no_silent_drop() {
+        // 勾选第 4 条链路（20）不在候选集中：必须报错，而不是静默返回前 3 条。
+        let err = resolve_requested_indices(&[11, 14, 20], &[11, 14]).unwrap_err();
+        assert!(err.contains("20"), "错误信息应列出被拒的 IfIndex: {err}");
+    }
+
+    #[test]
+    fn requested_indices_all_missing_fails_closed() {
+        assert!(resolve_requested_indices(&[99], &[11, 14]).is_err());
+    }
+
+    #[test]
+    fn requested_indices_preserves_allowed_order() {
+        // 输出按候选枚举顺序，与下游出口池顺序一致。
+        let picked = resolve_requested_indices(&[14, 11], &[11, 14, 20]).unwrap();
+        assert_eq!(picked, vec![11, 14]);
     }
 }
