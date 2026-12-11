@@ -6,7 +6,7 @@
 //! 用法：
 //! ```ignore
 //! let mut txn = NetworkTransaction::new();
-//! let adapter = WintunAdapter::create(&api, "HyPerNet", "HyperNet")?;
+//! let adapter = WintunAdapter::create(&api, "HyperNet", "HyperNet")?;
 //! txn.on_rollback("close adapter", move || drop(adapter));
 //! add_route(...)?;
 //! txn.on_rollback("remove route", move || delete_route(...));

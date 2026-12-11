@@ -23,7 +23,7 @@ export const Msg = {
 /**
  * 产品接管阈值默认值：100 MiB。
  *
- * 注意：这是 HyPerNet 的产品决策，不是浏览器 Parallel downloading 的
+ * 注意：这是 HyperNet 的产品决策，不是浏览器 Parallel downloading 的
  * 启用阈值。Chromium 的并行下载下限由浏览器版本与 Finch 实验决定，
  * 本扩展不硬编码、不推断其开关状态、不做"是否生效"的二元断言。
  */

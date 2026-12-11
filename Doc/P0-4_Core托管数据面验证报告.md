@@ -97,22 +97,22 @@ $ --tunnel-stop
 [OK] { "running": false, "if_index": null, "tun2socks_pid": null }
 
 $ route print -4 | findstr "128.0.0.0"    → 无残留
-$ Get-NetAdapter | Where-Object Name -like "HyPerNet*"  → 无残留
+$ Get-NetAdapter | Where-Object Name -like "HyperNet*"  → 无残留
 ```
 
-服务端日志（`%ProgramData%\HyPerNet\logs\core.log`）记录了完整链路，**包括 tun2socks 自己的输出**（`[tun2socks]` 前缀）：
+服务端日志（`%ProgramData%\HyperNet\logs\core.log`）记录了完整链路，**包括 tun2socks 自己的输出**（`[tun2socks]` 前缀）：
 
 ```
 启动 tun2socks: C:\Users\BlueSky\go\bin\tun2socks.exe
 [tun2socks] Using existing driver 0.14
 [tun2socks] Creating adapter
-适配器 HyPerNet 已出现 IfIndex=53（等待 329ms）
+适配器 HyperNet 已出现 IfIndex=53（等待 329ms）
 IPv4 10.99.0.1 已就绪（DAD 完成）
 路由 0.0.0.0/1 via 0.0.0.0 luid=0x0035008000000000 已添加
-数据面已启动 tun=HyPerNet IfIndex=53 tun2socks_pid=14624 代理=127.0.0.1:8080
+数据面已启动 tun=HyperNet IfIndex=53 tun2socks_pid=14624 代理=127.0.0.1:8080
 ```
 
-值得注意：`Removed orphaned adapter "HyPerNet 1"`——tun2socks 自动清理了此前异常退出遗留的孤儿适配器，TUN 生命周期在异常场景下也能自愈。
+值得注意：`Removed orphaned adapter "HyperNet 1"`——tun2socks 自动清理了此前异常退出遗留的孤儿适配器，TUN 生命周期在异常场景下也能自愈。
 
 ---
 

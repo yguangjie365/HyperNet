@@ -33,7 +33,7 @@ async function loadLinks(): Promise<Link[]> {
     const links = adaptersToLinks(raw ?? [], true)
     return links.length ? links : demoLinks()
   } catch (err) {
-    console.warn('[HyPerNet] 网卡枚举失败，改用演示数据：', err)
+    console.warn('[HyperNet] 网卡枚举失败，改用演示数据：', err)
     return demoLinks()
   }
 }
@@ -112,7 +112,7 @@ async function boot(): Promise<void> {
 }
 
 boot().catch((err) => {
-  console.error('[HyPerNet] 启动失败', err)
+  console.error('[HyperNet] 启动失败', err)
   const root = document.getElementById('app')
   if (root) {
     root.textContent = `启动失败：${err instanceof Error ? err.message : String(err)}`

@@ -92,7 +92,7 @@ if (-not $rolledBack) {
 Start-Sleep -Seconds 1
 $st = (& $Core --tunnel-status) -join ''
 $leftRoute = route print -4 | Select-String '^\s+(0\.0\.0\.0\s+128\.0\.0\.0|128\.0\.0\.0\s+128\.0\.0\.0)'
-$leftNic = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyPerNet*' }
+$leftNic = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyperNet*' }
 
 Say "RESULT"
 Write-Host "  baseline: $direct"
@@ -107,4 +107,4 @@ if ($okCount -ge 3 -and -not $leftRoute -and -not $leftNic) {
     Bad "FAIL: TUN 期间无流量通过（安全阀已回滚，网络应已恢复）"
 }
 Say "core log tail"
-Get-Content "C:\ProgramData\HyPerNet\logs\core.log" -Encoding UTF8 -Tail 12 -ErrorAction SilentlyContinue
+Get-Content "C:\ProgramData\HyperNet\logs\core.log" -Encoding UTF8 -Tail 12 -ErrorAction SilentlyContinue

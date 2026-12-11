@@ -56,9 +56,9 @@ pub enum BridgeDeployStatus {
 
 /// 去掉 Windows 服务 ImagePath 常见的包裹引号。
 ///
-/// SCM 里服务路径常存为 `"C:\Program Files\HyPerNet\hypernet-core.exe"`。
+/// SCM 里服务路径常存为 `"C:\Program Files\HyperNet\hypernet-core.exe"`。
 /// 带引号的 `Path` 调 `parent()` 时，`"C:` 不会被识别为盘符前缀，得到
-/// `"C:\Program Files\HyPerNet`（残留前导引号），再拼 bridge 名字就永远
+/// `"C:\Program Files\HyperNet`（残留前导引号），再拼 bridge 名字就永远
 /// 匹配不到真实文件，导致 `--status` 误报 BRIDGE_TRUST 缺失。
 fn unquote_service_path(p: &Path) -> PathBuf {
     let raw = p.as_os_str().to_string_lossy();
@@ -85,22 +85,22 @@ mod bridge_deploy_tests {
     #[test]
     fn unquote_service_path_handles_quoted_and_plain_paths() {
         // SCM ImagePath：首尾都有引号
-        let quoted = Path::new("\"C:\\Program Files\\HyPerNet\\hypernet-core.exe\"");
+        let quoted = Path::new("\"C:\\Program Files\\HyperNet\\hypernet-core.exe\"");
         assert_eq!(
             unquote_service_path(quoted),
-            PathBuf::from("C:\\Program Files\\HyPerNet\\hypernet-core.exe")
+            PathBuf::from("C:\\Program Files\\HyperNet\\hypernet-core.exe")
         );
         // parent() 残留前导引号的场景
-        let parent_with_quote = Path::new("\"C:\\Program Files\\HyPerNet");
+        let parent_with_quote = Path::new("\"C:\\Program Files\\HyperNet");
         assert_eq!(
             unquote_service_path(parent_with_quote),
-            PathBuf::from("C:\\Program Files\\HyPerNet")
+            PathBuf::from("C:\\Program Files\\HyperNet")
         );
         // 正常路径不变
-        let plain = Path::new("C:\\Program Files\\HyPerNet");
+        let plain = Path::new("C:\\Program Files\\HyperNet");
         assert_eq!(
             unquote_service_path(plain),
-            PathBuf::from("C:\\Program Files\\HyPerNet")
+            PathBuf::from("C:\\Program Files\\HyperNet")
         );
     }
 }
@@ -202,7 +202,7 @@ pub fn install(exe: &Path) -> Result<()> {
         )
         .map_err(|e| describe(e, "创建服务"))?;
 
-    if let Err(e) = service.set_description("HyPerNet 多链路聚合与加速核心服务") {
+    if let Err(e) = service.set_description("HyperNet 多链路聚合与加速核心服务") {
         eprintln!("警告：设置服务描述失败（不影响运行）: {e}");
     }
 
@@ -242,7 +242,7 @@ pub fn install(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 把当前（安装者）用户 SID 写入 `%ProgramData%\HyPerNet\install.sid`（N-02）。
+/// 把当前（安装者）用户 SID 写入 `%ProgramData%\HyperNet\install.sid`（N-02）。
 ///
 /// 管道 DACL 据此只授予该用户读写，而非所有交互用户。写入失败不阻断安装，
 /// `installed_sddl()` 会回退为默认 IU，保持可用性。
@@ -251,14 +251,14 @@ fn record_install_sid() -> anyhow::Result<()> {
         anyhow::bail!("无法获取安装用户 SID，管道 DACL 将无法收紧");
     };
     let Some(dir) = std::env::var_os("ProgramData")
-        .map(|p| std::path::PathBuf::from(p).join("HyPerNet"))
+        .map(|p| std::path::PathBuf::from(p).join("HyperNet"))
     else {
         anyhow::bail!("缺少 ProgramData，无法记录安装 SID");
     };
-    std::fs::create_dir_all(&dir).context("创建 ProgramData\\HyPerNet 失败")?;
+    std::fs::create_dir_all(&dir).context("创建 ProgramData\\HyperNet 失败")?;
 
     // T-21：安装以管理员运行，必须显式重置目录/文件 ACL。否则普通用户若
-    // 预先在 ProgramData\HyPerNet 放置带 Deny ACE 的 install.sid，会让服务
+    // 预先在 ProgramData\HyperNet 放置带 Deny ACE 的 install.sid，会让服务
     // 读不到 SID 或读到攻击者 SID，进而破坏管道 DACL。
     let icacls = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -274,9 +274,9 @@ fn record_install_sid() -> anyhow::Result<()> {
         .arg(&dir)
         .args(sec_args)
         .status()
-        .context("调用 icacls 重置 ProgramData\\HyPerNet ACL 失败")?;
+        .context("调用 icacls 重置 ProgramData\\HyperNet ACL 失败")?;
     if !st.success() {
-        anyhow::bail!("重置 ProgramData\\HyPerNet ACL 失败: exit={st}");
+        anyhow::bail!("重置 ProgramData\\HyperNet ACL 失败: exit={st}");
     }
 
     let file = dir.join("install.sid");

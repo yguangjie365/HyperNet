@@ -1,9 +1,9 @@
-//! HyPerNet 引擎配置：文件 + 环境变量覆盖。
+//! HyperNet 引擎配置：文件 + 环境变量覆盖。
 //!
 //! 配置优先级（从低到高）：
 //! 1. 内置默认值
-//! 2. `%ProgramData%\HyPerNet\config.json`（服务配置，存在时优先）
-//!    或 `%LOCALAPPDATA%\HyPerNet\config.json`（用户配置）
+//! 2. `%ProgramData%\HyperNet\config.json`（服务配置，存在时优先）
+//!    或 `%LOCALAPPDATA%\HyperNet\config.json`（用户配置）
 //! 3. 环境变量：`HYPERNET_TUN_NAME` / `HYPERNET_TUN_IP` /
 //!    `HYPERNET_PROXY_PORT` / `HYPERNET_IF_INDEXES`
 //!
@@ -41,7 +41,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            tun_name: "HyPerNet".into(),
+            tun_name: "HyperNet".into(),
             tun_ip: "10.99.0.1".into(),
             proxy_port: 8080,
             if_indices: Vec::new(),
@@ -50,7 +50,7 @@ impl Default for EngineConfig {
 }
 
 fn data_dir(env: &str) -> Option<PathBuf> {
-    std::env::var_os(env).map(|v| PathBuf::from(v).join("HyPerNet"))
+    std::env::var_os(env).map(|v| PathBuf::from(v).join("HyperNet"))
 }
 
 /// 服务配置路径（可能不存在）。
@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn default_values_are_stable() {
         let c = EngineConfig::default();
-        assert_eq!(c.tun_name, "HyPerNet");
+        assert_eq!(c.tun_name, "HyperNet");
         assert_eq!(c.tun_ip, "10.99.0.1");
         assert_eq!(c.proxy_port, 8080);
         assert!(c.if_indices.is_empty());
@@ -135,6 +135,6 @@ mod tests {
     fn partial_json_uses_defaults() {
         let c: EngineConfig = serde_json::from_str(r#"{"proxy_port": 9090}"#).unwrap();
         assert_eq!(c.proxy_port, 9090);
-        assert_eq!(c.tun_name, "HyPerNet");
+        assert_eq!(c.tun_name, "HyperNet");
     }
 }

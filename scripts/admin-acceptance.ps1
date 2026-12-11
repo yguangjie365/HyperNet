@@ -1,5 +1,5 @@
 ﻿#requires -RunAsAdministrator
-# HyPerNet 管理员实机验收采集脚本。
+# HyperNet 管理员实机验收采集脚本。
 # 用途：在管理员终端运行，采集需要提权的 E2 TUN / E1-E2 互斥 / 数据面真实状态，
 #       全部写入日志文件，交回给开发方分析。脚本自带短窗安全阀与回滚，避免全机断网。
 #
@@ -95,7 +95,7 @@ if (-not $SkipTun) {
     Log "-- TUN 期间 /1 路由 --"
     (route print -4 | Select-String '0\.0\.0\.0\s+0\.0\.0\.0|128\.0\.0\.0\s+128\.0\.0\.0' | ForEach-Object { $_.Line.Trim() }) | ForEach-Object { Log $_ }
     Log "-- TUN 适配进程 --"
-    Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyPerNet*' -or $_.Name -like '*tun*' } | Select-Object Name, InterfaceIndex, Status | Format-Table -AutoSize | Out-String | ForEach-Object { Log $_ }
+    Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyperNet*' -or $_.Name -like '*tun*' } | Select-Object Name, InterfaceIndex, Status | Format-Table -AutoSize | Out-String | ForEach-Object { Log $_ }
 
     Section "4. TUN 短窗探针（安全阀，<=30s）"
     $baseline = & curl.exe -s --noproxy '*' --max-time 6 http://ip.3322.net
@@ -115,9 +115,9 @@ if (-not $SkipTun) {
 
     Section "5. 回滚残留检查"
     $leftRoute = route print -4 | Select-String '^\s+(0\.0\.0\.0\s+128\.0\.0\.0|128\.0\.0\.0\s+128\.0\.0\.0)'
-    $leftNic = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyPerNet*' }
+    $leftNic = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyperNet*' }
     Log "残留 /1 路由: $(if ($leftRoute) { 'YES' } else { 'NO' })"
-    Log "残留 HyPerNet 适配器: $(if ($leftNic) { $leftNic.Name -join ',' } else { 'NO' })"
+    Log "残留 HyperNet 适配器: $(if ($leftNic) { $leftNic.Name -join ',' } else { 'NO' })"
     Log "TUN 探针结果: $okCount/$ProbeCount 轮 OK"
     if ($okCount -ge 3 -and -not $leftRoute -and -not $leftNic) { Log "结论: PASS - E2 短窗通过，回滚干净" }
     elseif ($okCount -ge 1) { Log "结论: PARTIAL - 有流量通过但存在异常" }
@@ -139,7 +139,7 @@ Log (Invoke-Core @('--download-list'))
 
 Section "8. 收尾"
 Log "core.log tail:"
-Get-Content "$env:ProgramData\HyPerNet\logs\core.log" -Encoding UTF8 -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Log $_ }
+Get-Content "$env:ProgramData\HyperNet\logs\core.log" -Encoding UTF8 -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Log $_ }
 
 $script:log -join "`r`n" | Set-Content -LiteralPath $LogPath -Encoding UTF8
 Write-Host "`n日志已写入: $LogPath" -ForegroundColor Green

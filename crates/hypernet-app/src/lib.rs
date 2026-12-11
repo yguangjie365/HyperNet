@@ -1,4 +1,4 @@
-//! HyPerNet 桌面端外壳。
+//! HyperNet 桌面端外壳。
 //!
 //! 本 crate 只做两件事：
 //! 1. 托管 Tauri 窗口（自绘标题栏，decorations = false）
@@ -72,7 +72,7 @@ pub fn run() {
             // 渲染进程不导航，窗口整片纯白。设置 HYPERNET_WEBVIEW_SANDBOX=1
             // 可启用沙箱用于验证是否已修复；确认无白屏后应移除该参数。
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("HyPerNet")
+                .title("HyperNet")
                 .inner_size(1180.0, 760.0)
                 .min_inner_size(960.0, 640.0)
                 .decorations(false)
@@ -91,7 +91,7 @@ pub fn run() {
             println!("[page_load] {:?} {}", payload.event(), payload.url());
         })
         .build(tauri::generate_context!())
-        .expect("HyPerNet 启动失败");
+        .expect("HyperNet 启动失败");
 
     app.run(|_app, event| {
         // 正常退出时还原系统代理，避免留下指向已关闭代理的配置

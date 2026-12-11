@@ -1,4 +1,4 @@
-# HyPerNet Windows dev environment bootstrap (P0-0 verified).
+# HyperNet Windows dev environment bootstrap (P0-0 verified).
 # Usage (in PowerShell, from repo root):
 #   . .\scripts\dev-env.ps1        # dot-source: inject env into current shell
 # Then: cargo check --workspace ; cargo build --workspace

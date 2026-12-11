@@ -698,7 +698,7 @@ pub fn bridge_status() -> BridgeStatus {
     ));
 
     let manifest = std::env::var_os("LOCALAPPDATA")
-        .map(|l| std::path::PathBuf::from(l).join(r"HyPerNet\native-host\com.hypernet.bridge.json"));
+        .map(|l| std::path::PathBuf::from(l).join(r"HyperNet\native-host\com.hypernet.bridge.json"));
     // 只读 manifest 判断扩展 ID 是否配置好；不再把完整路径返回前端。
     let origin_configured = manifest
         .as_ref()

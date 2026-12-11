@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-const POLICY_PATH: &str = "SOFTWARE\\HyPerNet\\BridgeTrustPolicy";
+const POLICY_PATH: &str = "SOFTWARE\\HyperNet\\BridgeTrustPolicy";
 const SCHEMA_VERSION: u32 = 1;
 const VALUE_SCHEMA: &str = "SchemaVersion";
 const VALUE_PATH: &str = "BridgePath";

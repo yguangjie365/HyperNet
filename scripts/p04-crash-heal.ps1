@@ -70,7 +70,7 @@ $st = (& $CoreExe --tunnel-status) -join ''
 Write-Host "left /1 routes: $(if ($leftRoute) { 'YES (FAIL)' } else { 'none (ok)' })"
 Write-Host "status: $st"
 
-$log = "C:\ProgramData\HyPerNet\logs\core.log"
+$log = "C:\ProgramData\HyperNet\logs\core.log"
 Step "4. core log tail"
 Get-Content $log -Encoding UTF8 -Tail 10
 

@@ -4,7 +4,7 @@
 
 - 确立需求边界：仅 Windows 10/11；浏览器按 100 MB 阈值分流；Steam/WeGame 只加速不接管。
 - 完成三款参考项目（HypoMux / Plexo / net-merge）的技术调研报告。
-- 输出 `Doc/HyPerNet开发方案.md`，包含架构、模块划分、优先级、验证指标与风险对策。
+- 输出 `Doc/HyperNet开发方案.md`，包含架构、模块划分、优先级、验证指标与风险对策。
 - 初始化本地 Git 仓库，排除 `SourceCode/` 第三方参考源码。
 - 技术栈已确认：Rust + Tauri 2。
 
@@ -90,7 +90,7 @@
 
 - **设计源**：以 `SourceCode/plexo` 为蓝本，从源码逐项提取而非目测——`main.css` 全量色彩 token（深/浅双套）、`theme.ts` 链路调色板与标题栏高度、`*.tsx` 的字号/字距实际用量统计、`docs/screenshots` 三张成品的布局节奏。
 - **设计语言归纳**：石墨仪表盘 + 工程等宽数字 + 双色链路。六条不可妥协原则：石墨底不发蓝、数字等宽标签大写、双色即链路、靠边框分区、留白大于装饰、方块即进度。
-- **新增 `Doc/UI设计规范.md`**：色彩系统（基础语义层/链路身份色/功能色/浅色主题）、字体与排版（38px 主数字→8.5px 微标签的完整字阶表）、空间形态（8px 圆角基准、4px 间距节奏）、组件规范（按钮/胶囊/链路卡片/表格/分块网格/图表/输入/分段）、HyPerNet 品牌适配、Windows 化差异表、四页布局规范、动效与可访问性、可直接落地的 CSS 变量汇总。
+- **新增 `Doc/UI设计规范.md`**：色彩系统（基础语义层/链路身份色/功能色/浅色主题）、字体与排版（38px 主数字→8.5px 微标签的完整字阶表）、空间形态（8px 圆角基准、4px 间距节奏）、组件规范（按钮/胶囊/链路卡片/表格/分块网格/图表/输入/分段）、HyperNet 品牌适配、Windows 化差异表、四页布局规范、动效与可访问性、可直接落地的 CSS 变量汇总。
 - **新增 `Design/ui-preview.html`**：1180×760 高保真效果图，四页可切换（总览 / 下载接管 / 应用加速 / 设置），支持 `#p1`~`#p4` 直达；`Design/fonts/` 内置 Manrope + Roboto Mono，完全离线可用。
 - **关键适配决策**：窗口按钮移到右侧、标题栏 44px（Windows 触控命中区）、字体回退 `Segoe UI Variable`/`Cascadia Mono`、快捷键 `Ctrl+V`；保留 Plexo 的左侧字标 + 右侧状态胶囊节奏，不引入传统 Win32 灰条。
 - **分块进度修正**：源码常量 `TARGET_CELL_PX=12` 是内部计算值，实际渲染为**铺满式等宽方块**；效果图按铺满实现，未完成块带边框以保证可见。
@@ -191,12 +191,12 @@
 - **环回防御**：`/1` 路由生效时 Core 出站会被导向 TUN，靠 `IP_UNICAST_IF` 绑定物理网卡绕过；验证方式是**真连一次** `223.5.5.5:443` 而非查路由表。
 - **Ctrl+C 兜底**：`SetConsoleCtrlHandler` 在中断时删除两条 `/1` 路由，避免进程被强杀后用户断网。
 - **实测**：管理员环境 `txn` 通过——适配器创建（LUID `0x0035008000000000`）→ 回滚 → 400ms 内无残留；驱动首次创建时自动安装。非管理员 `route` 基线 IfIndex=11 读正确，创建拦在 Win32 5，路由表零改动。
-- **待执行**：`hypernet-probe-tun.exe route HyPerNet`（管理员）验证 IP/路由/环回防御四项判定。
+- **待执行**：`hypernet-probe-tun.exe route HyperNet`（管理员）验证 IP/路由/环回防御四项判定。
 - 详见 `Doc/P0-2_网络闭环验证报告.md`。git 提交：f8547b7 / 5630091 / 2db297d。
 
 ## v3.1 P0-2 网络闭环实测通过（2026-12-09）
 
-管理员环境执行 `hypernet-probe-tun.exe route HyPerNet`，五项判定全部通过：
+管理员环境执行 `hypernet-probe-tun.exe route HyperNet`，五项判定全部通过：
 
 ```
 ✅ IPv4 已可用（DAD 耗时 3400ms）
@@ -217,7 +217,7 @@
 ## v4.0 P0-3 用户态协议栈集成实测通过（2026-12-09）
 
 ```
-adapter: 'HyPerNet'  desc='tun2socks Tunnel'  ifIndex=52  status=Up
+adapter: 'HyperNet'  desc='tun2socks Tunnel'  ifIndex=52  status=Up
 routes up after ~3.5s
 via TUN : 223.160.134.103 , 111.163.141.206 , 223.160.134.103 , 111.163.141.206 ...
 distinct egress IPs: 2
@@ -276,7 +276,7 @@ $ --tunnel-stop
 
 - **两阶段认证**：`engine.hello` 返回一次性 `challenge`；新增 `engine.auth` 校验 `session_id + challenge`，通过后变更方法才放行。仍保留受信目录/管理员校验——未受信客户端即使完成 auth 也无法变更。
 - **DACL 收紧**：管道从 `Authenticated Users` 收紧为 `Interactive Users`（SYSTEM/Administrators 完全控制，交互登录用户读写）；`PIPE_REJECT_REMOTE_CLIENTS` 保持。
-- **配置模块**：新增 `hypernet-config` crate，支持 `%ProgramData%\HyPerNet\config.json`（优先）或 `%LOCALAPPDATA%\HyPerNet\config.json`，以及 `HYPERNET_TUN_NAME` / `HYPERNET_TUN_IP` / `HYPERNET_PROXY_PORT` / `HYPERNET_IF_INDEXES` 覆盖；Core CLI、Tauri tunnel/proxy 默认值与 UI 默认端口已接入，新增 `engine_config` 命令。
+- **配置模块**：新增 `hypernet-config` crate，支持 `%ProgramData%\HyperNet\config.json`（优先）或 `%LOCALAPPDATA%\HyperNet\config.json`，以及 `HYPERNET_TUN_NAME` / `HYPERNET_TUN_IP` / `HYPERNET_PROXY_PORT` / `HYPERNET_IF_INDEXES` 覆盖；Core CLI、Tauri tunnel/proxy 默认值与 UI 默认端口已接入，新增 `engine_config` 命令。
 - 验证：`--ping` 握手+认证通过；未受信 PowerShell 完成 auth 后变更仍返回 `unauthorized`；受信 CLI `--proxy-start/stop` 通过；`HYPERNET_PROXY_PORT=9090` 生效；config 2 单测 + core 5 单测；生产 UI `page_load=http://tauri.localhost/`。
 - 说明：challenge 不是密码学凭据，作用是强制两阶段协议并绑定会话；授权仍依赖进程路径/管理员 + DACL。开发目录对当前用户可写，生产安装应放到 Program Files 等受保护目录。
 
@@ -298,7 +298,7 @@ $ --tunnel-stop
 - **根因**：Windows `accept` 会让新连接继承监听 socket 的非阻塞模式；监听器为 stop 快速退出被设为非阻塞，导致代理处理线程 `read_exact` 在请求尚未到达时立即返回 `WSAEWOULDBLOCK(10035)`——表现为 SOCKS5 握手成功、CONNECT 即被重置。独立 proxy-probe 使用阻塞监听器，因此一直正常。修复：`detect_and_handle` 入口强制 `set_nonblocking(false)`。
 - **代理日志接入 Core**：新增 `hypernet_proxy::set_logger`，服务模式代理日志写入 `core.log`（此前 stderr 丢失）；`panic.log` 继续保留 panic 栈。
 - **E1 代理独立模式**：新增 `engine.proxy.start/stop/status` 与 CLI `--proxy-start/--proxy-stop/--proxy-status`；只启动代理，不创建 TUN、不改路由；沿用启动预检（代理必须真实 CONNECT 成功）。
-- **系统代理（HTTPS-only）**：Tauri 命令写 HKCU Internet Settings（`https=127.0.0.1:8080`），开启前备份原值到 `%LOCALAPPDATA%\HyPerNet\sysproxy-backup.json`，关闭/应用退出/上次异常残留时还原；UI 设置页系统代理开关已接线，Core/代理停止时 5s 守卫自动还原。首版普通 HTTP 直连，避免当前仅 CONNECT 的入口破坏 HTTP 访问。
+- **系统代理（HTTPS-only）**：Tauri 命令写 HKCU Internet Settings（`https=127.0.0.1:8080`），开启前备份原值到 `%LOCALAPPDATA%\HyperNet\sysproxy-backup.json`，关闭/应用退出/上次异常残留时还原；UI 设置页系统代理开关已接线，Core/代理停止时 5s 守卫自动还原。首版普通 HTTP 直连，避免当前仅 CONNECT 的入口破坏 HTTP 访问。
 - **预检目标**：改为 `223.5.5.5:53` / `114.114.114.114:53`（本环境实测可达），避免 `1.1.1.1:443` 不可达造成误判。
 - 验证：代理独立模式域名 CONNECT 10/10、HTTP CONNECT 成功、`--proxy-status` 正常；生产 UI `page_load` 为 `http://tauri.localhost/`；`cargo test` proxy 32 + core 5 + app 1（sysproxy 测试默认跳过）。**TUN 数据面仍未启动**。
 
@@ -391,7 +391,7 @@ P1 剩余核心项一次做完，单测 20→28：
 
 - **协议 SSOT**（`hypernet-protocol`）：新增 `download.probe/start/cancel/status` 方法常量、四类扩展消息到 RPC 的映射表（`probeSize`/`takeOver`/`queryStatus`/`cancel`）、请求/结果类型与错误码；4 项映射契约单测。
 - **MV3 扩展**（`extension/`）：`onCreated` → HEAD 预检（Content-Length / Accept-Ranges / 重定向最终 URL）→ 按配置阈值决策；阈值默认 100 MiB 但**从 storage 读取，决策函数不硬编码字节数**；HEAD 不可用降级 `onChanged` 观察 `totalBytes`。静态权限仅 downloads / nativeMessaging / storage，host 权限在选项页用户手势中一次性申请；不声明浏览器并行下载是否生效。TS 源码与编译产物同仓，`tsc --noEmit` 通过。
-- **Native Messaging host**（`hypernet-bridge`）：4 字节小端长度前缀编解码、请求→`download.*`→下行消息路由、结构化拒绝；`StubCoreClient` 明确"未接 Core"而不假成功；进程级 stdio 闭环测试通过；收发写入 `%LOCALAPPDATA%\HyPerNet\bridge.log` 供手动加载验证。
+- **Native Messaging host**（`hypernet-bridge`）：4 字节小端长度前缀编解码、请求→`download.*`→下行消息路由、结构化拒绝；`StubCoreClient` 明确"未接 Core"而不假成功；进程级 stdio 闭环测试通过；收发写入 `%LOCALAPPDATA%\HyperNet\bridge.log` 供手动加载验证。
 - **注册脚本**（`scripts/register-native-host.ps1`）：HKCU 写入 Chrome/Edge 的 NativeMessagingHosts，manifest 落 `%LOCALAPPDATA%`；UTF-8 with BOM（PS 5.1 编码坑）；扩展 ID 需从选项页回填后才可通过浏览器校验。
 - **Range 分块骨架**（`hypernet-downloader`）：分块计划（目标块数=并发上限×3、块大小 clamp [1 MiB, 8 MiB]、无长度/不支持 Range/过小均降级单流）、按主机动态并发窗口（2~4 起步、连续 206 提升、限流回退冷却、逻辑 tick 便于单测）、续传校验器绑定（变更则作废、不可验证则降级单流）、`.hypernet.part` 旁车元数据。18 项单测。
 - **验证**：`cargo test --workspace` 85 passed（1 ignored）/ 0 failed，`cargo check --workspace` 零警告，`tsc --noEmit` 通过。
@@ -475,7 +475,7 @@ P1 剩余核心项一次做完，单测 20→28：
 
 ## v4.18 Plexo 五项「直接可复用」落地（2026-12-10 中午）
 
-> 来源：SourceCode 三项目比对后，把 Plexo 中可直接落地的五项设计逐条移植到 HyPerNet。
+> 来源：SourceCode 三项目比对后，把 Plexo 中可直接落地的五项设计逐条移植到 HyperNet。
 
 - **① GET Range 探测**：新增 `http::probe()`，先发 `GET Range 0-1023`，以真实 206 + `Content-Range` 解析总长度与 Range 支持；失败才回退 HEAD。`HeadInfo.via_range` 标明探测来源。从源头消除「HEAD 200 / GET 403」误判。
 - **② 浏览器上下文透传**：manifest 增 `cookies` 权限；扩展以 `chrome.cookies.getAll({url})` 收集 Cookie、真实 `navigator.userAgent` 与 referrer；protocol `Header.domain` + 下载器 `RequestContext::for_url()` 按最终 URL 主机名过滤，避免重定向把登录态带到第三方域名；curl 以 `-A`/`-e`/`-H Cookie: …`/`-H name: value` 注入。
@@ -493,17 +493,17 @@ P1 剩余核心项一次做完，单测 20→28：
 - **① Plexo 尾块竞速 + 磁盘背压**：新增 `hypernet_downloader::scheduler` 纯决策模块——`DiskWatch`（在飞块久未完成近似 writer 未落盘，behind 持续 500ms 则禁止竞速）与 `hedge_target`（Plexo `nextHedgeTarget` 简化：只竞速未完成的慢块、每块上限 2 次、持有者已运行 ≥3s、换出口竞速）。`run_ranged` 接入 in-flight 表、完成标记（竞速副本幂等覆盖，只有首个完成者累加字节）、avoid 表（失败出口不再竞速）。curl 进程无应用层流控，故 split 的字节级截断无法照搬，改由 3 倍分块余量等效承担。
 - **② 按块+按网卡断点进度**：`PartMetadata` 增 `progress: BTreeMap<ip, Vec<u64>>` 与 `complete`；`resumable_chunks()` 按 Plexo `restoreBlocks` 语义只认已验证满块，校验器变更/列长不符/字节超长一律作废。下载中 `write_progress_meta()` 无论成败都落盘；重启时若 meta 的 total/final_url/校验器一致，`.part` 不 truncate，只重下未完成块并预累加已完成字节。发布成功后清理 meta。
 - **③ 自适应出口分配**（HypoMux + net-merge 融合）：`Scheduler::pick` 改为三层优先级（健康>未探测>冷却，只用最好非空层）+ 软抑制 `effective = weight/(1+busy)`（等价 `(load+1)/weight`，busy 全 0 退化为经典 SWRR）+ 随机起点打破平局防共振 + 冷却恢复 current 归零。`auto_weights` 改为 HypoMux `0.5/N + 0.5×rate/Σrate`，minWeight 由 0.25 提到 net-merge 的 0.5。新增 `AdaptiveAllocator` 状态机：步长封顶 5%、吞吐跌破基准 90% 回退均分并冷却 30s、需求不足不调整；EMA 改快涨慢 decay（τ=2s/30s，alpha 0.918/0.154）。
-- **④ 生产授信**（HypoMux `service_policy_windows.go`）：新增 `policy.rs`——HKLM `SOFTWARE\HyPerNet\BridgeTrustPolicy` 存 Bridge 路径 + SHA256，两阶段提交（先写 SchemaVersion=0 失效，写值后写 1 生效），`sha256_file()` 实算校验。`is_trusted_client()` 改为策略优先且 fail-closed（策略不可读/路径不符/哈希不符均拒绝变更操作），未安装策略时回退同目录/环境变量/提权规则。CLI 新增 `--install-policy <bridge.exe>` / `--remove-policy` / `--policy-status`（均需管理员，除查询）。
+- **④ 生产授信**（HypoMux `service_policy_windows.go`）：新增 `policy.rs`——HKLM `SOFTWARE\HyperNet\BridgeTrustPolicy` 存 Bridge 路径 + SHA256，两阶段提交（先写 SchemaVersion=0 失效，写值后写 1 生效），`sha256_file()` 实算校验。`is_trusted_client()` 改为策略优先且 fail-closed（策略不可读/路径不符/哈希不符均拒绝变更操作），未安装策略时回退同目录/环境变量/提权规则。CLI 新增 `--install-policy <bridge.exe>` / `--remove-policy` / `--policy-status`（均需管理员，除查询）。
 - **验证**：`cargo test --workspace` 117 passed / 0 failed（新增 16 项单测），`cargo check --workspace` 零警告；实机重建重启 Core（PID 14456）恢复双出口代理 8080，`--policy-status` 显示未安装（开发期行为不变），probe→token→takeOver→`Completed 110614056/110614056` 闭环通过，落盘原文件名。
 - **注意**：本轮实机约 2.5MB/s（45s），与 v4.18 同热点链路质量一致；轮询中 34.5MB 处停滞约 12s（尾块竞速有界等待窗口叠加多 worker），最终结果正确，速度问题仍待稳定网络复测。
 
 ## v4.20 设计差距四项清零 + 设计文档状态校准（2026-12-10 下午）
 
-> 来源：对照 `Doc/HyPerNet开发方案.md` v1.9 与 `Doc/架构整改清单.md` 的进度核查结果，按优先级逐项实施；同步修正两份设计文档的滞后状态栏。
+> 来源：对照 `Doc/HyperNet开发方案.md` v1.9 与 `Doc/架构整改清单.md` 的进度核查结果，按优先级逐项实施；同步修正两份设计文档的滞后状态栏。
 
 - **① P2-10 接管失败回退 + P2-02 编码一致性**：扩展在 Bridge 拒绝/不可达时调用 `chrome.downloads.download()` 重新发起浏览器原生下载，不再出现"取消后无文件"；用 URL + 60s 时间窗的 `fallbackUrls` 标记防止回退下载重入接管死循环（事件可能早于 `download()` 返回 id）。类型声明补 `download()`。curl 公共参数固定注入 `Accept-Encoding: identity`，并把 `accept-encoding` 加入扩展头黑名单；顺带修复 `is_hop_by_header()` 未 trim 导致带空格的同名头绕过过滤的既有缺陷。
 - **② 动态并发窗口接入**（设计 §3.4 第 2 条）：`window.rs` 新增 `DownloadGate`——以 `HostWindow` current 为在飞请求软上限，`admit()` 阻塞式准入、`release()` 释放、`signal()` 回报流信号、`tick()` 推进冷却；`run_ranged` 在每次 Range 请求前准入、结束后按 206/错误回报（429/503/403 判定为限流并冷却 3s），独立 ticker 线程按 500ms 推进。worker 池仍为硬上限，起步 3 并发，连续 4 次 206 提升一级直至每出口 8；新增 3 项闸门单测（冷却阻塞/恢复、取消、curl stderr 限流识别）。
-- **③ 设计文档状态栏校准**：`HyPerNet开发方案.md` 升 v2.0（修正"P2 未开始"为"主链路完成"并列出 P2 安全基线完成度与待执行项）；`详细设计.md` 升 v0.8（移除"尚未编码"表述，标注 §3.4/§9.4 落地偏差与待办）。
+- **③ 设计文档状态栏校准**：`HyperNet开发方案.md` 升 v2.0（修正"P2 未开始"为"主链路完成"并列出 P2 安全基线完成度与待执行项）；`详细设计.md` 升 v0.8（移除"尚未编码"表述，标注 §3.4/§9.4 落地偏差与待办）。
 - **④ P2 安全基线补齐**：新增 `hypernet_downloader::policy` 纯函数模块——`check_url()` 仅允许 http/https、拒绝 localhost/环回/私有/链路本地/文档/保留地址与异常端口、支持十进制整数 IP 写法拦截；`sanitize_relative_path()` 拒绝绝对路径、盘符、UNC、父目录穿越、NTFS ADS 与 Windows 保留名；`ensure_within()` 词法保证落盘在授权目录内。Core 的 `download.probe` 对初始 URL 与重定向最终 URL 双重校验，`download.start` 独立复检并把清洗后的相对路径传给引擎。旁车 meta 改为 temp + rename 原子写，避免半截 JSON 导致续传误判。7 项策略单测覆盖上述场景。
 - **验证**：`cargo test --workspace` 128 passed / 0 failed（本轮新增 12 项单测），`cargo check --workspace` 零警告；`tsc -p tsconfig.build.json` 与 `tsc --noEmit` 均通过。
 - **仍未完成**：P2-03 `If-Range` 请求头（当前以校验器比对判定续传一致性，语义等价但未发该头）、P2-08 客户端请求 ID 幂等去重、重解析点运行时检测；P3 产品化与 Steam 场景 E1 聚合效率实测仍未启动。
@@ -538,7 +538,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **现象**：启动客户端后窗口整片纯白，无控件。浏览器直接打开同一份 `ui/dist` 产物渲染正常，问题限定在 Tauri/WebView2 侧。
 - **根因一（主因）**：`tauri.conf.json` 保留了 `devUrl = http://127.0.0.1:1420`，Tauri 在 `WebviewUrl::App()` 下优先使用该开发服务器；未运行 `npm run dev` 时页面无处加载，表现为白屏。已移除 `devUrl`，所有构建统一加载内嵌 `frontendDist`。
 - **根因二**：本机 WebView2 158.0.4370.61 在默认沙箱下渲染进程不导航（CDP 页面目标 `url` 与 `title` 均为空、初始化脚本不执行）；加 `--no-sandbox` 后页面立即加载。已在 `WebviewWindowBuilder::additional_browser_args` 中固定 `--no-sandbox` 并保留原有 disable-features 参数。安全权衡：UI 只加载本地内嵌资源、经命名管道访问 Core，攻击面有限；如后续 WebView2 修复该行为，应移除该参数。
-- **验证**：release 客户端 CDP 目标由 `http://127.0.0.1:1420/` 变为 `http://tauri.localhost/`、标题 `HyPerNet`；窗口像素采样从单一 `#FFFFFF` 变为 12 种主题色（含浅绿/浅黄/深灰等控件色），确认界面真实绘制。最终实例为 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target/release/hypernet-app.exe`，已置前。
+- **验证**：release 客户端 CDP 目标由 `http://127.0.0.1:1420/` 变为 `http://tauri.localhost/`、标题 `HyperNet`；窗口像素采样从单一 `#FFFFFF` 变为 12 种主题色（含浅绿/浅黄/深灰等控件色），确认界面真实绘制。最终实例为 `C:/Users/BlueSky/AppData/Local/Temp/hypernet-target/release/hypernet-app.exe`，已置前。
 - **注意**：移除 `devUrl` 后 debug/release 均加载内嵌资源；观察最终表现仍建议使用 release 客户端。
 
 ## v4.25 UI 接入真实接管任务与每出口聚合证据（2026-12-10 下午）
@@ -586,7 +586,7 @@ P1 剩余核心项一次做完，单测 20→28：
 ## v4.29 权限架构三项：IPC 授权、console 信任、落盘身份校验（2026-12-10 下午）
 
 - **背景**：处置复审报告三项 Critical（N-01 任意目录写盘、N-02 DACL/只读 RPC 跨用户泄露、N-03 console 无条件信任）。用户明确接受 UI/多用户行为变化。
-- **N-02（DACL + 只读 RPC）**：① 服务安装（`--install`）时把安装者 SID 写入 `%ProgramData%\HyPerNet\install.sid`，`pipe::installed_sddl()` 据此生成 `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;<SID>)`，不再授予 `IU`（所有交互用户）；文件缺失（开发/console）回退默认，不破坏本地调试。② `DOWNLOAD_LIST`/`DOWNLOAD_STATUS` 纳入授权列表（需受信 + 两阶段认证），防止跨用户读取任务 URL/落盘路径/出口。③ 配套 N-04 缓解：服务模式 `trusted` 增加 `process::is_install_user(pid)`，避免安装 HKLM 策略（只固定 Bridge）后 UI 的只读探测被误拒。
+- **N-02（DACL + 只读 RPC）**：① 服务安装（`--install`）时把安装者 SID 写入 `%ProgramData%\HyperNet\install.sid`，`pipe::installed_sddl()` 据此生成 `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;<SID>)`，不再授予 `IU`（所有交互用户）；文件缺失（开发/console）回退默认，不破坏本地调试。② `DOWNLOAD_LIST`/`DOWNLOAD_STATUS` 纳入授权列表（需受信 + 两阶段认证），防止跨用户读取任务 URL/落盘路径/出口。③ 配套 N-04 缓解：服务模式 `trusted` 增加 `process::is_install_user(pid)`，避免安装 HKLM 策略（只固定 Bridge）后 UI 的只读探测被误拒。
 - **N-03（console 信任）**：`handle_session` 的 `trusted` 在 console 模式下不再无条件为真，改为 `process::same_user(pid) || process::is_elevated(pid)`——仅同登录用户或已提权客户端可执行变更，堵住普通用户借管理员前台 Core 改路由/代理。
 - **N-01（落盘身份校验）**：`pipe.rs` 新增 `ImpersonateNamedPipeClient`/`RevertToSelf`（RAII `Impersonation`，Drop 必回滚，覆盖提前返回与 panic）；服务模式下 `handle_session` 在 impersonation 内调用 `process::known_folder_downloads()`（`SHGetKnownFolderPath(FOLDERID_Downloads)`）解析**调用者**下载目录；`download.start` 新增 `policy::ensure_under` 校验 `target_dir` 必须位于该目录之下，无法确认时 fail-closed 拒绝。console 模式 Core 本就以调用者身份运行，直接取当前身份目录（普通用户无 `SeImpersonatePrivilege`）。
 - **`ensure_under` 正确性**：canonicalize 后做大小写归一（Windows 路径不敏感）并检查目录边界，避免 `Downloads2` 被 `Downloads` 前缀误判；重解析点由 canonicalize 展开。
@@ -621,7 +621,7 @@ P1 剩余核心项一次做完，单测 20→28：
 ## v4.32 N-27 文档/脚本治理 + 重解析点与跨会话续传自动化验证（2026-12-10 下午）
 
 - **N-27 脚本**：`scripts/p03-tun2socks.ps1` 补 UTF-8 BOM（含中文正则，PS 5.1 无 BOM 会乱码）；`p04-crash-heal.ps1` 的 `$Root` 默认值改为 `Split-Path -Parent $PSScriptRoot`；`verify-idempotency.mjs` 的下载目录改为 `os.homedir()\Downloads`，可用 `HYPERNET_DOWNLOAD_DIR` 覆盖；`vite.config.ts` 注释移除已不存在的 `devUrl` 指向。
-- **N-27 文档**：`Doc/交接说明_20261209.md` 基线由 v4.14/53 单测/Bridge Stub 更新为 v4.31/139 单测/Bridge 已接真实 Core，P2 状态改为"主链路实机通过"；`Doc/详细设计.md` 状态快照更新到 v4.31 并新增 v0.8.2 变更说明；`Doc/HyPerNet开发方案.md` 状态快照更新到 v4.31；`Doc/CHANGELOG.md` v4.25 的"两条独立通路"加注 v4.26 已改为相加。
+- **N-27 文档**：`Doc/交接说明_20261209.md` 基线由 v4.14/53 单测/Bridge Stub 更新为 v4.31/139 单测/Bridge 已接真实 Core，P2 状态改为"主链路实机通过"；`Doc/详细设计.md` 状态快照更新到 v4.31 并新增 v0.8.2 变更说明；`Doc/HyperNet开发方案.md` 状态快照更新到 v4.31；`Doc/CHANGELOG.md` v4.25 的"两条独立通路"加注 v4.26 已改为相加。
 - **重解析点自动化验证**：`policy::tests::ensure_under_rejects_junction_escape` 在授权目录内创建指向 `C:/Windows` 的 junction，实测 `canonicalize` 展开为 `\\?\C:/Windows`，`ensure_under` 拒绝——证明 N-01 的 canonicalize 已覆盖重解析点逃逸（此前列为"运行时待办"）。
 - **跨会话续传自动化验证**：`tests/engine_e2e.rs::cross_session_resume_reuses_completed_blocks` 构造上次会话的 `.part`（前 1 MiB）+ meta（强 ETag、完成第 0 块），用**全新** `DownloadManager` 续传；内联服务器记录每个 Range 请求，断言**第 0 块未被重新请求**、存在第 1 块起的请求、最终文件逐字节一致。
 - **实机验收清单**：新增 `Doc/实机验收清单_20261210.md`，把无法自动化的项固化为可执行步骤——Steam E1 聚合效率（≥70%）、E1/E2 互斥切换、稳定网络吞吐复测、多用户 DACL 与服务模式 impersonation。
@@ -685,7 +685,7 @@ P1 剩余核心项一次做完，单测 20→28：
 
 ## v4.35 应用加速实装进程级真实统计（2026-12-10 下午）
 
-- **问题**：用户实测发现「应用加速」页的数字全是假的——`datasource.ts` 的 `RULES` 硬编码 `steam.exe 24 连接`、`wegame.exe 12 连接`，状态标签恒为「加速中」。同时背景里 Steam 正以 31.8 MB/s 下载、而 HyPerNet 聚合速率为 0，说明 Steam 根本没经过代理。此前该页属「界面先行、后端未接」。
+- **问题**：用户实测发现「应用加速」页的数字全是假的——`datasource.ts` 的 `RULES` 硬编码 `steam.exe 24 连接`、`wegame.exe 12 连接`，状态标签恒为「加速中」。同时背景里 Steam 正以 31.8 MB/s 下载、而 HyperNet 聚合速率为 0，说明 Steam 根本没经过代理。此前该页属「界面先行、后端未接」。
 - **根因**：① Core 里没有任何进程级统计能力（无 `GetExtendedTcpTable`/WFP/ETW）；② 页面直接用演示常量渲染；③ Steam/WeGame 自带网络栈、不读 WinINET 系统代理，而能覆盖它们的 TUN 路径（`tun2socks.exe`）未随构建分发，`tunnel-status` 长期 `running=false`。
 - **实装（代理侧按 PID 记账）**：新增 `hypernet-proxy/src/clientid.rs`，用 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` 按「客户端本地端口」反查 `dwOwningPid`；`EgressPool` 增加 `app_bytes`/`record_app_bytes`/`app_totals`；SOCKS5 与 HTTP CONNECT 两条转发路径在 relay 记账时同步累加该 PID 的字节。这是「加速流量」的唯一真实口径——走了代理才算被加速。
 - **实装（Core 统计与 RPC）**：新增 `hypernet-core/src/appstats.rs`，枚举系统 TCP 连接表按 PID 聚合，`proxied` 定义为「对端是 127.0.0.1:proxy_port」的连接数；`exe_of` 带 PID→名称缓存，保证短命进程（一次 curl 传输）退出后其已发生的流量仍可归因。新 RPC `app.stats`（只读，纳入 N-04 的只读敏感方法放行集）返回 `AppStatsResult{apps, proxy_port, proxy_running}`；速率由 `CoreState.app_sample` 的两次采样差值计算。Core CLI 新增 `--app-stats` 诊断。
@@ -710,25 +710,25 @@ P1 剩余核心项一次做完，单测 20→28：
 
 - **`start-tun.ps1` NativeCommandError**：管理员执行时脚本在第 59 行 `$tasks = & $Core --download-list 2>&1 | Out-String` 中断。根因是 PowerShell 5.1 会把 native 命令写入 stderr 的诊断日志包装成 `ErrorRecord`，在 `$ErrorActionPreference = "Stop"` 下即使做了 `2>&1` 也会抛终止异常。新增 `Invoke-CoreText` / `Invoke-Core` 两个包装：调用期间临时降级为 `Continue`，把输出转成纯文本，结束后恢复偏好设置；`--download-list`、`--ping`、`--tunnel-start`、`--tunnel-status` 全部改走包装。已验证 native stderr 不再抛异常且 `$LASTEXITCODE` 保留（模拟 `exit 7` 返回 7）。自提权分支改为 `-PassThru -Wait` 并回传子进程退出码，避免子脚本失败父进程仍返回 0。
 - **「只提权 UI 无效」可读性**：`tunnel.start` 的 `unauthorized` 文案改为明确指出「必须是承载数据面的 Core 进程提权，只把界面以管理员启动无效」，并给出 `scripts/start-tun.ps1 -Core <路径>` 与 `--install` 两条恢复路径；`Doc/TUN启用说明.md` 增加常见误区章节，记录 stderr 异常根因与修复。
-- **服务升级 DACL fail-closed（N-02 遗留）**：旧版本服务升级后若未重跑 `--install`，`%ProgramData%\HyPerNet\install.sid` 缺失会让管道 DACL 回退为 `IU`（所有交互用户可读 `download.list`）。服务模式现在改用 `pipe::service_sddl()`：有 SID 时只授 SYSTEM/管理员/安装用户；缺 SID 时只授 SYSTEM/管理员并写告警日志，不再静默放宽。console 模式保留原 IU 回退以免影响本地开发。新增单测 `service_sddl_fails_closed_without_install_sid`。
+- **服务升级 DACL fail-closed（N-02 遗留）**：旧版本服务升级后若未重跑 `--install`，`%ProgramData%\HyperNet\install.sid` 缺失会让管道 DACL 回退为 `IU`（所有交互用户可读 `download.list`）。服务模式现在改用 `pipe::service_sddl()`：有 SID 时只授 SYSTEM/管理员/安装用户；缺 SID 时只授 SYSTEM/管理员并写告警日志，不再静默放宽。console 模式保留原 IU 回退以免影响本地开发。新增单测 `service_sddl_fails_closed_without_install_sid`。
 - **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **150 passed / 0 failed**；PowerShell 解析器校验脚本语法通过、UTF-8 BOM 保留；release 全工作区重新构建完成，`C:\Users\BlueSky\AppData\Local\Temp\hypernet-target\release\hypernet-core.exe` 为最新二进制，`tun2socks.exe` 输出 `tun2socks-2.7.0`。
 - **安全短窗脚本**：`scripts/p05-tun-safe-probe.ps1` 新增 `-Core` 参数，并把 tun2socks 查找目录改为 Core 同目录（原先硬编码仓库 `target/release`，与当前临时 release 目录不匹配）；语法与 BOM 校验通过。
 - **PowerShell 中文输出编码（v4.37 补 2）**：实机首次运行脚本时，新 Core 已启动但 TUN 未开始——等待管道就绪的循环用中文 `"全部检查通过"` 做判据，而 PowerShell 5.1 默认按 OEM 代码页解码 Rust CLI 的 UTF-8 stdout，得到乱码（`"鍏ㄩ儴..."`），20 次轮询全部落空后脚本中止。修复：脚本开头强制 `[Console]::OutputEncoding = UTF8`；判据改为 ASCII 的 `'"pong"\s*:\s*true'`，即使编码设置失效也不误判。已用当前 Core 复现并验证两种判据在 UTF-8 下均命中。
-- **Wintun 运行库缺失（v4.37 补 3）**：用户重跑脚本后 `tunnel.start` 返回 `internal: 60s 内未找到适配器 HyPerNet`。Core 日志中 tun2socks 的 fatal 明确为 `Error loading wintun.dll DLL: The specified module could not be found`——之前只部署了 tun2socks.exe，漏了它动态加载的 Wintun DLL。`scripts/fetch-tun2socks.ps1` 现同时从官网拉取签名包 `wintun 0.14.1`（zip SHA256 `07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51`，`amd64/wintun.dll` SHA256 `E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE`），双重校验后放到 Core 同目录；`-Dest` 同时复制 exe 与 DLL；`.gitignore` 增加 `*.dll` 排除。已实际执行脚本把两个文件部署到临时 release 目录，并核验 DLL 哈希一致。
+- **Wintun 运行库缺失（v4.37 补 3）**：用户重跑脚本后 `tunnel.start` 返回 `internal: 60s 内未找到适配器 HyperNet`。Core 日志中 tun2socks 的 fatal 明确为 `Error loading wintun.dll DLL: The specified module could not be found`——之前只部署了 tun2socks.exe，漏了它动态加载的 Wintun DLL。`scripts/fetch-tun2socks.ps1` 现同时从官网拉取签名包 `wintun 0.14.1`（zip SHA256 `07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51`，`amd64/wintun.dll` SHA256 `E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE`），双重校验后放到 Core 同目录；`-Dest` 同时复制 exe 与 DLL；`.gitignore` 增加 `*.dll` 排除。已实际执行脚本把两个文件部署到临时 release 目录，并核验 DLL 哈希一致。
 - **仍需人工/后续**：① TUN 真正启动与 `steam.proxied > 0` 验证需用户确认 UAC 后运行 `scripts/start-tun.ps1`（当前会话非管理员，且启动 TUN 会短暂影响全机网络）；② DNS rebind 固定 IP（curl 自动跟随重定向时无法逐跳 pin，需改为 Rust 手动跟随 + `--resolve`，属较大改造，暂缓）；③ 同端口重建失败回滚、按采样速率估算的累计流量、沙箱模式第二台机器验证仍按既有文档记录为待办。
 
 ## v4.38 修复 TUN 成功后应用加速页显示异常（2026-12-10 傍晚）
 
-- **根因：发布包内嵌旧前端**。用户实机确认 TUN 已生效（链路详情出现 `HyPerNet` 适配器，LAN/WLAN 合计约 65 MB/s），但应用加速页 Steam/WeGame 卡片仍显示「未运行 / 0 连接 / 0 速率」，底部统计全 0；规则表却显示 `steam.exe 24 连接`、`wegame.exe 12 连接`、`加速中`。核对时间戳发现 `hypernet-app.exe` 内嵌的是 16:18 构建的 `dist`，而 `datasource.ts` / `apps.ts` 在 16:44–16:47 已加入 `app.stats` 真实映射；旧包中 `proxied`、`proxied_bytes` 字符串均为 0，规则表的 24/12 与「加速中」是按 `enabled` 写死的演示常量。修复：重新执行 `npm run build` 生成新 `dist`（`index-DIhhqYtd.js`，包含 `proxied_bytes`、`TUN 加速`、`· 未运行` 分支），再重建 release 工作区二进制。
+- **根因：发布包内嵌旧前端**。用户实机确认 TUN 已生效（链路详情出现 `HyperNet` 适配器，LAN/WLAN 合计约 65 MB/s），但应用加速页 Steam/WeGame 卡片仍显示「未运行 / 0 连接 / 0 速率」，底部统计全 0；规则表却显示 `steam.exe 24 连接`、`wegame.exe 12 连接`、`加速中`。核对时间戳发现 `hypernet-app.exe` 内嵌的是 16:18 构建的 `dist`，而 `datasource.ts` / `apps.ts` 在 16:44–16:47 已加入 `app.stats` 真实映射；旧包中 `proxied`、`proxied_bytes` 字符串均为 0，规则表的 24/12 与「加速中」是按 `enabled` 写死的演示常量。修复：重新执行 `npm run build` 生成新 `dist`（`index-DIhhqYtd.js`，包含 `proxied_bytes`、`TUN 加速`、`· 未运行` 分支），再重建 release 工作区二进制。
 - **真实客户端不再凭空累加统计**：旧 `tick()` 每 1 秒把瞬时速率累加进 `todayBytes`、把界面开着的时间累加进 `accelSeconds`，导致总览页显示「今日加速 1.4 GB / 加速时长 0.40 s」这类互相矛盾且无数据源的数字。现在 Tauri 模式下这两项只由 `applyCoreStatus` 用 Core 真实数据回填：`todayBytes = 接管下载 downloaded 之和 + app.stats.proxied_bytes 之和`，`accelSeconds` 仅在确有加速流量（`totalSpeed > 0`）的秒数累加；浏览器预览仍保留演示逻辑。
 - **app.stats 识别 TUN 通路**：原判定只认「对端 127.0.0.1:proxy_port」，TUN 模式下应用连接绑定的是 TUN 地址（如 `10.99.0.1`），会被误判为直连。新增 `connection_is_proxied()`：系统代理回环连接 **或** 本地地址等于配置中的 `tun_ip` 均计为 `proxied`；协议注释同步更新。注意 TUN 模式下代理看到的直接客户端是 tun2socks，逐进程 `bytes_per_sec` 记在 tun2socks 名下，UI 卡片在「已加速但无逐进程速率」时显示 `—` 而不是 `0`，避免自相矛盾。
 - **产物替换不中断 TUN**：当前 Core/App 正在运行导致 exe 被占用，改为独立 `CARGO_TARGET_DIR=hypernet-target-next` 构建，再用「重命名运行中 exe + 复制新文件」方式替换 release 目录的 `hypernet-core.exe` / `hypernet-app.exe`（SHA256 校验一致），不打断当前 TUN 会话。新代码在**下次启动进程**时生效。
 - **验证**：`cargo test --workspace` **150 passed / 0 failed**（新增 `connection_is_proxied_covers_proxy_and_tun`）；`tsc --noEmit && vite build` 通过；新前端包确认包含 `proxied_bytes`/`TUN 加速` 分支。
-- **仍需用户操作**：关闭并重新打开 HyPerNet 界面以加载新前端；要让 TUN 感知统计生效，需重跑 `scripts/start-tun.ps1 -Core "<release>\hypernet-core.exe"`（UAC）重启提权 Core。重启前当前 Core 仍是旧代码，TUN 下 Steam 仍会显示「直连」。
+- **仍需用户操作**：关闭并重新打开 HyperNet 界面以加载新前端；要让 TUN 感知统计生效，需重跑 `scripts/start-tun.ps1 -Core "<release>\hypernet-core.exe"`（UAC）重启提权 Core。重启前当前 Core 仍是旧代码，TUN 下 Steam 仍会显示「直连」。
 
 ## v4.39 虚拟 TUN 网卡不再当作聚合链路（2026-12-10 傍晚）
 
-- **用户反馈**：TUN 生效后总览拓扑与链路卡片仍显示 `HyperNet 0.0 MB/s`（`tun2socks Tunnel #2`，IfIndex 53），而真实流量在 LAN/WLAN 物理网卡上。HyPerNet 是**聚合后的虚拟入口**，不是独立出口链路；把它当成链路会误导用户以为有一条 0 速率的链路。
+- **用户反馈**：TUN 生效后总览拓扑与链路卡片仍显示 `HyperNet 0.0 MB/s`（`tun2socks Tunnel #2`，IfIndex 53），而真实流量在 LAN/WLAN 物理网卡上。HyperNet 是**聚合后的虚拟入口**，不是独立出口链路；把它当成链路会误导用户以为有一条 0 速率的链路。
 - **修复**：`adaptersToLinks()` 的虚拟网卡过滤名单加入 `hypernet`、`tun2socks`、`tunnel`（原有的 `wintun`、`tap-`、`hyper-v` 等保留）。该过滤同时作用于启动枚举与每 5 秒重枚举，所有视图（总览拓扑/链路卡/链路详情/接口明细）统一只展示物理网卡。
 - **顺带清理两处演示残留**：总览活跃任务的应用进度条原先写死 `72%`，现按该应用的真实连接数占全部应用连接数的比例计算；TUN 下应用自身没有逐进程速率时，总览任务行与应用加速页「平均速率」显示 `—` 而不是 `0.0 MB/s`，与卡片的「TUN 加速」状态保持一致。
 - **产物**：`npm run build` 生成 `index-D9RJ44xX.js`（确认 `72%` 已移除、虚拟网卡过滤已包含），`cargo build --release -p hypernet-app` 重建客户端；通过重命名运行中 exe 的方式替换 release 目录的 `hypernet-app.exe`，不打断当前 TUN 会话。Core 本轮无改动。
@@ -769,7 +769,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **T-04（Major，供应链）**：`fetch-tun2socks.ps1` 对已存在 exe 也复核 SHA256（`076B3C3D…`），不匹配自动重拉；解压后与 `-Dest` 复制后均复核 exe/DLL 哈希。
 - **T-05/T-08~T-11/T-13~T-15（Minor）**：native host 注册先建父键再读命名值；`other` 出口统一中性灰与「未归属」文案（含分块网格/贡献条/明细表）；总览仅把 `proxied>0` 的应用标为加速中；标题栏/侧栏结合数据面状态显示「未连接/未运行」；真实客户端新链路速率从 0 起且 tick 不再累加模拟累计流量；真实任务不再写死「可续传」；`bridge_status` 失败显示「检测失败」而非「未注册」；修正「最近 60 秒」「走直连」等文案与服务面板状态。
 - **T-06/T-07（统计真实性）**：`app.stats` 仅在 TUN Running 且适配器存在时按 `tun_ip` 判 proxied，并排除 tun2socks 自身 PID；代理记账键改为 `(PID, 进程创建时间)` 并设 1024 条上限 + 30 分钟 TTL，协议层仍按 PID 汇总。
-- **T-18~T-22（待验证项中的静态加固）**：桌面 `tunnel_start` 不再接受前端传入 tun2socks 路径；`reveal_path` 仅允许下载目录或 `download.list` 任务保存目录；`bridge_status` 用 System32 绝对路径调用 reg.exe、不再返回 manifest 路径、扩展 ID 精确校验（32 位 a–p）；`--install` 用 icacls 显式重置 `ProgramData\HyPerNet` 与 `install.sid` ACL，写入失败即安装失败；代理守卫在用户关闭时清零失败计数。
+- **T-18~T-22（待验证项中的静态加固）**：桌面 `tunnel_start` 不再接受前端传入 tun2socks 路径；`reveal_path` 仅允许下载目录或 `download.list` 任务保存目录；`bridge_status` 用 System32 绝对路径调用 reg.exe、不再返回 manifest 路径、扩展 ID 精确校验（32 位 a–p）；`--install` 用 icacls 显式重置 `ProgramData\HyperNet` 与 `install.sid` ACL，写入失败即安装失败；代理守卫在用户关闭时清零失败计数。
 - **T-12（测试治理）**：`verify-ui-dom.ts` fixture 补齐 `mtu/core.mode/extensions.probed/probeFailed/originConfigured`，并加运行时形状断言，防止再次「通过但喂 undefined」。
 - **T-23**：冷缓存并行 `cargo test` 的 Tauri codegen `os error 5` 记录为构建环境风险，未改工程配置；复现步骤保留在审查报告第六节。
 - **验证**：`cargo check --workspace` 通过；`cargo test --workspace` **157 passed / 0 failed**；`tsc --noEmit && vite build` 通过（bundle `index-B_CZDYZ_.js`）；UI 回归 13+6+14+16 项与 `verify-fallback.mjs` 全通过；三个 PowerShell 脚本语法/BOM 校验通过；release Core/App 已替换为新二进制。
@@ -797,27 +797,27 @@ P1 剩余核心项一次做完，单测 20→28：
 - **根因 1（直接）**：`installer/hypernet.iss` 的 `[Run]` 只执行 `--install`（注册服务），装完服务状态为 `STOPPED`（`WIN32_EXIT_CODE=1077`，从未启动），命名管道 `\\.\pipe\hypernet-core` 不存在，UI 连管道报 `os error 2`。修复：`[Run]` 在 `--install` 后紧跟 `--svc-start`（不加 `runhidden`，让启动输出可见）。
 - **根因 2（观测误导）**：`svc_api.rs` 的 `--status` 用 SCM 返回的 `ImagePath` 判 Bridge 同目录部署，该路径带包裹引号，经 `Path::parent()` 后残留前导引号，拼接的 bridge 路径永远不匹配，`BRIDGE_TRUST` 误报「缺失」。修复：新增 `unquote_service_path` 去掉首尾引号，补单测覆盖带引号/残留前导引号/纯路径三种情况。
 - **排除项**：诊断确认 `--install` 本身成功（退出码 0）、`DeleteFlag` 为空（非 pending-delete 竞态）、无 7046 服务删除事件、`--svc-stop` 只停不删。用户 20:50 装上的服务随后消失，是 `pre-install-cleanup.ps1` 中 `sc.exe delete HyperNetCore` 所致，非安装包缺陷。
-- **验证**：`cargo test --workspace` **161 passed / 0 failed**（新增 1 项）；release 重建；v4.44 安装包 `HyPerNet-0.1.0-v4.44-setup.exe` 编译成功（7.51 MB，SHA256 `9F94A604...`）。UI 侧管道实测：`--ping` 5/5 通过、`mode=service`、握手认证正常。
+- **验证**：`cargo test --workspace` **161 passed / 0 failed**（新增 1 项）；release 重建；v4.44 安装包 `HyperNet-0.1.0-v4.44-setup.exe` 编译成功（7.51 MB，SHA256 `9F94A604...`）。UI 侧管道实测：`--ping` 5/5 通过、`mode=service`、握手认证正常。
 
 ## v4.45 修复扩展接管链路丢下载 + native host forbidden（2026-12-10 晚）
 
 - **问题链**：用户实机日志显示 `PROBE Core 不可用(forbidden)` → `DECIDE token=no → 接管` → `CANCEL 原生下载已取消` → `BRIDGE 发送失败(forbidden)` → `FALLBACK 也失败(Unexpected property: 'referrer')`，最终 72 MB 下载彻底丢失。
 - **修复 1（丢下载，最严重）**：`extension/src/service_worker.ts` 的 `capture()` 在决定接管后、取消原生下载前增加安全闸——无 `handoffToken`（Core 探测失败）时直接放行浏览器原生下载，绝不取消。消除"取消后 Bridge 失败 → 回退也失败 → 下载丢失"的路径。
 - **修复 2（回退失败）**：`fallbackToBrowser()` 移除 `chrome.downloads.download()` 的 `referrer` 属性；部分 Chromium/Edge 版本不接受该属性（空串或非法 URL 时报 `Unexpected property`），会让回退下载同样失败。同步更新两个调用点。
-- **修复 3（forbidden 根因）**：native host manifest 的 `path` 指向已清空的 `target\debug\hypernet-bridge.exe`，浏览器找不到 exe 判 forbidden。已将本机 manifest path 改到 `C:\Program Files\HyPerNet\hypernet-bridge.exe`。
+- **修复 3（forbidden 根因）**：native host manifest 的 `path` 指向已清空的 `target\debug\hypernet-bridge.exe`，浏览器找不到 exe 判 forbidden。已将本机 manifest path 改到 `C:\Program Files\HyperNet\hypernet-bridge.exe`。
 - **修复 4（升级防复发）**：`register-native-host.ps1` 新增 `-SyncPath`（只更新已存在 manifest 的 path、保留 allowed_origins，未注册则安全 SKIP）；`hypernet.iss` 的 `[Run]` 在装完调用它，避免每次升级后 bridge 路径失效。
-- **验证**：TS 类型检查 + 编译通过（bundle 由 UI 的 tsc 5.9.3 生成）；SyncPath 实测幂等；v4.45 安装包 `HyPerNet-0.1.0-v4.45-setup.exe`（7.51 MB，SHA256 `A7A7504A...`）编译成功。
+- **验证**：TS 类型检查 + 编译通过（bundle 由 UI 的 tsc 5.9.3 生成）；SyncPath 实测幂等；v4.45 安装包 `HyperNet-0.1.0-v4.45-setup.exe`（7.51 MB，SHA256 `A7A7504A...`）编译成功。
 - **仍待用户**：在浏览器 `chrome://extensions` 确认扩展 ID 与 manifest 的 `allowed_origins`（`ihdfhdghfecnkhpelkdponhdidmgmfom`）一致；重新加载扩展后复测接管。
 
 ## v4.46 自动发现浏览器扩展 ID（2026-12-10 晚）
 
 - **背景**：用户从源码目录加载改为从安装包目录加载后，扩展 ID 由 `ihdfhdghfecnkhpelkdponhdidmgmfom` 变成 `bcgpdeelnbeplhipjhlbgkbcgmbkpllf`，native host 的 `allowed_origins` 仍是旧 ID，浏览器报 `forbidden`。
-- **根因已证实**：未打包扩展 ID = 加载目录绝对路径 UTF-16LE 字节的 SHA256 前 16 字节，每个 nibble 映射 `a`–`p`。实测 `D:\MyProject\Rust\HyPerNet\extension` → 旧 ID，`C:\Program Files\HyPerNet\extension` → 新 ID，与 Edge `Secure Preferences` 中记录的 `path` 完全吻合。
-- **方案选择**：参考了 `SourceCode/plexo`：Plexo 完全不用 Native Messaging，改走 127.0.0.1 HTTP 桥并用 `chrome-extension://[a-z0-9-]+` 正则接受任意扩展来源，因此不绑定 ID。HyPerNet 的设计目标明确要求 `allowed_origins` 精确到扩展 ID、不使用通配，故不采用该方案；改为保留 Native Messaging 并自动发现 ID。
-- **实现**：`scripts/register-native-host.ps1` 新增 `-ExtensionDir`，按上述算法推算 ID；同时从 Chrome/Edge 各 profile 的 `Secure Preferences` / `Preferences` 回读名称含 `HyPerNet` 或路径含 `HyPerNet\extension` 的扩展 ID。`-SyncPath` 保留旧 ID 并追加所有发现到的新 ID（去重、幂等），避免用户切回旧目录后再次失联；仍支持 `-ExtensionId` 手工指定。
+- **根因已证实**：未打包扩展 ID = 加载目录绝对路径 UTF-16LE 字节的 SHA256 前 16 字节，每个 nibble 映射 `a`–`p`。实测 `D:\MyProject\Rust\HyperNet\extension` → 旧 ID，`C:\Program Files\HyperNet\extension` → 新 ID，与 Edge `Secure Preferences` 中记录的 `path` 完全吻合。
+- **方案选择**：参考了 `SourceCode/plexo`：Plexo 完全不用 Native Messaging，改走 127.0.0.1 HTTP 桥并用 `chrome-extension://[a-z0-9-]+` 正则接受任意扩展来源，因此不绑定 ID。HyperNet 的设计目标明确要求 `allowed_origins` 精确到扩展 ID、不使用通配，故不采用该方案；改为保留 Native Messaging 并自动发现 ID。
+- **实现**：`scripts/register-native-host.ps1` 新增 `-ExtensionDir`，按上述算法推算 ID；同时从 Chrome/Edge 各 profile 的 `Secure Preferences` / `Preferences` 回读名称含 `HyperNet` 或路径含 `HyperNet\extension` 的扩展 ID。`-SyncPath` 保留旧 ID 并追加所有发现到的新 ID（去重、幂等），避免用户切回旧目录后再次失联；仍支持 `-ExtensionId` 手工指定。
 - **安装器**：`hypernet.iss` 的 `[Run]` 调用改为 `-SyncPath -BridgeExe "{app}\hypernet-bridge.exe" -ExtensionDir "{app}\extension"`，升级后自动同步。
 - **本机修复**：已对当前机器执行同步，manifest 的 `allowed_origins` 现同时包含新旧两个 ID，桥接注册表键重新写入。
-- **验证**：PowerShell 解析器校验通过、UTF-8 BOM 保持；本机连续执行两次，ID 列表无重复；v4.46 安装包 `HyPerNet-0.1.0-v4.46-setup.exe` 编译成功。
+- **验证**：PowerShell 解析器校验通过、UTF-8 BOM 保持；本机连续执行两次，ID 列表无重复；v4.46 安装包 `HyperNet-0.1.0-v4.46-setup.exe` 编译成功。
 
 ## v4.47 UI 可读性优化（2026-12-11）
 
@@ -825,14 +825,14 @@ P1 剩余核心项一次做完，单测 20→28：
 - **排版**：新增 `--ui-font-scale`（默认 1.12，高 DPI `@media (min-resolution: 1.5dppx)` 下 1.16）与 `--fw-regular/medium/semibold`（500/600/700），所有字号改为 token 缩放，微标签下限 10.5px；正文加 `font-weight: 500` 与 `line-height: 1.5`。
 - **暗色**：文字、卡片面、进度轨道、选中态、边框与链路色整体提亮。实测正文/背景 14.6:1、次要 10.2:1、三级 7.65:1（卡片上 6.95:1），卡片/控件边界 ≥3:1，链路文字 ≥7.6:1；浅色主题配色不变，仅继承排版改动。
 - **设计上下文**：项目根目录新增 `.impeccable.md`（精密仪表 / AA 高对比），`Doc/UI设计规范.md` 增加 §13 v1.2 修订。
-- **验证**：`tsc --noEmit && vite build` 通过；浏览器实测总览、下载接管（含密集连接表格）与设置页在暗/亮两主题下无溢出、无截断；release 重建 `hypernet-app`，v4.47 安装包 `HyPerNet-0.1.0-v4.47-setup.exe` 编译成功（7.88 MB，SHA256 `8623AF03D43B44FDA2D4F498454D4B9EB8FA1FC64D62B3A601B268DE44EF06ED`）。
+- **验证**：`tsc --noEmit && vite build` 通过；浏览器实测总览、下载接管（含密集连接表格）与设置页在暗/亮两主题下无溢出、无截断；release 重建 `hypernet-app`，v4.47 安装包 `HyperNet-0.1.0-v4.47-setup.exe` 编译成功（7.88 MB，SHA256 `8623AF03D43B44FDA2D4F498454D4B9EB8FA1FC64D62B3A601B268DE44EF06ED`）。
 
 ## v4.48 UI 实现缺口与语义 token 收口（2026-12-11）
 
 - **补齐实现**：Hero `gain-badge` 从裸文本改为琥珀 chip（>1.05 才显示）；设置页端口输入改用 `.inp-sm`（可见边界 + focus 环），新增 `.pathline` 只读路径行 + 复制/打开文件夹按钮，`.btn.sm` 替代未定义的 `.btn.small`；「保存位置」不再二次截断目录（此前显示为 `D:`）。
 - **错误态**：TUN 错误改为 `.notice-err`（危险色 + 图标 + `role="alert"`），系统代理失败改为 `.ds.is-error`，失败标签统一 `.tag.err`；琥珀只保留警告语义。
 - **token 分级**：新增 `--border-card` / `--control-border`，容器边框与控件边框分离（浅色控件 3.02–3.26:1）；新增 `.tag.ok/.warn/.err/.neutral`，`.tag.a/.b/.c` 只用于链路身份；新增 `--radius-card` 统一 10px 圆角；浅色 `--accent` 调为 `#b45309`（白字 5.02:1）、`--danger` 调为 `#b91c1c`（淡底 5.91:1）。
-- **验证**：`tsc --noEmit && vite build` 通过；浏览器实测 P1/P5 在暗/亮主题下增益徽章、端口输入、路径行与小按钮均正常呈现；release 重建 `hypernet-app`，v4.48 安装包 `HyPerNet-0.1.0-v4.48-setup.exe` 编译成功（7.88 MB，SHA256 `C30E034FE1801B927770695814DA23A333B243C2A181EDBBCB21CF75F07118B7`）。
+- **验证**：`tsc --noEmit && vite build` 通过；浏览器实测 P1/P5 在暗/亮主题下增益徽章、端口输入、路径行与小按钮均正常呈现；release 重建 `hypernet-app`，v4.48 安装包 `HyperNet-0.1.0-v4.48-setup.exe` 编译成功（7.88 MB，SHA256 `C30E034FE1801B927770695814DA23A333B243C2A181EDBBCB21CF75F07118B7`）。
 
 ## v4.49 UI 审查剩余项收口（2026-12-11）
 
@@ -842,7 +842,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **排版（项 9/10）**：新增 `.lbl-cn`（中文 sans + 0.05em 字距、不转大写），全部中文分区标签切换过去，不再被 mono 的 0.16em 拉成「活 跃 任 务」；主题按钮命中区补到 44×44。
 - **体验与空态（项 12–17）**：今日统计上移为首屏固定条；总览链路卡支持第三条链路；下载/任务/规则表补齐「图标 + 说明 + 操作」空态；完成态增加「打开文件夹」主操作；服务区 TUN 改为纯状态、启停统一由入口开关负责并补「需管理员」标签；分块网格补三态图例 + hover/focus outline + 自定义 tooltip + `aria-label`；进度封顶 99%（完成前不显示 100%）、剩余时间 <1m 显示 `<1m`。
 - **首帧与可访问性（项 18–20）**：`index.html` 加阻塞式主题脚本（与 `app.ts` 逻辑一致）+ `color-scheme`，Tauri 窗口 `background_color` 设为深色减少白闪；IP/路径/管道名/错误信息放行选中复制；开关补 `role="switch"` + `aria-checked`、分段补 `aria-pressed`、导航补 `aria-current`、各视图补隐藏 `h1` 与 region 语义。
-- **验证**：`tsc --noEmit && vite build`、`cargo build --release -p hypernet-app` 均通过；浏览器实测 P1/P2/P5 暗/亮主题无溢出，入口状态、空态、图例、单一 TUN 入口均正常；v4.49 安装包 `HyPerNet-0.1.0-v4.49-setup.exe` 编译成功（7.89 MB，SHA256 `18B21E85442DD3F6596F9EC8E31E7C32087EF359EEED4FC8FC4B2A0D2A0D080B`）。
+- **验证**：`tsc --noEmit && vite build`、`cargo build --release -p hypernet-app` 均通过；浏览器实测 P1/P2/P5 暗/亮主题无溢出，入口状态、空态、图例、单一 TUN 入口均正常；v4.49 安装包 `HyperNet-0.1.0-v4.49-setup.exe` 编译成功（7.89 MB，SHA256 `18B21E85442DD3F6596F9EC8E31E7C32087EF359EEED4FC8FC4B2A0D2A0D080B`）。
 
 ## v4.50 链路选择与下载来源修复（2026-12-11）
 
@@ -850,7 +850,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **根因 1（开关没下发）**：`DataSource.setLinkEnabled()` 只改前端内存里的 `Link.enabled`，从未通知 Core；TUN/代理仍按启动时的全部物理网卡建池，`download.start` 自然继续绑定 LAN。新增 Tauri 命令 `set_link_indices`，把用户勾选的 IfIndex 子集校验后重调 `engine.tunnel.start` / `engine.proxy.start`；`tunnel_start` / `proxy_start` 也接受前端传入的子集，启动数据面时不再把已禁用网卡加回。子集按当前候选物理网卡白名单校验，WebView 不能传任意 IfIndex。
 - **根因 2（单流无来源）**：下载引擎降级单流后只更新 `downloaded`，没有写按出口的 `progress`，导致 `download.list.per_egress_bytes` 为空，UI 的「各链路贡献 / 链路表格 / 连接明细」全空。单流路径现在按实际绑定出口实时写进度（监控线程每 50 ms 采样，完成时以真实落盘字节覆盖），并把 `chunks_total` 收敛为 1；旧 Core 留下的空 `per_egress_bytes` 任务在 UI 中按 `egress` 列表估算展示，数值加 `≈` 前缀，不冒充实测证据。
 - **链路身份稳定**：链路 slot（a/b/c 与颜色）原先按枚举顺序分配，LAN 消失后 WLAN 顶到 slot a，用户误以为流量仍来自 LAN。现在以 IPv4 为主键把 slot/启用态/权重持久化到 localStorage，网卡暂时消失再出现时恢复原身份。
-- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.50 安装包 `HyPerNet-0.1.0-v4.50-setup.exe` 编译成功（7.54 MB，SHA256 `FA0A30814688B6695E3C100CD7FE0625D039D69EE5F6AC2AF43E6C7E5AE60979`）。
+- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.50 安装包 `HyperNet-0.1.0-v4.50-setup.exe` 编译成功（7.54 MB，SHA256 `FA0A30814688B6695E3C100CD7FE0625D039D69EE5F6AC2AF43E6C7E5AE60979`）。
 
 ## v4.51 直连任务归属修复（2026-12-11）
 
@@ -859,7 +859,7 @@ P1 剩余核心项一次做完，单测 20→28：
 - **出口池自动准备**：链路开关现在在数据面未启动时，以用户勾选的物理网卡子集启动 Core 内置代理（不写 HKCU 系统代理、不建 TUN、不需管理员），使接管下载能拿到真实源 IP 并按 WLAN/LAN 归属。启动时也会应用已持久化的链路选择，用户安装后直接下载无需再拨一次开关。若启动失败，错误回传到 Tauri 日志，不静默假装成功。
 - **真实入口状态**：`core_probe` 新增 `engine.proxy.status` 透传；`getEntryState()` 优先 TUN，其次「内置代理 + 系统代理」，再其次「内置代理已就绪但系统代理未启用（显示"链路就绪"）」，不再在出口池已工作时仍显示「入口未启用」。设置页出口池健康行在 TUN 未运行时回退读取 `proxy.egress`。
 - **直连如实展示**：空出口 IP 的接管任务标记为 `direct`，下载页显示琥珀提示「当前下载走系统直连」、贡献/表格/连接明细显示「直连（入口未启用）」；总览任务标签显示「直连未加速」。直连任务不再计入今日加速流量、峰值速率与链路回填速率，只保留完成数量统计。
-- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.51 安装包 `HyPerNet-0.1.0-v4.51-setup.exe` 编译成功（7.53 MB，SHA256 `EE39781EDCCF85DE06870A166B60056A1C6EAE08D43DDA8D5865371CA921D9E9`）。
+- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.51 安装包 `HyperNet-0.1.0-v4.51-setup.exe` 编译成功（7.53 MB，SHA256 `EE39781EDCCF85DE06870A166B60056A1C6EAE08D43DDA8D5865371CA921D9E9`）。
 
 ## v4.52 链路故障显式拒绝与 GUID 主键（2026-12-11）
 
@@ -867,4 +867,4 @@ P1 剩余核心项一次做完，单测 20→28：
 - **修复一：限定链路不健康时显式拒绝**：`download.start` 原先在数据面运行但出口池无健康网卡时返回 `egress=None`，引擎静默回落默认路由（实际走 LAN），与"只勾 WLAN"的用户意图相悖。现在若数据面正在运行且没有任何健康出口，直接返回新错误码 `no_healthy_egress` 并带上冷却链路名；Bridge 把错误转成 `rejected`，扩展侧走既有的 `fallbackToBrowser` 交回浏览器原生下载，**文件不会丢失**。数据面从未启动（未勾任何链路）仍走兼容直连，由 UI 标为"直连未加速"，行为不变。
 - **UI 提示**：下载页新增常驻错误提示条，当出口池全部冷却时明确告知"Core 已拒绝接管、下载已交回浏览器原生通道（文件不会丢失）"，并指向设置页恢复链路。该提示与任务列表无关（被拒绝的下载不会进入 `download.list`），在 update 开头无条件判定。
 - **修复二：链路偏好改用 GUID 主键**：`hypernet-nics::Adapter` 暴露 `guid`（`IP_ADAPTER_ADDRESSES.AdapterName`，跨 DHCP 续租/热点重连稳定）。UI 的 `Link`/`RawAdapter` 增加 `guid`，`linkPrefKey()` 主键从会变的 IPv4 改为 `guid:<GUID>`，`mergeLinks()` 优先按 GUID 匹配同一物理网卡。热点重连换 IP 后 slot/启用态/权重不再失配；旧版 `ip:`/`if:` 记录在 `adaptersToLinks` 恢复时一次性迁移到 GUID 键。
-- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.52 安装包 `HyPerNet-0.1.0-v4.52-setup.exe` 编译成功（7.54 MB，SHA256 `30B7314E270E0687D384B2A345DEA1DD4E336A02B7A8D114352DAA4239557F73`）。
+- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.52 安装包 `HyperNet-0.1.0-v4.52-setup.exe` 编译成功（7.54 MB，SHA256 `30B7314E270E0687D384B2A345DEA1DD4E336A02B7A8D114352DAA4239557F73`）。

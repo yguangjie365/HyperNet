@@ -2,7 +2,7 @@
 name = "hypernet-config"
 version.workspace = true
 edition.workspace = true
-description = "HyPerNet 引擎配置（文件 + 环境变量）"
+description = "HyperNet 引擎配置（文件 + 环境变量）"
 
 [dependencies]
 serde.workspace = true

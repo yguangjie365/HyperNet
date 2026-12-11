@@ -2,7 +2,7 @@
 name = "hypernet-core"
 version.workspace = true
 edition.workspace = true
-description = "HyPerNet Core：Windows 服务 + 命名管道 RPC 服务端"
+description = "HyperNet Core：Windows 服务 + 命名管道 RPC 服务端"
 
 [[bin]]
 name = "hypernet-core"

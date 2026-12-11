@@ -1,9 +1,9 @@
-# HyPerNet UI 设计规范 v1.1
+# HyperNet UI 设计规范 v1.1
 
 - 版本：v1.1（用户确认四项决策，补齐浅色模式与链路详情页）
 - 日期：2026-12-09
 - 设计蓝本：`SourceCode/plexo`（Plexo v2 设计系统）
-- 适用：HyPerNet 桌面端（Tauri 2 / WebView2，Windows 10/11）
+- 适用：HyperNet 桌面端（Tauri 2 / WebView2，Windows 10/11）
 - 状态：**设计方向已确认，token 冻结，可进入 P0-1 前端实现**
 
 ---
@@ -20,7 +20,7 @@
 | `components/*.tsx`、`screens/*.tsx` | 字号/字距/字重实际用量统计、栅格列宽、分块进度尺寸 |
 | `docs/screenshots/*.png` | 三张成品截图的布局节奏与视觉权重 |
 
-**核心结论**：Plexo 的设计语言可归纳为 **"石墨仪表盘 + 工程等宽数字 + 双色链路"**——深色石墨底、等宽字体承载所有数字、两条主色（青绿/琥珀）代表两条物理链路、极小号大写字母间距标签做分区。这套语言恰好与 HyPerNet「多网卡聚合」的产品语义高度同构，因此**整体继承，仅做 Windows 化适配**。
+**核心结论**：Plexo 的设计语言可归纳为 **"石墨仪表盘 + 工程等宽数字 + 双色链路"**——深色石墨底、等宽字体承载所有数字、两条主色（青绿/琥珀）代表两条物理链路、极小号大写字母间距标签做分区。这套语言恰好与 HyperNet「多网卡聚合」的产品语义高度同构，因此**整体继承，仅做 Windows 化适配**。
 
 ---
 
@@ -113,7 +113,7 @@
 
 ### 2.5 主题切换机制
 
-Plexo 依赖 Electron 的 `nativeTheme.themeSource` + CSS `prefers-color-scheme`。HyPerNet 采用更灵活的实现：
+Plexo 依赖 Electron 的 `nativeTheme.themeSource` + CSS `prefers-color-scheme`。HyperNet 采用更灵活的实现：
 
 ```css
 :root { /* 深色为默认值 */ }
@@ -233,7 +233,7 @@ Plexo 依赖 Electron 的 `nativeTheme.themeSource` + CSS `prefers-color-scheme`
 
 - 圆角 `radius-lg`（8px），字号 12.5px / 500，字体 sans。
 - hover：Primary 提亮 6%；Secondary/Ghost 底色 `--bg-tertiary`。
-- **光标保持箭头**（桌面应用语义，不用 pointer），这是 Plexo 的明确规则，HyPerNet 沿用。
+- **光标保持箭头**（桌面应用语义，不用 pointer），这是 Plexo 的明确规则，HyperNet 沿用。
 
 ### 5.2 状态胶囊（Badge / Pill）
 
@@ -309,13 +309,13 @@ Plexo 依赖 Electron 的 `nativeTheme.themeSource` + CSS `prefers-color-scheme`
 
 ---
 
-## 6. HyPerNet 品牌适配
+## 6. HyperNet 品牌适配
 
 ### 6.1 命名映射
 
-| Plexo | HyPerNet |
+| Plexo | HyperNet |
 |---|---|
-| Plexo | **HyPerNet** |
+| Plexo | **HyperNet** |
 | Networks Combined | **双链路聚合（N 条链路已聚合）** |
 | Download | **下载接管 / 加速任务** |
 | Total Speed | **聚合速率** |
@@ -325,7 +325,7 @@ Plexo 依赖 Electron 的 `nativeTheme.themeSource` + CSS `prefers-color-scheme`
 
 ### 6.2 产品特有的界面元素
 
-HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
+HyperNet 与 Plexo 的场景差异必须在 UI 上体现：
 
 1. **两类加速模式并列**：
    - 「**下载接管**」（浏览器 ≥100MB 大文件）——完整进度/分块/贡献度。
@@ -336,7 +336,7 @@ HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
 
 ### 6.3 Windows 化差异（与 Plexo 的刻意不同）
 
-| 项 | Plexo（macOS） | HyPerNet（Windows） |
+| 项 | Plexo（macOS） | HyperNet（Windows） |
 |---|---|---|
 | 窗口控件 | 左侧红黄绿交通灯 | **右侧最小化/最大化/关闭**，自绘无边框标题栏 |
 | 标题栏高度 | 32px（macOS） | **44px**（对齐 Windows 触控命中区） |
@@ -361,7 +361,7 @@ HyPerNet 与 Plexo 的场景差异必须在 UI 上体现：
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│ 标题栏 44px：HyPerNet    [● 已聚合]  [最小化][最大化][×]  │
+│ 标题栏 44px：HyperNet    [● 已聚合]  [最小化][最大化][×]  │
 ├────────┬─────────────────────────────────────────────────┤
 │        │  Hero 区（渐变面板，18px 内边距）                │
 │ 侧栏    │  聚合速率 38px │ 合并示意图 │ 吞吐曲线           │

@@ -20,7 +20,7 @@ function emptyState(): HTMLElement {
     { class: 'empty' },
     icon(IC_EMPTY_DOWNLOAD, 44, 1.2),
     h('div', { class: 't' }, '当前没有进行中的下载接管任务'),
-    h('div', { class: 'meta' }, '当浏览器下载达到扩展配置的阈值时，HyPerNet 会自动接管并多链路分块'),
+    h('div', { class: 'meta' }, '当浏览器下载达到扩展配置的阈值时，HyperNet 会自动接管并多链路分块'),
     h('div', { class: 'act' }, goSettings),
   )
 }

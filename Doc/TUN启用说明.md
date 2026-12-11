@@ -2,7 +2,7 @@
 
 ## 背景
 
-Steam / WeGame 等程序自带网络栈，**不读 WinINET 系统代理**，所以仅开启系统代理无法加速它们。要让这类程序的连接进入 HyPerNet 的出口分流代理，必须启用 TUN 全局分流：tun2socks 创建虚拟网卡，Core 添加 `/1` 路由把 IPv4 流量导向该网卡，tun2socks 再把流量经 SOCKS5 交给内置代理。
+Steam / WeGame 等程序自带网络栈，**不读 WinINET 系统代理**，所以仅开启系统代理无法加速它们。要让这类程序的连接进入 HyperNet 的出口分流代理，必须启用 TUN 全局分流：tun2socks 创建虚拟网卡，Core 添加 `/1` 路由把 IPv4 流量导向该网卡，tun2socks 再把流量经 SOCKS5 交给内置代理。
 
 ## 组件状态（v4.41）
 
@@ -47,7 +47,7 @@ TUN 需要管理员权限，但 N-03 收紧后：console 模式的 Core 若以�
 
 **TUN 由 Core 进程创建，不由 UI 创建。** 界面提权不会改变一个已经在后台运行的非管理员 Core 的权限，因此仍会返回 `unauthorized`。请按下列顺序操作：
 
-1. 退出正在运行的 HyPerNet 界面与 Core；
+1. 退出正在运行的 HyperNet 界面与 Core；
 2. 以管理员 PowerShell 执行 `scripts/start-tun.ps1 -Core "<hypernet-core.exe 路径>"`，脚本会自行检查活动下载、启动提权的 Core 并打开 TUN；
 3. 若要从界面操作开关，界面也需以管理员启动；否则界面只能读取状态与统计（`tunnel.status` / `app.stats` / `download.list`）。
 

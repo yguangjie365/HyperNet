@@ -390,7 +390,7 @@ function realDownloadTask(
   const name = t.filename || (t.url.split('/').pop()?.split('?')[0] || t.task_id)
   const savePath = t.path
     ? t.path.replace(/[\\/][^\\/]+$/, '')
-    : 'HyPerNet 接管下载'
+    : 'HyperNet 接管下载'
 
   return {
     kind: 'download',
@@ -736,9 +736,9 @@ class MockSource implements DataSource {
       const r = await invoke<{ ok: boolean; error?: string }>('set_link_indices', {
         ifIndices: this.enabledIfIndices(),
       })
-      if (r && r.ok === false && r.error) console.warn('[HyPerNet] 链路选择下发失败:', r.error)
+      if (r && r.ok === false && r.error) console.warn('[HyperNet] 链路选择下发失败:', r.error)
     } catch (e) {
-      console.warn('[HyPerNet] 链路选择下发失败:', e)
+      console.warn('[HyperNet] 链路选择下发失败:', e)
     }
   }
 
@@ -1008,12 +1008,12 @@ class MockSource implements DataSource {
           })
         if (changed) {
           this.state.links = merged
-          console.info('[HyPerNet] 链路列表已刷新:', merged.map((l) => `${l.name}#${l.ifIndex}`).join(', '))
+          console.info('[HyperNet] 链路列表已刷新:', merged.map((l) => `${l.name}#${l.ifIndex}`).join(', '))
           for (const fn of this.listeners) fn(this.state)
         }
       }
     } catch (e) {
-      console.warn('[HyPerNet] 网卡重枚举失败（保留现状）：', e)
+      console.warn('[HyperNet] 网卡重枚举失败（保留现状）：', e)
     } finally {
       this.refreshing = false
     }
@@ -1046,7 +1046,7 @@ export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Lin
   const isLoopback = (a: RawAdapter) =>
     /loopback|回环/i.test(a.name) || (a.if_type === 24 && !a.ipv4)
   /** 虚拟网卡不作为聚合链路：Hyper-V / VMware / TAP / Wintun 的"带宽"是宿主机内存；
-   *  HyPerNet 自身创建的 tun2socks Tunnel 也是虚拟适配器——它是聚合后的入口，
+   *  HyperNet 自身创建的 tun2socks Tunnel 也是虚拟适配器——它是聚合后的入口，
    *  真实流量仍走 LAN/WLAN 物理网卡，不能把它当成一条出口链路展示。 */
   const isVirtual = (a: RawAdapter) =>
     a.looks_virtual ||

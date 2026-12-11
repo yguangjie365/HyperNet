@@ -16,11 +16,11 @@
 # ASCII-only on purpose: Windows PowerShell 5.1 mis-decodes UTF-8 without BOM.
 
 param(
-    [string]$Root      = "D:\MyProject\Rust\HyPerNet",
+    [string]$Root      = "D:\MyProject\Rust\HyperNet",
     [string]$Tun2socks = "",
     [int]$ProxyPort    = 8080,
     [string]$IfIndexes = "11,14",
-    [string]$TunName   = "HyPerNet",
+    [string]$TunName   = "HyperNet",
     [int]$HoldSeconds  = 60,
     [int]$Rounds       = 6
 )

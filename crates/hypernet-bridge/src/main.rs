@@ -1,7 +1,7 @@
 //! Native Messaging host 入口。
 //!
 //! Chrome/Edge 按需拉起本进程，通过 stdin/stdout 交换带长度前缀的 JSON 帧。
-//! 每一步收发都写入 `%LOCALAPPDATA%\HyPerNet\bridge.log`，供手动加载验证时
+//! 每一步收发都写入 `%LOCALAPPDATA%\HyperNet\bridge.log`，供手动加载验证时
 //! 直接观察消息是否到达（stderr 会被浏览器吞掉，不足以验证）。
 
 use std::fs::OpenOptions;
@@ -20,7 +20,7 @@ fn log_path() -> Option<PathBuf> {
             std::env::var_os("USERPROFILE")
                 .map(|p| PathBuf::from(p).join("AppData").join("Local"))
         })?;
-    let dir = base.join("HyPerNet");
+    let dir = base.join("HyperNet");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("bridge.log"))
 }

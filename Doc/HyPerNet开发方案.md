@@ -1,4 +1,4 @@
-# HyPerNet 开发方案（需求基线 v2.0）
+# HyperNet 开发方案（需求基线 v2.0）
 
 - 版本：v2.0（P0 全阶段 + P1 调度优化 + P2 下载接管主链路完成；对齐代码 v4.20）
 - 日期：2026-12-10（状态栏更新；需求基线主体仍为 v1.9）
@@ -7,7 +7,7 @@
 - v1.9 变更：Core 托管数据面（hypernet-proxy 库 + TunnelManager + 崩溃自愈 + tunnel RPC）；DNS/UDP 经 SOCKS5 UDP ASSOCIATE 打通；记录 Mutex 自死锁等 2 个产品化 bug。
 - v1.8 变更：新增 P0-2（Wintun/IP/路由/环回防御/回滚）与 P0-3（用户态栈集成）实测结论；确立「数据面 tun2socks 独占 session + 控制面 Rust 管网络配置」的所有权分离；记录 ROW2/LUID、DAD、Dormant、pflag 等 7 个硬坑。
 - 关键依据：`Doc/P0-0_技术验证总报告.md`、`Doc/P0-1_服务基础设施验证报告.md`、`Doc/P0-2_网络闭环验证报告.md`、`Doc/P0-3_用户态协议栈集成验证报告.md`、`Doc/架构整改清单.md`、`Doc/流量捕获与转发闭环设计.md`
-- 项目根目录：`D:\MyProject\Rust\HyPerNet`
+- 项目根目录：`D:\MyProject\Rust\HyperNet`
 - 参考源码：`SourceCode\`（HypoMux / net-merge / plexo，只读参考，不修改）
 
 ---
@@ -37,7 +37,7 @@
 
 ### 1.5 工程约定
 
-- 所有开发文件置于 `D:\MyProject\Rust\HyPerNet` 下。
+- 所有开发文件置于 `D:\MyProject\Rust\HyperNet` 下。
 - `SourceCode\` 为三个参考项目源码，只读，不纳入本项目开发改动。
 - 所有代码变更纳入本地 Git 记录，采用小粒度、语义化提交。
 
@@ -198,7 +198,7 @@ Steam / WeGame 进程规则 ─────────────────�
 ### 5.3 工程结构（逻辑层，物理结构随技术栈确定）
 
 ```
-HyPerNet/
+HyperNet/
 ├── Doc/                     方案、调研、变更记录
 ├── SourceCode/              参考项目（只读，不纳入 Git）
 ├── crates/ 或 internal/     核心模块：scheduler / binder / probe / tunnel / downloader / bridge
@@ -282,7 +282,7 @@ HyPerNet/
 
 ## 9. Git 工作流约定
 
-1. 仓库根目录：`D:\MyProject\Rust\HyPerNet`。
+1. 仓库根目录：`D:\MyProject\Rust\HyperNet`。
 2. `SourceCode\` 为第三方参考源码，加入 `.gitignore`，不纳入版本控制。
 3. 每次逻辑变更一次提交，提交信息采用语义化前缀：`feat:` / `fix:` / `docs:` / `refactor:` / `test:` / `chore:`。
 4. 提交前确认构建通过；不提交构建产物、临时文件、密钥。

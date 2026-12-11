@@ -2,7 +2,7 @@
 name = "hypernet-app"
 version.workspace = true
 edition.workspace = true
-description = "HyPerNet 桌面端（Tauri 2 外壳）"
+description = "HyperNet 桌面端（Tauri 2 外壳）"
 
 [lib]
 name = "hypernet_app_lib"

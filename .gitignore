@@ -25,8 +25,11 @@ node_modules/
 .DS_Store
 Thumbs.db
 
-# WorkBuddy 本地工作记忆（非项目交付物）
+# WorkBuddy 本地工作记忆与工具缓存（非项目交付物）
 .workbuddy/
+.agents/
+.claude/
+skills-lock.json
 
 # 本地密钥与签名材料
 *.pfx

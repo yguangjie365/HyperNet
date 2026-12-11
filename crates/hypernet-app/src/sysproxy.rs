@@ -1,7 +1,7 @@
 //! Windows 系统代理（WinINET）设置与恢复（E1 入口）。
 //!
 //! 只修改当前用户的 HKCU Internet Settings，不创建 TUN、不改路由。
-//! 开启前把原值备份到 `%LOCALAPPDATA%\HyPerNet\sysproxy-backup.json`，
+//! 开启前把原值备份到 `%LOCALAPPDATA%\HyperNet\sysproxy-backup.json`，
 //! 关闭、应用退出或上次异常残留时还原。
 //!
 //! 同时代理 HTTP 与 HTTPS：`ProxyServer=http=...;https=...`。
@@ -89,7 +89,7 @@ fn backup_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("HyPerNet")
+        .join("HyperNet")
         .join("sysproxy-backup.json")
 }
 

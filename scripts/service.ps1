@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    HyPerNet Core service management (install / uninstall / start / stop / restart / status).
+    HyperNet Core service management (install / uninstall / start / stop / restart / status).
 
 .DESCRIPTION
     Must run in an elevated PowerShell.
@@ -87,7 +87,7 @@ switch ($Action) {
         & $exe --status
         Write-Host ''
         Write-Host '--- recent log ---'
-        $log = Join-Path $env:ProgramData 'HyPerNet\logs\core.log'
+        $log = Join-Path $env:ProgramData 'HyperNet\logs\core.log'
         if (Test-Path $log) {
             Get-Content $log -Tail 10 -Encoding UTF8
         } else {

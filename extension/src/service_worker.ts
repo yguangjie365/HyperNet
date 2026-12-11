@@ -19,7 +19,7 @@ function safeListen<T>(
   label: string,
 ): void {
   if (!registration) {
-    console.warn(`[HyPerNet] ${label} unavailable; listener skipped`);
+    console.warn(`[HyperNet] ${label} unavailable; listener skipped`);
     return;
   }
   registration.addListener(callback);
@@ -353,7 +353,7 @@ async function capture(item: chrome.downloads.DownloadItem): Promise<boolean> {
       return true;
     } catch (error) {
       await diag("BRIDGE", `id=${item.id} 发送失败：${String(error)}`);
-      console.warn("[HyPerNet] native host unavailable:", error);
+      console.warn("[HyperNet] native host unavailable:", error);
       await fallbackToBrowser(item, url, filename, String(error));
       return true;
     }

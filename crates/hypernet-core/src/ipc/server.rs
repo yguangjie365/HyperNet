@@ -1373,7 +1373,7 @@ mod tests {
             std::net::Ipv4Addr::new(169, 254, 1, 1),
         ] {
             assert!(
-                validate_tun_ip(ip, "HyPerNet").is_err(),
+                validate_tun_ip(ip, "HyperNet").is_err(),
                 "保留地址应被拒绝: {ip}"
             );
         }

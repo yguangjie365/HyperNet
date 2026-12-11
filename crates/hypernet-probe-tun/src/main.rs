@@ -144,7 +144,7 @@ fn cmd_create(dll_path: &Path, name: &str) -> Result<()> {
     let create: CreateAdapterFn = unsafe { std::mem::transmute(p) };
 
     let name_w = to_wide(OsStr::new(name));
-    let tunnel_type = to_wide(OsStr::new("HyPerNet"));
+    let tunnel_type = to_wide(OsStr::new("HyperNet"));
     let adapter =
         unsafe { create(name_w.as_ptr(), tunnel_type.as_ptr(), std::ptr::null()) };
     if adapter.is_null() {
@@ -716,7 +716,7 @@ fn main() -> Result<()> {
             .skip(2)
             .find(|a| !a.starts_with("--"))
             .map(String::as_str)
-            .unwrap_or("HyPerNet");
+            .unwrap_or("HyperNet");
         let commit = args.iter().any(|a| a == "--commit");
         return cmd_txn(name, commit);
     }
@@ -727,7 +727,7 @@ fn main() -> Result<()> {
             .skip(2)
             .find(|a| !a.starts_with("--"))
             .map(String::as_str)
-            .unwrap_or("HyPerNet");
+            .unwrap_or("HyperNet");
         let hold_ms = args
             .iter()
             .position(|a| a == "--hold")
@@ -753,7 +753,7 @@ fn main() -> Result<()> {
             .skip(2)
             .find(|a| !a.starts_with("--"))
             .map(String::as_str)
-            .unwrap_or("HyPerNet");
+            .unwrap_or("HyperNet");
         let hold_ms = args
             .iter()
             .position(|a| a == "--hold")
@@ -786,7 +786,7 @@ fn main() -> Result<()> {
     let dll = Path::new(&args[2]);
     match cmd {
         "probe" => cmd_probe(dll),
-        "create" => cmd_create(dll, args.get(3).map(|s| s.as_str()).unwrap_or("HyPerNet Probe")),
+        "create" => cmd_create(dll, args.get(3).map(|s| s.as_str()).unwrap_or("HyperNet Probe")),
         _ => {
             eprintln!("未知命令: {cmd}（可用: probe / create / txn / route）");
             std::process::exit(2);

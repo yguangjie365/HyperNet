@@ -291,10 +291,10 @@ pub fn same_user(pid: u32) -> bool {
     }
 }
 
-/// 安装期记录的安装用户 SID 文件（%ProgramData%\HyPerNet\install.sid）。
+/// 安装期记录的安装用户 SID 文件（%ProgramData%\HyperNet\install.sid）。
 fn install_sid_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData")
-        .map(|p| PathBuf::from(p).join("HyPerNet").join("install.sid"))
+        .map(|p| PathBuf::from(p).join("HyperNet").join("install.sid"))
 }
 
 /// 读取安装时记录的用户 SID（N-02）。

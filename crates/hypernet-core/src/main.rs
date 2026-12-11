@@ -1,4 +1,4 @@
-//! HyPerNet Core 入口。
+//! HyperNet Core 入口。
 //!
 //! 同一个二进制承担三种角色：
 //! - 无参数（由 SCM 拉起）→ Windows 服务

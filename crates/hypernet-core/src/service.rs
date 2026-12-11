@@ -22,7 +22,7 @@ use crate::state::CoreState;
 use crate::logging;
 
 pub const SERVICE_NAME: &str = "HyperNetCore";
-pub const SERVICE_DISPLAY_NAME: &str = "HyPerNet Core";
+pub const SERVICE_DISPLAY_NAME: &str = "HyperNet Core";
 
 define_windows_service!(ffi_service_main, service_main);
 

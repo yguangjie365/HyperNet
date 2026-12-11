@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "HyPerNet Native Messaging host：扩展 ↔ Core 协议转换薄层"
+description = "HyperNet Native Messaging host：扩展 ↔ Core 协议转换薄层"
 
 [[bin]]
 name = "hypernet-bridge"

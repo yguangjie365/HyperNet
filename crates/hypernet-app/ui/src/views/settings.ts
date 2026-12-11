@@ -60,7 +60,7 @@ export function createSettings(): View {
   const thDesc = h(
     'div',
     { class: 'desc-sm' },
-    '接管阈值在浏览器扩展选项页设置（默认 100 MiB）。小于阈值由浏览器原生下载；大于阈值由 HyPerNet 接管并多链路分块。',
+    '接管阈值在浏览器扩展选项页设置（默认 100 MiB）。小于阈值由浏览器原生下载；大于阈值由 HyperNet 接管并多链路分块。',
   )
 
   // 保存位置：真实显示最近一次接管任务的落盘目录（来自 download.list），
@@ -441,7 +441,7 @@ export function createSettings(): View {
         h(
           'div',
           { class: 'srow' },
-          h('div', null, h('div', { class: 'nm' }, 'HyPerNet Core'), h('div', { class: 'ds' }, 'SYSTEM · 自动启动')),
+          h('div', null, h('div', { class: 'nm' }, 'HyperNet Core'), h('div', { class: 'ds' }, 'SYSTEM · 自动启动')),
           h('div', { class: 'rt' }, coreTag),
         ),
         h(
@@ -566,7 +566,7 @@ export function createSettings(): View {
     entryTunnelSw.classList.toggle('on', tRunning)
     // 保存位置：从最近一次接管任务的真实落盘路径回填
     const latestDl = [...s.tasks]
-      .filter((t) => t.kind === 'download' && !!t.savePath && t.savePath !== 'HyPerNet 接管下载')
+      .filter((t) => t.kind === 'download' && !!t.savePath && t.savePath !== 'HyperNet 接管下载')
       .sort((a, b) => (a.kind === 'download' && b.kind === 'download' ? b.doneBytes - a.doneBytes : 0))[0]
     if (latestDl && latestDl.kind === 'download') {
       // datasource 已把 Core 的最终文件路径收敛为目录，这里直接展示，不再二次截断。

@@ -1,15 +1,15 @@
 ﻿<#
 .SYNOPSIS
-  注册 HyPerNet Native Messaging host 到 Chrome / Edge（HKCU，无需管理员）。
+  注册 HyperNet Native Messaging host 到 Chrome / Edge（HKCU，无需管理员）。
 
 .EXAMPLE
-  .\scripts\register-native-host.ps1 -BridgeExe "D:\MyProject\Rust\HyPerNet\target\debug\hypernet-bridge.exe" -ExtensionDir "D:\MyProject\Rust\HyPerNet\extension"
+  .\scripts\register-native-host.ps1 -BridgeExe "D:\MyProject\Rust\HyperNet\target\debug\hypernet-bridge.exe" -ExtensionDir "D:\MyProject\Rust\HyperNet\extension"
 
 .EXAMPLE
-  .\scripts\register-native-host.ps1 -SyncPath -BridgeExe "C:\Program Files\HyPerNet\hypernet-bridge.exe" -ExtensionDir "C:\Program Files\HyPerNet\extension"
+  .\scripts\register-native-host.ps1 -SyncPath -BridgeExe "C:\Program Files\HyperNet\hypernet-bridge.exe" -ExtensionDir "C:\Program Files\HyperNet\extension"
 
 .NOTES
-  - Manifest 写到 %LOCALAPPDATA%\HyPerNet\native-host\，注册表键写到 HKCU。
+  - Manifest 写到 %LOCALAPPDATA%\HyperNet\native-host\，注册表键写到 HKCU。
   - 未打包扩展的 ID 由加载目录绝对路径决定（UTF-16LE SHA256 前 16 字节映射 a-p）。
     脚本按 -ExtensionDir 推算，并从 Chrome/Edge 的 Secure Preferences 回读已安装 ID，
     无需用户手工在 chrome://extensions 抄 ID。
@@ -93,7 +93,7 @@ function Get-ExtensionIdFromPath {
 }
 
 # 三处来源：显式 -ExtensionId、-ExtensionDir 推算、浏览器配置里回读。
-function Get-HyPerNetExtensionIds {
+function Get-HyperNetExtensionIds {
     $ids = [System.Collections.Generic.List[string]]::new()
 
     if (-not [string]::IsNullOrWhiteSpace($ExtensionId) -and
@@ -140,9 +140,9 @@ function Get-HyPerNetExtensionIds {
                         $value = $prop.Value
                         $manifestName = [string]$value.manifest.name
                         $path = [string]$value.path
-                        if ($manifestName -like "*HyPerNet*" -or
-                            $path -like "*\HyPerNet\extension*" -or
-                            $path -like "*/HyPerNet/extension*") {
+                        if ($manifestName -like "*HyperNet*" -or
+                            $path -like "*\HyperNet\extension*" -or
+                            $path -like "*/HyperNet/extension*") {
                             $ids.Add($id)
                         }
                     }
@@ -155,7 +155,7 @@ function Get-HyPerNetExtensionIds {
 }
 
 # P3 卸载路径：删除 Chrome/Edge 的 host 子键与 manifest 文件。
-# 只删 HyPerNet 自己的项，不动用户其他 Native Messaging host。
+# 只删 HyperNet 自己的项，不动用户其他 Native Messaging host。
 if ($Unregister) {
     foreach ($root in $roots) {
         $hostKey = Join-Path $root "com.hypernet.bridge"
@@ -176,7 +176,7 @@ if ($Unregister) {
         $localAppData = Join-Path $env:USERPROFILE "AppData\Local"
     }
     if ($localAppData) {
-        $manifest = Join-Path $localAppData "HyPerNet\native-host\com.hypernet.bridge.json"
+        $manifest = Join-Path $localAppData "HyperNet\native-host\com.hypernet.bridge.json"
         if (Test-Path -LiteralPath $manifest) {
             Remove-Item -LiteralPath $manifest -Force
             Write-Output "REMOVED: $manifest"
@@ -208,9 +208,9 @@ if ([string]::IsNullOrWhiteSpace($localAppData)) {
     throw "无法确定 LOCALAPPDATA，请在普通用户会话中运行本脚本。"
 }
 
-$manifestDir = Join-Path $localAppData "HyPerNet\native-host"
+$manifestDir = Join-Path $localAppData "HyperNet\native-host"
 $manifestPath = Join-Path $manifestDir "com.hypernet.bridge.json"
-$discovered = @(Get-HyPerNetExtensionIds)
+$discovered = @(Get-HyperNetExtensionIds)
 
 # P3 安装/升级路径：更新 bridge path，并把当前扩展 ID 同步进 allowed_origins。
 # 旧 ID 保留，避免用户重新加载旧目录后又被拒绝；发现不到 ID 时保持原样。
@@ -262,7 +262,7 @@ New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
 
 $manifest = [ordered]@{
     name            = "com.hypernet.bridge"
-    description     = "HyPerNet Native Messaging Bridge"
+    description     = "HyperNet Native Messaging Bridge"
     path            = $newPath
     type            = "stdio"
     allowed_origins = $origins
@@ -276,4 +276,4 @@ Write-Output "MANIFEST: $manifestPath"
 Write-Output "BRIDGE:   $newPath"
 Write-Output "ORIGINS:  $($origins -join ', ')"
 Write-Output ""
-Write-Output "验证: 触发下载后查看 %LOCALAPPDATA%\HyPerNet\bridge.log 是否出现 recv type=takeOver。"
+Write-Output "验证: 触发下载后查看 %LOCALAPPDATA%\HyperNet\bridge.log 是否出现 recv type=takeOver。"

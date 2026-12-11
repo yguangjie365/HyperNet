@@ -1,6 +1,6 @@
 ﻿#requires -RunAsAdministrator
 # 安装前清理：停掉测试期提权的 console Core、停/卸旧服务，避免安装包 [Run] --install 冲突。
-# 在管理员终端运行本脚本，然后再运行 HyPerNet-*-setup.exe。
+# 在管理员终端运行本脚本，然后再运行 HyperNet-*-setup.exe。
 
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
@@ -28,7 +28,7 @@ if ($svc) {
 Write-Host "=== 验证 /1 路由与适配器残留 ===" -ForegroundColor Cyan
 $route = route print -4 | Select-String '128\.0\.0\.0\s+128\.0\.0\.0'
 if ($route) { Write-Host "  警告：仍有 /1 路由残留（Core 强杀会由作业对象清理，若持续存在请手动检查）" -ForegroundColor Yellow } else { Write-Host "  无 /1 残留" }
-$nic = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyPerNet*' }
-if ($nic) { Write-Host "  警告：仍有 HyPerNet 适配器残留" -ForegroundColor Yellow } else { Write-Host "  无适配器残留" }
+$nic = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'HyperNet*' }
+if ($nic) { Write-Host "  警告：仍有 HyperNet 适配器残留" -ForegroundColor Yellow } else { Write-Host "  无适配器残留" }
 
 Write-Host "`n清理完成，可以运行安装包了。" -ForegroundColor Green

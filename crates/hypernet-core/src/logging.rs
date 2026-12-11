@@ -70,12 +70,12 @@ pub fn log_dir(for_service: bool) -> PathBuf {
         let base = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
-        base.join("HyPerNet").join("logs")
+        base.join("HyperNet").join("logs")
     } else {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        base.join("HyPerNet").join("logs")
+        base.join("HyperNet").join("logs")
     }
 }
 

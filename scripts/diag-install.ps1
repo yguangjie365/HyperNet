@@ -8,7 +8,7 @@
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
-$exe = 'C:\Program Files\HyPerNet\hypernet-core.exe'
+$exe = 'C:\Program Files\HyperNet\hypernet-core.exe'
 if (-not (Test-Path -LiteralPath $exe)) { Write-Host "找不到 $exe" -ForegroundColor Red; exit 2 }
 
 function Say($m) { Write-Host "`n===== $m =====" -ForegroundColor Cyan }

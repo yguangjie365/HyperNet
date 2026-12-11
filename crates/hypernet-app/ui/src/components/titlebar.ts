@@ -55,7 +55,7 @@ export function createTitlebar(): HTMLElement {
       'div',
       { class: 'brand', 'data-tauri-drag-region': '' },
       h('div', { class: 'brand-mark' }),
-      h('div', { class: 'brand-name' }, 'HyPerNet'),
+      h('div', { class: 'brand-name' }, 'HyperNet'),
     ),
     h(
       'div',
