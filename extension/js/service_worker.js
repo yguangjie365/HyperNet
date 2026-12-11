@@ -188,6 +188,59 @@ function sendToBridge(message) {
     });
 }
 /**
+ * M-03：接管受理后的终态监控。
+ *
+ * Bridge 对 queryStatus 已按 Core state 映射 completed/failed；这里用
+ * chrome.alarms 周期查询（MV3 SW 空闲会被回收，setInterval 不可靠）。
+ * 终态清 activeTask 并停表；失败时回退浏览器原生下载，兑现"文件不丢"。
+ */
+const TASK_WATCH_ALARM = "hypernet-task-watch";
+// Chrome 对 alarms 周期有最小节流（未打包扩展约 30s），取 0.5 分钟以确保可靠注册。
+// 接管后失败的回退不需要秒级响应——30s 内回退浏览器远好于文件静默丢失。
+const TASK_WATCH_INTERVAL_MIN = 0.5;
+async function armTaskWatch() {
+    await chrome.alarms.create(TASK_WATCH_ALARM, {
+        delayInMinutes: TASK_WATCH_INTERVAL_MIN,
+        periodInMinutes: TASK_WATCH_INTERVAL_MIN,
+    });
+}
+async function disarmTaskWatch() {
+    await chrome.alarms.clear(TASK_WATCH_ALARM);
+}
+async function watchTick() {
+    const values = await chrome.storage.local.get(["activeTask"]);
+    const task = values["activeTask"];
+    if (!task || !task.taskId) {
+        await disarmTaskWatch();
+        return;
+    }
+    try {
+        const reply = await sendToBridge({ type: Msg.QueryStatus, taskId: task.taskId });
+        if (reply.type === Msg.Completed) {
+            await chrome.storage.local.remove(["activeTask"]);
+            await disarmTaskWatch();
+            await diag("WATCH", `task=${task.taskId} 完成`);
+        }
+        else if (reply.type === Msg.Failed) {
+            // 受理后失败：浏览器副本已取消，必须回退原生下载，否则文件丢失。
+            await diag("WATCH", `task=${task.taskId} 失败，回退浏览器：${reply.reason ?? "?"}`);
+            await chrome.storage.local.remove(["activeTask"]);
+            await disarmTaskWatch();
+            const stub = { id: -1, url: task.url, finalUrl: task.url, filename: task.filename };
+            await fallbackToBrowser(stub, task.url, task.filename, String(reply.reason ?? "任务失败"));
+        }
+        // progress：保持 activeTask 与 alarm，下一 tick 继续。
+    }
+    catch (error) {
+        // Bridge 暂不可用不视为失败（可能 Core 重启中）；保留任务下轮再查。
+        await diag("WATCH", `task=${task.taskId} 查询暂不可用：${String(error)}`);
+    }
+}
+safeListen(chrome.alarms.onAlarm, (alarm) => {
+    if (alarm.name === TASK_WATCH_ALARM)
+        void watchTick();
+}, "alarms.onAlarm");
+/**
  * 接管全流程。返回 true 表示浏览器副本已被取消且 Core 已受理；
  * 返回 false 表示放行浏览器原生下载（调用方据此调用 suggest()）。
  */
@@ -282,6 +335,11 @@ async function capture(item) {
                     },
                 });
                 await diag("BRIDGE", `id=${item.id} 接管成功 task=${reply["taskId"]}`);
+                // M-03：受理后必须持续监控 Core 任务至终态。浏览器原生副本已取消，
+                // 若受理后 Core 失败且不回退，文件会静默丢失。用 alarms 周期性查询
+                // （SW 可能被回收，setInterval 不可靠）；每次查询 Bridge 会按 state
+                // 映射 progress/completed/failed（见 bridge downstream）。
+                await armTaskWatch();
                 return true;
             }
             const reason = String(reply["reason"] ?? "未知原因");

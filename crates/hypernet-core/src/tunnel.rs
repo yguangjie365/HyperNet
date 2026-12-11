@@ -536,6 +536,35 @@ impl TunnelManager {
         Ok(self.proxy_status())
     }
 
+    /// 数据面运行中在线更换出口子集（M-01）。
+    ///
+    /// 用户在设置页拨动链路开关时，`set_link_indices` 会重调 `TUNNEL_START`。
+    /// 旧实现里 `start()` 对 `Phase::Running` 无条件拒绝，导致 TUN 模式下
+    /// 链路勾选静默失效——"禁用 LAN"后下载仍绑 LAN。这里提供幂等的在线
+    /// 重建路径：只重建内置代理池（ensure_proxy 会自动停旧池/启新池），
+    /// 不触碰 tun2socks 子进程与系统路由，因此无需管理员、不会断网。
+    /// watcher 每次按 port 快照 + CONNECT 探测，会自动跟随新池。
+    ///
+    /// 仅在 `Phase::Running` 可用；出口集合未变时 `ensure_proxy` 幂等返回。
+    pub fn update_egress(&self, if_indices: &[u32], port: u16) -> Result<TunnelStatus> {
+        {
+            let g = self.inner.state.lock().unwrap();
+            if g.phase != Phase::Running {
+                bail!("数据面未运行，无法在线更换出口（请先启动数据面）");
+            }
+            if let Some(p) = &g.proxy {
+                if p.port != port {
+                    bail!(
+                        "请求的代理端口 {port} 与运行中端口 {} 冲突，拒绝在线更换出口",
+                        p.port
+                    );
+                }
+            }
+        }
+        self.ensure_proxy(if_indices, port, false)?;
+        Ok(self.status())
+    }
+
     /// 停止内置代理（仅代理独立模式；数据面运行中需先停数据面）。
     pub fn stop_proxy(&self) -> Result<ProxyStatus> {
         {

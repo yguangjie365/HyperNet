@@ -139,25 +139,61 @@ fn downstream(msg_type: &str, result: &Value) -> Value {
             "type": native_messages::ACCEPTED,
             "taskId": field("task_id"),
         }),
-        native_messages::QUERY_STATUS => serde_json::json!({
-            "type": native_messages::PROGRESS,
-            "taskId": field("task_id"),
-            "downloaded": field("downloaded"),
-            "total": field("total"),
-            "speed": field("speed_bps"),
-        }),
+        native_messages::QUERY_STATUS => {
+            // M-03：按 Core 任务的真实 state 映射终态。原实现恒回 progress，
+            // 扩展拿不到完成/失败，activeTask 永不清除，受理后失败不会回退浏览器。
+            // Core 的 state 是 lowercase 字符串（pending/running/completed/
+            // canceled/failed）。
+            let state = result.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            match state {
+                "completed" => serde_json::json!({
+                    "type": native_messages::COMPLETED,
+                    "taskId": field("task_id"),
+                    "path": field("path"),
+                }),
+                "failed" => serde_json::json!({
+                    "type": native_messages::FAILED,
+                    "taskId": field("task_id"),
+                    "reason": field("error"),
+                }),
+                // canceled 复用 failed + code，避免扩展误当"已完成"；
+                // 扩展侧没有 canceled 消息类型，additive 演进留待后续。
+                "canceled" => serde_json::json!({
+                    "type": native_messages::FAILED,
+                    "taskId": field("task_id"),
+                    "code": "canceled",
+                    "reason": "任务已取消",
+                }),
+                _ => serde_json::json!({
+                    "type": native_messages::PROGRESS,
+                    "taskId": field("task_id"),
+                    "downloaded": field("downloaded"),
+                    "total": field("total"),
+                    "speed": field("speed_bps"),
+                }),
+            }
+        }
         native_messages::CANCEL => serde_json::json!({
-            "type": native_messages::COMPLETED,
+            "type": native_messages::FAILED,
             "taskId": field("task_id"),
-            "path": field("path"),
+            "code": "canceled",
+            "reason": "任务已取消",
         }),
         _ => rejection(native_messages::REJECTED, "unsupported_type", msg_type),
     }
 }
 
-/// 当前用户的下载目录。浏览器拉起的 Bridge 继承其环境，USERPROFILE
-/// 理论上存在，但按踩坑 #2 纪律保留兜底候选。
+/// M-04：当前用户的下载目录。必须与 Core 侧 impersonation 后
+/// `SHGetKnownFolderPath(FOLDERID_Downloads)` 的结果**同源**——用户把"下载"
+/// 已知文件夹重定位到 D:\ 或 OneDrive 时，硬编码 `%USERPROFILE%\Downloads`
+/// 会被 Core 的 `ensure_under` 全量拒绝，导致该类用户每次接管都失败。
+/// Bridge 运行在浏览器用户身份下，直接问 Shell 即可（无提权、无 impersonation）。
 fn downloads_dir() -> Option<String> {
+    #[cfg(windows)]
+    if let Some(p) = known_folder_downloads() {
+        return Some(p);
+    }
+    // 非 Windows / API 失败时退回环境变量（保持踩坑 #2 的兜底纪律）。
     let candidates = [
         std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Downloads")),
         std::env::var_os("LOCALAPPDATA").and_then(|a| {
@@ -174,6 +210,50 @@ fn downloads_dir() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn known_folder_downloads() -> Option<String> {
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    const FOLDERID_DOWNLOADS: Guid = Guid {
+        data1: 0x374D_E290,
+        data2: 0x123F,
+        data3: 0x4565,
+        data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+    };
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(rfid: *const Guid, flags: u32, token: isize, path: *mut *mut u16)
+            -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(p: *mut std::ffi::c_void);
+    }
+    let mut p: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, 0, &mut p) };
+    if hr != 0 || p.is_null() {
+        return None;
+    }
+    // 解析 UTF-16 直到 NUL。
+    let mut units: Vec<u16> = Vec::new();
+    let mut i = 0usize;
+    unsafe {
+        while *p.add(i) != 0 {
+            units.push(*p.add(i));
+            i += 1;
+        }
+    }
+    unsafe {
+        CoTaskMemFree(p as *mut std::ffi::c_void);
+    }
+    String::from_utf16(&units).ok().filter(|s| !s.trim().is_empty())
 }
 
 /// 将 URL 中的百分号编码还原为可读字符。
@@ -531,7 +611,9 @@ mod tests {
     }
 
     #[test]
-    fn route_maps_cancel_to_completed() {
+    fn route_maps_cancel_to_failed_canceled() {
+        // M-03：cancel 原映射为 completed（协议地雷——扩展会误当"文件已完成"）。
+        // 现统一映射为 failed + code=canceled，与 queryStatus 的 canceled 分支一致。
         let mut client = MockCoreClient::ok(serde_json::json!({
             "task_id": "t-1",
             "path": "C:\\Downloads\\file.zip",
@@ -541,8 +623,45 @@ mod tests {
             &serde_json::json!({"type": "cancel", "taskId": "t-1"}),
         );
         assert_eq!(client.last_method.as_deref(), Some("download.cancel"));
-        assert_eq!(reply["type"], "completed");
-        assert_eq!(reply["path"], "C:\\Downloads\\file.zip");
+        assert_eq!(reply["type"], "failed");
+        assert_eq!(reply["code"], "canceled");
+        assert_ne!(reply["type"], "completed", "取消不得冒充完成");
+    }
+
+    #[test]
+    fn route_maps_query_status_terminal_states() {
+        // M-03：queryStatus 必须按 Core state 映射终态，否则扩展的
+        // completed/failed 分支永不可达，受理后失败不回退浏览器。
+        let cases = [
+            ("completed", "completed"),
+            ("failed", "failed"),
+            ("canceled", "failed"),
+        ];
+        for (state, expected_type) in cases {
+            let mut client = MockCoreClient::ok(serde_json::json!({
+                "task_id": "t-1",
+                "state": state,
+                "downloaded": 50,
+                "total": 100,
+                "speed_bps": 2048,
+                "error": "disk full",
+                "path": "C:\\Downloads\\file.zip",
+            }));
+            let reply = route(
+                &mut client,
+                &serde_json::json!({"type": "queryStatus", "taskId": "t-1"}),
+            );
+            assert_eq!(reply["type"], expected_type, "state={state}");
+        }
+        // running/pending 仍回 progress。
+        let mut client = MockCoreClient::ok(serde_json::json!({
+            "task_id": "t-1", "state": "running", "downloaded": 50, "total": 100, "speed_bps": 2048,
+        }));
+        let reply = route(
+            &mut client,
+            &serde_json::json!({"type": "queryStatus", "taskId": "t-1"}),
+        );
+        assert_eq!(reply["type"], "progress");
     }
 
     #[test]

@@ -11,7 +11,11 @@ import type { View } from './types'
 const IC_ALERT =
   '<circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="13"/><line x1="12" y1="16" x2="12.01" y2="16"/>'
 
-function weightSeg(current: number, onChange: (w: number) => void): HTMLElement {
+function weightSeg(current: number): HTMLElement {
+  // M-10：手动权重此前只写 localStorage、无任何 RPC 下发 Core，属假操作。
+  // 在接线 engine.egress.set_weights 之前禁用控件并明确标注"自动权重"，
+  // 避免用户以为调权生效。Core 当前用容量探测的自动 SWRR 权重调度。
+  const wrap = h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } })
   const seg = h('div', { class: 'seg' })
   for (const w of [1, 2, 3]) {
     seg.append(
@@ -20,16 +24,16 @@ function weightSeg(current: number, onChange: (w: number) => void): HTMLElement 
         {
           class: w === current ? 'on' : '',
           'aria-pressed': w === current ? 'true' : 'false',
-          onclick: (e: Event) => {
-            e.stopPropagation()
-            onChange(w)
-          },
+          disabled: 'disabled',
+          title: '权重当前由 Core 按链路容量自动调度；手动权重尚未接入，暂不可用。',
+          style: { opacity: '0.5', cursor: 'not-allowed' },
         },
         `${w}×`,
       ),
     )
   }
-  return seg
+  wrap.append(seg, h('span', { class: 'ds', title: 'Core 按实时容量自动分配SWRR权重' }, '自动'))
+  return wrap
 }
 
 
@@ -532,7 +536,7 @@ export function createSettings(): View {
           h(
             'div',
             { class: 'rt' },
-            weightSeg(l.weight, (w: number) => app.source.setLinkWeight(l.id as LinkId, w)),
+            weightSeg(l.weight),
             switchEl(l.enabled, (on: boolean) => app.source.setLinkEnabled(l.id as LinkId, on)),
           ),
         ),

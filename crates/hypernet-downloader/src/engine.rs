@@ -135,6 +135,18 @@ pub struct DownloadTask {
     /// status() 读取聚合值作为聚合加速证据。
     progress: Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
     chunks_total: Arc<std::sync::Mutex<usize>>,
+    /// M-09：速率滑动窗口采样点（上次采样时刻、上次字节、缓存瞬时速率）。
+    /// status() 每次调用做两点差分，间隔 ≥500ms 才刷新，避免高频调用打乱窗口。
+    speed_sample: Arc<std::sync::Mutex<(Instant, u64, u64)>>,
+}
+
+/// M-09：滑动窗口瞬时速率。停滞后字节不增 → 速率归零，不再用
+/// downloaded/elapsed 的生命周期均值冒充"当前速率"。
+fn window_speed_bps(prev_bytes: u64, cur_bytes: u64, dt_secs: f64) -> u64 {
+    if dt_secs <= 0.0 || cur_bytes <= prev_bytes {
+        return 0;
+    }
+    ((cur_bytes - prev_bytes) as f64 / dt_secs) as u64
 }
 
 impl DownloadTask {
@@ -144,11 +156,19 @@ impl DownloadTask {
         let path = self.path.lock().expect("path lock").clone();
         let error = self.error.lock().expect("error lock").clone();
         let downloaded = self.downloaded.load(Ordering::Acquire);
-        let elapsed = self.started.elapsed().as_secs_f64();
-        let speed = if elapsed > 0.0 {
-            (downloaded as f64 / elapsed) as u64
-        } else {
-            0
+        // M-09：滑动窗口瞬时速率。距上次采样 ≥500ms 才刷新窗口并返回新速率，
+        // 否则返回缓存值——避免 download.list / UI 高频查询把窗口缩成噪声。
+        let speed = {
+            let mut sample = self.speed_sample.lock().expect("speed sample lock");
+            let (last_t, last_bytes, cached) = *sample;
+            let dt = last_t.elapsed().as_secs_f64();
+            if dt >= 0.5 {
+                let inst = window_speed_bps(last_bytes, downloaded, dt);
+                *sample = (Instant::now(), downloaded, inst);
+                inst
+            } else {
+                cached
+            }
         };
         // 按出口聚合已交付字节：进度表键为出口 IP（空串=默认路由），
         // 值为各块字节向量。求和即该出口的累计贡献。
@@ -201,6 +221,24 @@ const MAX_TRACKED_TASKS: usize = 100;
 /// 幂等表上限（N-23）：按启动时间淘汰最旧项。
 const MAX_IDEMPOTENCY_ENTRIES: usize = 200;
 
+/// M-08：在"目标路径→任务"表中查找仍活跃（非终态）的任务。
+/// 抽成纯函数便于无时序依赖地单测同名并发语义。
+fn active_task_for_target(
+    by_target: &std::collections::HashMap<String, Arc<DownloadTask>>,
+    key: &str,
+) -> Option<Arc<DownloadTask>> {
+    by_target.get(key).and_then(|t| {
+        if matches!(
+            t.status().state,
+            TaskState::Completed | TaskState::Failed | TaskState::Canceled
+        ) {
+            None
+        } else {
+            Some(Arc::clone(t))
+        }
+    })
+}
+
 /// 任务管理器：Core 持有其 Arc，通过 RPC 创建/查询/取消任务。
 #[derive(Debug, Default)]
 pub struct DownloadManager {
@@ -208,6 +246,11 @@ pub struct DownloadManager {
     /// P2-08：客户端请求 ID → 已创建任务。同一 ID 的重复 submit 直接复用，
     /// 防止扩展侧 onCreated/onChanged 重入导致同一文件被两个任务并发落盘。
     by_request: std::sync::Mutex<std::collections::HashMap<String, Arc<DownloadTask>>>,
+    /// M-08：目标路径（目录 + 安全文件名）→ 活跃任务。同名文件的两个不同
+    /// request_id（如 SW 重启后生成新 ID）不得并发写同一 `.part`/`.meta`，
+    /// 否则字节交错损坏。终态任务由后台线程从表中移除。
+    by_target:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<DownloadTask>>>>,
     next_id: AtomicU64,
 }
 
@@ -237,6 +280,20 @@ impl DownloadManager {
                 .get(key)
                 .cloned()
             {
+                return Ok(existing);
+            }
+        }
+        // M-08：同名文件（同一目录 + 同一安全文件名）不得并发下载——即使
+        // request_id 不同（SW 重启后丢失内存态会生成新 ID）。复用现有活跃
+        // 任务，避免两个任务的多组 curl 交替写同一 .part/.meta 造成损坏。
+        let target_key = format!(
+            "{}|{}",
+            request.target_dir.to_string_lossy(),
+            sanitize_filename(&request.filename)
+        );
+        {
+            let by_target = self.by_target.lock().expect("by_target lock");
+            if let Some(existing) = active_task_for_target(&by_target, &target_key) {
                 return Ok(existing);
             }
         }
@@ -272,7 +329,17 @@ impl DownloadManager {
             egress: Arc::clone(&egress),
             progress: Arc::clone(&progress),
             chunks_total: Arc::clone(&chunks_total),
+            speed_sample: Arc::new(std::sync::Mutex::new((Instant::now(), 0, 0))),
         });
+
+        // M-08：登记"目标路径 → 任务"，供同名并发检测复用。
+        // 传 Arc 克隆进后台线程，终态时按 key 移除（仅当仍指向自己）。
+        let by_target_for_thread = Arc::clone(&self.by_target);
+        let target_key_for_thread = target_key.clone();
+        self.by_target
+            .lock()
+            .expect("by_target lock")
+            .insert(target_key, Arc::clone(&task));
 
         // 后台线程执行真实下载；状态通过 Arc 共享给查询方。
         let task_for_thread = Arc::clone(&task);
@@ -311,6 +378,18 @@ impl DownloadManager {
                     *state.lock().expect("state lock") = final_state;
                 }
             }
+            // M-08：任务进入终态，释放"目标路径"占用。仅当表中仍指向本任务
+            // 时移除，避免误删已覆盖该 key 的新任务。
+            {
+                let mut by_target = by_target_for_thread.lock().expect("by_target lock");
+                if by_target
+                    .get(&target_key_for_thread)
+                    .map(|t| Arc::ptr_eq(t, &task_for_thread))
+                    .unwrap_or(false)
+                {
+                    by_target.remove(&target_key_for_thread);
+                }
+            }
         });
 
         // 后台线程自行运行至结束；查询方通过 Arc 共享状态读取进度。
@@ -319,7 +398,7 @@ impl DownloadManager {
         // N-23：任务表有上限，只淘汰终态任务，进行中的永远保留。
         {
             let mut tasks = self.tasks.lock().expect("tasks lock");
-            tasks.push(Arc::clone(&task_for_thread));
+            tasks.push(Arc::clone(&task));
             if tasks.len() > MAX_TRACKED_TASKS {
                 let mut excess = tasks.len() - MAX_TRACKED_TASKS;
                 tasks.retain(|t| {
@@ -747,8 +826,14 @@ fn run_download(
         // 真正的互斥仍在调用点的 progress 锁上完成（monitor 与完成共用同一把锁）。
         {
             let mut m = progress.lock().expect("progress lock");
-            finalize_single_stream_progress(&mut m, &used_bind.flatten().unwrap_or_default(), written);
+            finalize_single_stream_progress(&mut m, used_bind.as_ref().and_then(|x| x.as_deref()).unwrap_or_default(), written);
         }
+        // M-02：单流可能经 candidates 的 None 兜底直连完成，或绑定了与初始
+        // egress 不同的出口。把实际使用的出口回写到 egress_out，避免 UI
+        // 把直连字节错误归属到最初勾选的链路（导致"未归属"被均摊进加速统计）。
+        // 直连兜底 → used_bind=None → 空列表，UI 的 direct 判定据此标记为
+        // "直连未加速"，不计入今日加速/峰值。
+        *egress_out.lock().expect("egress lock") = used_bind.flatten().into_iter().collect();
         downloaded.store(total, Ordering::Release);
     }
 
@@ -1497,33 +1582,34 @@ mod tests {
     fn p2_08_request_id_is_idempotent() {
         let dir = std::env::temp_dir();
         let mgr = DownloadManager::new();
-        let req = || DownloadRequest {
+        let req = |name: &str| DownloadRequest {
             url: "http://127.0.0.1:1/x".into(),
-            filename: "x.bin".into(),
+            filename: name.into(),
             target_dir: dir.clone(),
             total_bytes: Some(100),
             ..Default::default()
         };
         let first = mgr
-            .start_with_id(req(), "curl.exe".into(), Some("rq-1"))
+            .start_with_id(req("p2-08-a.bin"), "curl.exe".into(), Some("rq-1"))
             .expect("first");
         let dup = mgr
-            .start_with_id(req(), "curl.exe".into(), Some("rq-1"))
+            .start_with_id(req("p2-08-a.bin"), "curl.exe".into(), Some("rq-1"))
             .expect("duplicate");
+        // 不同文件名 = 不同下载目标，必须新建任务（M-08 的目标冲突只针对同名）。
         let other = mgr
-            .start_with_id(req(), "curl.exe".into(), Some("rq-2"))
+            .start_with_id(req("p2-08-b.bin"), "curl.exe".into(), Some("rq-2"))
             .expect("other");
         assert_eq!(first.id(), dup.id(), "同一 request_id 必须返回同一任务");
-        assert_ne!(first.id(), other.id(), "不同 request_id 必须新建任务");
+        assert_ne!(first.id(), other.id(), "不同目标必须新建任务");
         assert_eq!(
             mgr.get_by_request(Some("rq-1")).map(|t| t.id().to_string()),
             Some(first.id().to_string())
         );
         assert!(mgr.get_by_request(Some("missing")).is_none());
         assert!(mgr.get_by_request(None).is_none());
-        // 空 ID 不参与幂等，两次调用应得到不同任务。
-        let a = mgr.start_with_id(req(), "curl.exe".into(), Some("  ")).expect("blank a");
-        let b = mgr.start_with_id(req(), "curl.exe".into(), Some("  ")).expect("blank b");
+        // 空 ID 不参与幂等，不同目标两次调用应得到不同任务。
+        let a = mgr.start_with_id(req("p2-08-c.bin"), "curl.exe".into(), Some("  ")).expect("blank a");
+        let b = mgr.start_with_id(req("p2-08-d.bin"), "curl.exe".into(), Some("  ")).expect("blank b");
         assert_ne!(a.id(), b.id());
     }
 
@@ -1548,6 +1634,53 @@ mod tests {
         // 立即查询不应 panic；状态为 Pending 或 Running 或已失败均可。
         let status = task.status();
         assert!(status.total.is_some());
+    }
+
+    #[test]
+    fn m09_window_speed_is_instant_not_lifetime_average() {
+        // M-09：窗口速率按字节差算——停滞时归零，而非生命周期均值缓慢衰减。
+        assert_eq!(window_speed_bps(0, 1_000_000, 1.0), 1_000_000);
+        // 停滞：字节未增 → 0（生命周期均值此时仍为正，正是被修的缺陷）。
+        assert_eq!(window_speed_bps(1_000_000, 1_000_000, 1.0), 0);
+        // 回退（文件被截断重试）不得产生负速率。
+        assert_eq!(window_speed_bps(1_000_000, 500_000, 1.0), 0);
+        assert_eq!(window_speed_bps(100, 200, 0.0), 0, "零时间窗不产生除零");
+    }
+
+    #[test]
+    fn m08_active_task_for_target_filters_terminal() {
+        // M-08：纯函数语义——同名目标的活跃任务被复用，终态任务不算占用。
+        // 用纯函数直接构造状态，避免真实下载线程的时序不确定性。
+        use std::collections::HashMap;
+        let mk = |state: TaskState| {
+            Arc::new(DownloadTask {
+                id: "dl-x".into(),
+                state: Arc::new(std::sync::Mutex::new(state)),
+                downloaded: Arc::new(AtomicU64::new(0)),
+                total: Arc::new(std::sync::Mutex::new(None)),
+                path: Arc::new(std::sync::Mutex::new(None)),
+                error: Arc::new(std::sync::Mutex::new(None)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                started: std::time::Instant::now(),
+                filename: "same.bin".into(),
+                url: "http://example/x".into(),
+                egress: Arc::new(std::sync::Mutex::new(Vec::new())),
+                progress: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                chunks_total: Arc::new(std::sync::Mutex::new(0)),
+                speed_sample: Arc::new(std::sync::Mutex::new((std::time::Instant::now(), 0, 0))),
+            })
+        };
+        let mut map: HashMap<String, Arc<DownloadTask>> = HashMap::new();
+        let pending = mk(TaskState::Pending);
+        map.insert("dir|same.bin".into(), Arc::clone(&pending));
+        assert!(Arc::ptr_eq(
+            &active_task_for_target(&map, "dir|same.bin").expect("活跃任务应被复用"),
+            &pending
+        ));
+        assert!(active_task_for_target(&map, "dir|other.bin").is_none());
+        // 终态任务不占用目标，同名新任务可以创建。
+        map.insert("dir|same.bin".into(), mk(TaskState::Completed));
+        assert!(active_task_for_target(&map, "dir|same.bin").is_none());
     }
 
     #[test]

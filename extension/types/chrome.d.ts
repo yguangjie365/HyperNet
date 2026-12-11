@@ -94,6 +94,20 @@ declare namespace chrome {
     const onChanged: { addListener(callback: () => void): void };
   }
 
+  /** M-03：接管受理后的终态监控依赖 alarms 周期唤醒（SW 空闲会被回收）。 */
+  namespace alarms {
+    interface Alarm {
+      name: string;
+      scheduledTime: number;
+    }
+    function create(
+      name: string,
+      info: { delayInMinutes?: number; periodInMinutes?: number; when?: number },
+    ): Promise<void>;
+    function clear(name: string): Promise<boolean>;
+    const onAlarm: { addListener(callback: (alarm: Alarm) => void): void };
+  }
+
   namespace permissions {
     interface Permissions {
       origins?: string[];

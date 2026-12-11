@@ -41,7 +41,13 @@ pub fn check_url(url: &str) -> Result<(), String> {
 /// 主机名黑名单：localhost、环回、链路本地、私有、保留、文档地址。
 /// IPv6 字面量用方括号包裹；`::1` 与 IPv4-mapped 均拦截。
 pub fn is_blocked_host(host: &str) -> bool {
-    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    // M-06：去掉尾点（FQDN 绝对形式 "localhost." / "127.0.0.1." 与无尾点等价），
+    // 否则 "localhost." 既不 == "localhost" 也不 ends_with(".localhost") 而放行。
+    let h = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
@@ -59,11 +65,78 @@ pub fn is_blocked_host(host: &str) -> bool {
             || is_reserved_v4(ip);
     }
     // 数字型 host 尝试十进制整数写法（2130706433 = 127.0.0.1）。
+    // M-06：补齐与点分四段分支一致的判定集合——原实现漏判
+    // is_unspecified（0 → 0.0.0.0 放行）、is_multicast、is_documentation。
     if let Ok(n) = h.parse::<u32>() {
-        let ip = Ipv4Addr::from(n);
-        return ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_reserved_v4(ip);
+        return is_blocked_ipv4(Ipv4Addr::from(n));
+    }
+    // M-06：短格式 / 八进制 IPv4 字面量（127.1、0177.0.0.1、2130706433 的
+    // 八进制 017700000001）。glibc/Windows inet_aton 会把它们解析为环回，
+    // 但 Rust `Ipv4Addr::from_str` 不接受，上面的分支都会漏过。这里显式
+    // 复刻 inet_aton 的宽松解析，解析成功即按 IP 黑名单判定。
+    if let Some(ip) = parse_inet_aton(&h) {
+        return is_blocked_ipv4(ip);
     }
     false
+}
+
+/// M-06：复刻 inet_aton 对数值型 IPv4 的宽松解析。
+/// 支持 a / a.b / a.b.c / a.b.c.d 四段，每段可为十进制、0 前缀八进制、
+/// 0x 前缀十六进制；仅当 host 看起来是纯数字字面量时才调用，避免误伤域名。
+fn parse_inet_aton(h: &str) -> Option<Ipv4Addr> {
+    // 只处理由数字、点、x/X 与十六进制 a-f 组成的串；含字母的一般域名直接放弃。
+    if h.is_empty()
+        || !h
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == 'x' || c == 'X' || ('a'..='f').contains(&c))
+    {
+        return None;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = [0u64; 4];
+    for (i, part) in parts.iter().enumerate() {
+        let n = if let Some(rest) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            u64::from_str_radix(rest, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            part.parse::<u64>().ok()?
+        };
+        nums[i] = n;
+    }
+    // inet_aton 语义：段数 < 4 时，最后一段横向填满剩余字节。
+    // 例如 a.b.c → a.b.(c 高 8 位).(c 低 8 位)；a → 32 位整数。
+    let last = parts.len() - 1;
+    for (i, n) in nums[..last].iter().enumerate() {
+        if *n > 255 {
+            return None;
+        }
+        let _ = i;
+    }
+    let tail_max: u64 = 1u64 << (8 * (4 - last));
+    if nums[last] >= tail_max {
+        return None;
+    }
+    let mut value = nums[last];
+    for i in 0..last {
+        value |= nums[i] << (8 * (3 - i));
+    }
+    Some(Ipv4Addr::from(value as u32))
+}
+
+/// IPv4 字面量的统一黑名单判定，点分四段与 inet_aton 分支共用。
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_private()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || is_reserved_v4(ip)
 }
 
 /// 稳定版保留地址判定：240.0.0.0/4 与 255.255.255.255。
@@ -222,6 +295,24 @@ mod tests {
     fn url_rejects_nonstandard_port() {
         assert!(check_url("https://example.com:8443/a").is_err());
         assert!(check_url("http://example.com:8080/a").is_err());
+    }
+
+    #[test]
+    fn url_rejects_numeric_and_short_ipv4_literals() {
+        // M-06：词法 SSRF 缺口——数值/短格式/八进制/十六进制 IPv4 与尾点 FQDN。
+        for u in [
+            "http://0/a",                    // is_unspecified：原 u32 分支漏判
+            "http://127.1/a",                // 短格式 inet_aton → 127.0.0.1
+            "http://0177.0.0.1/a",           // 八进制 → 127.0.0.1
+            "http://0x7f.0.0.1/a",           // 十六进制 → 127.0.0.1
+            "http://2130706433/a",           // 十进制整数（原已覆盖，回归保护）
+            "http://localhost./a",           // 尾点 FQDN
+            "http://224.0.0.1/a",            // multicast：原 u32 分支漏判（点分四段已覆盖）
+        ] {
+            assert!(check_url(u).is_err(), "应拒绝 {u}");
+        }
+        // 回归：正常公网域名不受影响。
+        assert!(check_url("https://example.com/a").is_ok());
     }
 
     #[test]

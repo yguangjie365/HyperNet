@@ -325,21 +325,28 @@ fn parse_probe_headers(raw: &str, from_range: bool) -> (Option<u64>, bool, Optio
     let mut etag = None;
     let mut last_modified = None;
     for line in last_block.lines() {
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-range:") {
-            if let Some(total) = v.trim().rsplit('/').next() {
-                if total != "*" {
-                    content_range_total = total.trim().parse::<u64>().ok();
+        // M-07：头名大小写不敏感，但**值必须取自原始行**。ETag 是不透明
+        // 字节串，强比较逐字节相等（RFC 9110 §8.8.3.2）；把整行 lowercase
+        // 会把大写 ETag 改写，导致 If-Range 对大小写敏感服务器（IIS 等）
+        // 永远失配、跨会话续传全量重下。Last-Modified 同理取原值。
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "content-range" => {
+                if let Some(total) = value.rsplit('/').next() {
+                    if total != "*" {
+                        content_range_total = total.trim().parse::<u64>().ok();
+                    }
                 }
             }
-        } else if let Some(v) = lower.strip_prefix("content-length:") {
-            bytes = v.trim().parse::<u64>().ok();
-        } else if let Some(v) = lower.strip_prefix("accept-ranges:") {
-            supports_range = v.trim().eq_ignore_ascii_case("bytes");
-        } else if let Some(v) = lower.strip_prefix("etag:") {
-            etag = Some(v.trim().to_string());
-        } else if let Some(v) = lower.strip_prefix("last-modified:") {
-            last_modified = Some(v.trim().to_string());
+            "content-length" => bytes = value.parse::<u64>().ok(),
+            "accept-ranges" => supports_range = value.eq_ignore_ascii_case("bytes"),
+            "etag" => etag = Some(value.to_string()),
+            "last-modified" => last_modified = Some(value.to_string()),
+            _ => {}
         }
     }
 
@@ -744,23 +751,13 @@ pub fn download_whole_ctx(
         }
     };
 
-    match attempt(interface_ip) {
-        Ok(()) => Ok(()),
-        Err(HttpError::CurlFailed { code: 45, stderr }) => {
-            // 本地绑定失败（源 IP 不存在/接口不可用）→ 直连重试。
-            attempt(None).map_err(|e| match e {
-                HttpError::CurlFailed { code, stderr: s2 } => HttpError::CurlFailed {
-                    code,
-                    stderr: format!(
-                        "绑定 {} 失败: {stderr}; 直连重试: {s2}",
-                        interface_ip.unwrap_or("?")
-                    ),
-                },
-                other => other,
-            })
-        }
-        Err(other) => Err(other),
-    }
+    // M-02：不在本函数内做 curl45 直连重试。curl45 表示"绑定的源 IP
+    // 不存在/接口不可用"，若在这里偷偷 attempt(None) 直连成功，调用方
+    // engine 仍会把 used_bind 记为原出口，导致全部直连字节被错误归属到
+    // 该出口（用户限定 WLAN、热点断开后经 LAN 完成却显示为 WLAN 加速）。
+    // 直连兜底统一交给 engine 单流候选循环：它的 candidates 已含 None，
+    // 且把 code45 判为 retryable，会用 None 重试并如实记录 used_bind=None。
+    attempt(interface_ip)
 }
 
 /// 定位 curl：优先 PATH，其次 System32。
@@ -809,6 +806,22 @@ mod tests {
         let (bytes, range, _, _) = parse_probe_headers(raw, false);
         assert_eq!(bytes, Some(4096));
         assert!(!range);
+    }
+
+    #[test]
+    fn parse_probe_headers_preserves_etag_case() {
+        // M-07：头名大小写可混用，但 ETag/Last-Modified 的值必须逐字节原样
+        // 保留，否则 If-Range 强比较对大小写敏感服务器失配导致全量重下。
+        let raw = "HTTP/1.1 206 Partial Content\r\ncOnTeNt-RaNge: bytes 0-1023/9000\r\nETag: W/\"0X8DAbC123\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n";
+        let (bytes, range, etag, last_modified) = parse_probe_headers(raw, true);
+        assert_eq!(bytes, Some(9000));
+        assert!(range);
+        assert_eq!(etag.as_deref(), Some("W/\"0X8DAbC123\""), "ETag 值大小写必须原样保留");
+        assert_eq!(
+            last_modified.as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            "Last-Modified 值必须原样保留"
+        );
     }
 
     #[test]

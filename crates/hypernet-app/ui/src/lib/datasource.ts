@@ -335,9 +335,13 @@ function realDownloadTask(
   // 空出口 IP 是 Core 在"数据面未启动、只能直连"时写入的占位键，
   // 不代表链路贡献；必须标记为直连，否则 UI 会显示"未归属"并把
   // 直连字节算进今日加速。
+  // M-02：direct 判定与 egress 列表解耦——只要 per_egress_bytes 的键全为空串
+  // 就是直连（新 Core 单流兜底回写 egress=[]、键=''；旧 Core 单流降级只写
+  // 空键而 egress 仍为初始列表）。两种都是直连，不能算进加速统计。
+  // 仅当完全没有 measured 数据时才依赖 egress 是否为空判断。
   const direct =
-    t.egress.length === 0 &&
-    (measured.length === 0 || measured.every(([ip]) => ip.trim().length === 0))
+    (measured.length > 0 && measured.every(([ip]) => ip.trim().length === 0)) ||
+    (t.egress.length === 0 && measured.length === 0)
   const estimated = !direct && measured.length === 0 && t.egress.length > 0
   const entries: [string, number][] = direct
     ? measured.length > 0
@@ -715,6 +719,11 @@ class MockSource implements DataSource {
     if (this.tauri) void this.applyLinkSelection()
   }
 
+  /**
+   * M-10：手动权重仅影响本地偏好存储，当前 UI 已禁用权重控件、Core 使用
+   * 自动容量权重（SWRR）。保留本方法供未来 engine.egress.set_weights 接线：
+   * 接线后需在此追加 RPC 下发，否则仍是假操作。
+   */
   setLinkWeight(id: LinkId, w: number): void {
     const l = this.state.links.find((x) => x.id === id)
     if (!l) return
@@ -1070,9 +1079,10 @@ export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Lin
   const ids: LinkId[] = ['a', 'b', 'c']
   const links: Link[] = picked.slice(0, 3).map((a, i) => {
     const kind = kindOf(a)
-    // 延迟初始值按链路类型估算（有线的低、Wi-Fi 中等、USB 热点最高）；
-    // Core 服务就绪后由真实探测值覆盖。
-    const latency = kind === 'ETH' ? 3 : kind === 'USB' ? 65 : kind === 'WIFI' ? 12 : 20
+    // M-11：真实客户端没有 RTT/丢包探测（EgressHealthResult 无对应字段），
+    // 按类型估算延迟再按实测渲染会误导用户。真实链路显示 null → UI 渲染"—"；
+    // 仅演示模式保留估算值以展示界面效果。
+    const latency = realClient ? null : kind === 'ETH' ? 3 : kind === 'USB' ? 65 : kind === 'WIFI' ? 12 : 20
     return {
       id: ids[i],
       name: a.name || a.description || `链路 ${i + 1}`,

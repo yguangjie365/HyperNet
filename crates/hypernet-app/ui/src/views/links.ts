@@ -63,9 +63,12 @@ function bigCard(id: Link['id']) {
         ? [document.createTextNode('—')]
         : [document.createTextNode(String(l.latencyMs)), h('small', null, 'ms')]),
     )
+    // M-11：真实客户端无 RTT/丢包探测（latencyMs=null），不得把 lossPct=0
+    // 冒充"实测 0% 丢包"。无探测数据时与延迟一致显示"—"。
+    const hasProbe = l.latencyMs != null
     kv.loss.replaceChildren(
-      document.createTextNode(l.up ? l.lossPct.toFixed(1) : '—'),
-      ...(l.up ? [h('small', null, '%')] : []),
+      document.createTextNode(l.up && hasProbe ? l.lossPct.toFixed(1) : '—'),
+      ...(l.up && hasProbe ? [h('small', null, '%')] : []),
     )
     const tb = fmtBytes(l.totalBytes).split(' ')
     replace(kv.total, tb[0], h('small', null, tb[1]))

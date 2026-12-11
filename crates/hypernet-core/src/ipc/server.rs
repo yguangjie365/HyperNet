@@ -649,6 +649,33 @@ fn dispatch(
                 cfg.if_indices,
                 cfg.tun2socks_path.as_deref().unwrap_or("<默认路径解析>")
             ));
+            // M-01：数据面已在运行时，链路开关变化只重建内置代理出口池，
+            // 不重启 tun2socks / 重装路由。原实现直接调 tunnel.start()，而它对
+            // Phase::Running 无条件 bail，导致 set_link_indices 在 TUN 模式下
+            // 必然失败、UI 仅 console.warn 静默吞掉——"禁用 LAN 仍走 LAN"。
+            // 注意：上面的提权/tun_name/tun_ip 校验针对的是"改系统配置"，
+            // 在线换出口不碰这些，但保留校验也无害（cfg 来自同一份配置）。
+            if state.tunnel.status().running {
+                match state
+                    .tunnel
+                    .update_egress(&cfg.if_indices, cfg.proxy_port)
+                {
+                    Ok(st) => {
+                        return proto::Response::ok(
+                            req.id.clone(),
+                            serde_json::to_value(tunnel_status_result(&st))
+                                .unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => {
+                        return proto::Response::err(
+                            req.id.clone(),
+                            proto::errors::INTERNAL,
+                            format!("在线更换出口失败: {e:#}"),
+                        )
+                    }
+                }
+            }
             // 注意：这是耗时操作（等适配器 + DAD 约 4~6s），客户端超时要给足
             match state.tunnel.start(&cfg) {
                 Ok(st) => proto::Response::ok(
@@ -1229,13 +1256,34 @@ fn dispatch(
 
         DOWNLOAD_LIST => {
             // UI 任务卡数据源：返回全部接管任务（含每出口字节贡献）。
-            let tasks = state
+            // M-05：100 个长 URL 任务序列化后可达上百 KiB，超过 64 KiB 帧上限
+            // 会让 write_line 直接断连、UI 任务区静默清空。按字节预算裁剪，
+            // 优先保留最近任务，并置 truncated 让 UI 如实提示。
+            let all: Vec<proto::DownloadStatusResult> = state
                 .downloads
                 .list()
                 .into_iter()
                 .map(|st| task_status_to_proto(st.task_id.clone(), st))
                 .collect();
-            let result = proto::DownloadListResult { tasks };
+            // 预留 10% 给响应信封（id/ok/state 等），避免恰好卡在边界。
+            let budget = (hypernet_protocol::MAX_MESSAGE_BYTES * 9) / 10;
+            let mut truncated = false;
+            let mut tasks = all;
+            loop {
+                let json = serde_json::to_value(proto::DownloadListResult {
+                    tasks: tasks.clone(),
+                    truncated,
+                })
+                .unwrap_or_default();
+                let bytes = serde_json::to_string(&json).map(|s| s.len()).unwrap_or(0);
+                if bytes <= budget || tasks.len() <= 1 {
+                    break;
+                }
+                // 去掉最早的一条（list() 按启动顺序返回，末尾为最新）。
+                tasks.remove(0);
+                truncated = true;
+            }
+            let result = proto::DownloadListResult { tasks, truncated };
             proto::Response::ok(
                 req.id.clone(),
                 serde_json::to_value(result).unwrap_or_default(),

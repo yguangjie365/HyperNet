@@ -513,6 +513,10 @@ pub struct DownloadStatusResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadListResult {
     pub tasks: Vec<DownloadStatusResult>,
+    /// M-05：任务列表按字节预算裁剪后为 true，UI 应提示"仅显示最近任务"。
+    /// additive 字段，缺省视为 false。
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// `app.stats` 结果：进程级连接与速率（应用加速页的真实数据源）。

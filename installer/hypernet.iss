@@ -43,7 +43,8 @@ Source: "{#SourceDir}\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion; Check
 Source: "..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\scripts\register-native-host.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\fetch-tun2socks.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "..\Doc\TUN启用说明.md"; DestDir: "{app}\Doc"; Flags: ignoreversion
+; M-12：原引用 ..\Doc\TUN启用说明.md，但 Doc/ 已被 .gitignore 排除，
+; 干净检出上 iscc 会因源文件缺失而编译失败。Doc 为内部资料不随安装包分发。
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\hypernet-app.exe"
