@@ -16,6 +16,8 @@ export interface Link {
   name: string
   kind: LinkKind
   ifIndex: number
+  /** 网卡 GUID（跨 DHCP 续租/热点重连稳定），链路偏好持久化主键 */
+  guid: string
   ipv4: string | null
   /** 接口 MTU（字节），来自 GetAdaptersAddresses；0 = 驱动未上报 */
   mtu: number

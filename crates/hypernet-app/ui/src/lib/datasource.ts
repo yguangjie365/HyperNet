@@ -145,10 +145,13 @@ const GB = 1024 * MB
 /**
  * 链路 slot/启用态的本地持久化。
  *
- * 两个历史问题都在这里收敛：
+ * 三个历史问题都在这里收敛：
  * 1) 链路 id 按枚举顺序分配，LAN 拔掉后 WLAN 顶到 slot a，颜色被误认为 LAN；
- * 2) 用户在设置页禁用 LAN 只改内存，重枚举或重启后又全部启用。
- * 以 IPv4 为主键（ifIndex 会在适配器重 enumer 时漂移），保存 id/enabled/weight。
+ * 2) 用户在设置页禁用 LAN 只改内存，重枚举或重启后又全部启用；
+ * 3) 旧版以 IPv4 为主键，手机热点重连换 IP 后偏好失配（v4.52 修复）。
+ *
+ * 主键优先级：网卡 GUID（跨 DHCP 续租/热点重连稳定）> ifIndex+name。
+ * 绝不再用 IPv4 作主键。旧 `ip:` 记录由 migrateLinkPrefs 一次性迁移。
  */
 const LINK_PREFS_KEY = 'hypernet.link.prefs.v1'
 interface LinkPref {
@@ -158,8 +161,8 @@ interface LinkPref {
 }
 type LinkPrefs = Record<string, LinkPref>
 
-function linkPrefKey(l: Pick<Link, 'ipv4' | 'ifIndex' | 'name'>): string {
-  return l.ipv4 ? `ip:${l.ipv4}` : `if:${l.ifIndex}:${l.name}`
+function linkPrefKey(l: Pick<Link, 'guid' | 'ifIndex' | 'name'>): string {
+  return l.guid ? `guid:${l.guid.toLowerCase()}` : `if:${l.ifIndex}:${l.name}`
 }
 
 function loadLinkPrefs(): LinkPrefs {
@@ -202,7 +205,11 @@ function mergeLinks(old: Link[], fresh: Link[]): Link[] {
   const out: Link[] = []
   const usedIds = new Set<LinkId>()
   for (const f of fresh) {
-    const prev = old.find((o) => o.ifIndex === f.ifIndex)
+    // v4.52：优先按 GUID 匹配同一物理网卡，热点重连 ifIndex/IP 变化也不换 slot；
+    // 旧版没有 GUID 时回退 ifIndex。
+    const prev = old.find((o) =>
+      f.guid && o.guid ? o.guid.toLowerCase() === f.guid.toLowerCase() : o.ifIndex === f.ifIndex,
+    )
     if (prev && !usedIds.has(prev.id)) {
       usedIds.add(prev.id)
       out.push({
@@ -239,6 +246,7 @@ export function demoLinks(): Link[] {
       name: 'WLAN',
       kind: 'WIFI',
       ifIndex: 11,
+      guid: '{demo-a1b2c3d4-0000-0000-0000-00000000000a}',
       ipv4: '192.168.1.2',
       mtu: 1500,
       description: 'Intel AX211',
@@ -255,6 +263,7 @@ export function demoLinks(): Link[] {
       name: '手机热点',
       kind: 'USB',
       ifIndex: 14,
+      guid: '{demo-b2c3d4e5-0000-0000-0000-00000000000b}',
       ipv4: '10.44.148.209',
       mtu: 1500,
       description: 'iPhone USB',
@@ -1022,6 +1031,8 @@ export interface RawAdapter {
   if_index: number
   name: string
   description: string
+  /** IP_ADAPTER_ADDRESSES.AdapterName（GUID），跨 IP 变化稳定 */
+  guid: string
   ipv4: string | null
   prefix_length: number | null
   mtu: number
@@ -1067,6 +1078,7 @@ export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Lin
       name: a.name || a.description || `链路 ${i + 1}`,
       kind,
       ifIndex: a.if_index,
+      guid: a.guid ?? '',
       ipv4: a.ipv4,
       mtu: a.mtu ?? 0,
       description: a.description,
@@ -1082,12 +1094,20 @@ export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Lin
     }
   })
 
-  // 按 IPv4 恢复用户之前分配的 slot/启用态：LAN 消失后 WLAN 不再顶到 a 的颜色，
-  // 禁用过的网卡重新出现也不会悄悄重新参与聚合。
+  // 按 GUID 恢复用户之前分配的 slot/启用态：LAN 消失后 WLAN 不再顶到 a 的颜色，
+  // 禁用过的网卡重新出现也不会悄悄重新参与聚合；热点重连换 IP 也不丢失勾选。
   const prefs = loadLinkPrefs()
   const used = new Set<LinkId>()
   for (const l of links) {
-    const pref = prefs[linkPrefKey(l)]
+    // 新主键（GUID）优先；旧版 IPv4 主键记录存在时沿用一次并迁移到 GUID，
+    // 之后即便热点重连换 IP，偏好仍稳定命中。
+    const newKey = linkPrefKey(l)
+    const legacyKey = l.ipv4 ? `ip:${l.ipv4}` : `if:${l.ifIndex}:${l.name}`
+    let pref = prefs[newKey]
+    if (!pref && prefs[legacyKey]) {
+      pref = prefs[legacyKey]
+      delete prefs[legacyKey]
+    }
     if (pref && ids.includes(pref.id) && !used.has(pref.id)) {
       l.id = pref.id
       l.enabled = pref.enabled
@@ -1097,7 +1117,7 @@ export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Lin
       if (free) l.id = free
     }
     used.add(l.id)
-    prefs[linkPrefKey(l)] = { id: l.id, enabled: l.enabled, weight: l.weight }
+    prefs[newKey] = { id: l.id, enabled: l.enabled, weight: l.weight }
   }
   saveLinkPrefs(prefs)
   return links

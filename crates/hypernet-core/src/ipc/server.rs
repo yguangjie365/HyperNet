@@ -990,6 +990,37 @@ fn dispatch(
             let egress = state.tunnel.egress_source_ips();
             if let Some(ips) = &egress {
                 logging::info(format!("下载任务出口绑定: {ips:?}"));
+            } else {
+                // v4.52：数据面正在运行、但出口池里没有一条健康链路时，
+                // 绝不静默回落系统默认路由——那会让"用户限定 WLAN"变成偷偷走 LAN。
+                // 直接拒绝接管，扩展侧收到错误后回退浏览器原生下载，文件不丢；
+                // 用户可在设置页看到冷却原因并重新选择。数据面从未启动时（未勾
+                // 任何链路、纯 console 模式）仍走兼容直连，由 UI 标记为"直连未加速"。
+                let ps = state.tunnel.proxy_status();
+                if ps.running {
+                    let cooling: Vec<String> = ps
+                        .egress
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|e| e.cooling)
+                        .map(|e| e.name)
+                        .collect();
+                    let detail = if cooling.is_empty() {
+                        "出口池内没有可用健康网卡".to_string()
+                    } else {
+                        format!("链路 {} 处于冷却/故障状态", cooling.join("、"))
+                    };
+                    logging::warn(format!(
+                        "download.start 拒绝: {detail}（限定链路不健康，不回落默认路由）"
+                    ));
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::NO_HEALTHY_EGRESS,
+                        format!("所选链路不可用：{detail}。请在设置页恢复链路或勾选其他网卡后重试。"),
+                    );
+                }
+                logging::info("下载任务出口绑定: 数据面未启动，兼容直连（不计入聚合加速）");
             }
             let request = hypernet_downloader::engine::DownloadRequest {
                 url: params.url.clone(),

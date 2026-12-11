@@ -131,6 +131,15 @@ unsafe fn wide_to_string(p: *const u16) -> String {
         .into_owned()
 }
 
+/// ANSI（`*mut i8`）字符串转 Rust String。IP_ADAPTER_ADDRESSES.AdapterName
+/// 是 GUID 的安全/ANSI 表示（形如 `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`）。
+unsafe fn ansi_to_string(p: *mut i8) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+}
+
 // ---------------------------------------------------------------------------
 // 公共类型
 // ---------------------------------------------------------------------------
@@ -141,6 +150,9 @@ pub struct Adapter {
     pub if_index: u32,
     pub name: String,
     pub description: String,
+    /// 网卡 GUID（IP_ADAPTER_ADDRESSES.AdapterName），跨 DHCP 续租/热点重连稳定，
+    /// 作为 UI 链路偏好（slot/启用态/权重）的持久化主键——不能用会变的 IPv4。
+    pub guid: String,
     pub ipv4: Option<Ipv4Addr>,
     pub prefix_length: Option<u8>,
     pub if_type: u32,
@@ -325,6 +337,7 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
 
         let name = unsafe { wide_to_string(a.friendly_name) };
         let description = unsafe { wide_to_string(a.description) };
+        let guid = unsafe { ansi_to_string(a.adapter_name) };
 
         let mut ipv4 = None;
         let mut prefix_length = None;
@@ -369,6 +382,7 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
             if_index: a.if_index,
             name,
             description,
+            guid,
             ipv4,
             prefix_length,
             if_type: a.if_type,

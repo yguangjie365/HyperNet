@@ -860,3 +860,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **真实入口状态**：`core_probe` 新增 `engine.proxy.status` 透传；`getEntryState()` 优先 TUN，其次「内置代理 + 系统代理」，再其次「内置代理已就绪但系统代理未启用（显示"链路就绪"）」，不再在出口池已工作时仍显示「入口未启用」。设置页出口池健康行在 TUN 未运行时回退读取 `proxy.egress`。
 - **直连如实展示**：空出口 IP 的接管任务标记为 `direct`，下载页显示琥珀提示「当前下载走系统直连」、贡献/表格/连接明细显示「直连（入口未启用）」；总览任务标签显示「直连未加速」。直连任务不再计入今日加速流量、峰值速率与链路回填速率，只保留完成数量统计。
 - **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.51 安装包 `HyPerNet-0.1.0-v4.51-setup.exe` 编译成功（7.53 MB，SHA256 `EE39781EDCCF85DE06870A166B60056A1C6EAE08D43DDA8D5865371CA921D9E9`）。
+
+## v4.52 链路故障显式拒绝与 GUID 主键（2026-12-11）
+
+- **现场证据**：安装 v4.51 后，E1/E2 两种入口下接管下载都只走 LAN。`engine.proxy.status` 显示 LAN(11/192.168.1.2) 健康、`cooling=false`；WLAN(14/10.230.165.209) `cooling=true`、`consec_fail=4`，健康导出只返回 LAN。按源 IP 实测：WLAN 对下载站 HEAD 与 TCP/53 均超时，LAN 正常——WLAN 是"假在线"，被健康管理正确剔除，并非调度器偏爱 LAN。
+- **修复一：限定链路不健康时显式拒绝**：`download.start` 原先在数据面运行但出口池无健康网卡时返回 `egress=None`，引擎静默回落默认路由（实际走 LAN），与"只勾 WLAN"的用户意图相悖。现在若数据面正在运行且没有任何健康出口，直接返回新错误码 `no_healthy_egress` 并带上冷却链路名；Bridge 把错误转成 `rejected`，扩展侧走既有的 `fallbackToBrowser` 交回浏览器原生下载，**文件不会丢失**。数据面从未启动（未勾任何链路）仍走兼容直连，由 UI 标为"直连未加速"，行为不变。
+- **UI 提示**：下载页新增常驻错误提示条，当出口池全部冷却时明确告知"Core 已拒绝接管、下载已交回浏览器原生通道（文件不会丢失）"，并指向设置页恢复链路。该提示与任务列表无关（被拒绝的下载不会进入 `download.list`），在 update 开头无条件判定。
+- **修复二：链路偏好改用 GUID 主键**：`hypernet-nics::Adapter` 暴露 `guid`（`IP_ADAPTER_ADDRESSES.AdapterName`，跨 DHCP 续租/热点重连稳定）。UI 的 `Link`/`RawAdapter` 增加 `guid`，`linkPrefKey()` 主键从会变的 IPv4 改为 `guid:<GUID>`，`mergeLinks()` 优先按 GUID 匹配同一物理网卡。热点重连换 IP 后 slot/启用态/权重不再失配；旧版 `ip:`/`if:` 记录在 `adaptersToLinks` 恢复时一次性迁移到 GUID 键。
+- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.52 安装包 `HyPerNet-0.1.0-v4.52-setup.exe` 编译成功（7.54 MB，SHA256 `30B7314E270E0687D384B2A345DEA1DD4E336A02B7A8D114352DAA4239557F73`）。

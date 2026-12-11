@@ -137,7 +137,7 @@ export function createOverview(): View {
 
   // 审查项 12：预建 3 张链路卡（a/b/c），update 时按真实链路数显示，
   // 第三条链路不再在总览不可见。
-  const emptyLink = (id: 'a' | 'b' | 'c'): Link => ({ id, name: `链路 ${id.toUpperCase()}`, kind: 'NET', ifIndex: 0, ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
+  const emptyLink = (id: 'a' | 'b' | 'c'): Link => ({ id, name: `链路 ${id.toUpperCase()}`, kind: 'NET', ifIndex: 0, guid: '', ipv4: null, mtu: 0, description: '', up: false, enabled: false, speed: 0, latencyMs: null, lossPct: 0, totalBytes: 0, weight: 1 })
   const cards = [linkCard(emptyLink('a')), linkCard(emptyLink('b')), linkCard(emptyLink('c'))]
   const cardsRow = h('div', { class: 'card-grid' }, ...cards.map((c) => c.el))
   const linkMeta = h('div', { class: 'meta' })

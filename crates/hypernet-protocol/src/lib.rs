@@ -191,6 +191,9 @@ pub mod errors {
     pub const SECURITY_POLICY_REJECTED: &str = "security_policy_rejected";
     /// 两阶段交接令牌缺失、过期或与 URL 不匹配。
     pub const HANDOFF_EXPIRED: &str = "handoff_expired";
+    /// 数据面运行中但用户限定的出口全部不健康（冷却/故障），
+    /// 拒绝接管以避免静默回落默认路由（v4.52）。扩展侧据此回退浏览器原生下载。
+    pub const NO_HEALTHY_EGRESS: &str = "no_healthy_egress";
 }
 
 /// 客户端请求帧。

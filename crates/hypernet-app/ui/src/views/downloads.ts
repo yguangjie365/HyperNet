@@ -47,6 +47,10 @@ export function createDownloads(): View {
     '当前下载走系统直连：数据面未启动，没有链路贡献证据。请在「设置 → 流量入口」启用 TUN 或系统代理，或重新打开链路开关让出口池就绪。',
   )
   directNotice.style.display = 'none'
+  // v4.52：数据面在运行但所有出口都冷却时，Core 会拒绝接管并把下载交回
+  // 浏览器原生通道（文件不丢）。这里给出常驻提示，避免用户以为"程序没反应"。
+  const egressNotice = h('div', { class: 'notice-err', role: 'alert' })
+  egressNotice.style.display = 'none'
 
   const footHint = h('div', { class: 'hint' })
   const pauseBtn = h(
@@ -152,11 +156,33 @@ export function createDownloads(): View {
     'section',
     { class: 'view', id: 'p2' },
     h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed)),
+    egressNotice,
     scroll,
     footbar,
   )
 
+  /** v4.52：数据面运行中但出口池全部冷却时，Core 会拒绝接管并回退浏览器。
+   *  该提示与是否有任务无关（被拒绝的下载不会出现在 download.list），故在
+   *  update 开头无条件计算。返回 null 表示链路正常或未运行。 */
+  function egressBlockReason(s: Snapshot): string | null {
+    const c = s.core
+    const running = c.proxy?.running || c.tunnel?.running
+    if (!running) return null
+    const eg = c.proxy?.egress ?? c.tunnel?.egress
+    if (!eg || eg.length === 0) return null
+    if (!eg.every((e) => e.cooling)) return null
+    const names = eg.map((e) => e.name).join('、')
+    return `所选链路（${names}）全部处于冷却/故障状态，Core 已拒绝接管，下载已交回浏览器原生通道（文件不会丢失）。请在「设置 → 流量入口」恢复链路或勾选其他可用网卡后重试。`
+  }
+
   function update(s: Snapshot): void {
+    const blockReason = egressBlockReason(s)
+    if (blockReason) {
+      egressNotice.textContent = blockReason
+      egressNotice.style.display = ''
+    } else {
+      egressNotice.style.display = 'none'
+    }
     // 有进行中任务时优先展示；否则展示最近完成的任务，供用户回看聚合统计。
     // 旧实现用 status !== 'complete' 过滤，任务一完成就显示空状态，无法查看
     // 每出口字节/分块/链路贡献等聚合证据。
