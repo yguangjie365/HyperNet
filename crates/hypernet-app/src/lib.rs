@@ -50,6 +50,7 @@ pub fn run() {
             core_bridge::tunnel_status,
             core_bridge::proxy_start,
             core_bridge::proxy_stop,
+            core_bridge::set_link_indices,
             core_bridge::system_proxy_enable,
             core_bridge::system_proxy_disable,
             core_bridge::system_proxy_status,

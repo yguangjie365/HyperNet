@@ -29,6 +29,8 @@ export interface DataSource {
 
   setLinkEnabled(id: LinkId, on: boolean): void
   setLinkWeight(id: LinkId, w: number): void
+  /** 当前启用链路的 IfIndex（供 tunnel/proxy 启动时下发 Core）。 */
+  enabledIfIndices(): number[]
   pauseDownload(id: string): void
   resumeDownload(id: string): void
   cancelDownload(id: string): void
@@ -122,6 +124,54 @@ export interface CoreStatusProbe {
 
 const MB = 1024 * 1024
 const GB = 1024 * MB
+
+/**
+ * 链路 slot/启用态的本地持久化。
+ *
+ * 两个历史问题都在这里收敛：
+ * 1) 链路 id 按枚举顺序分配，LAN 拔掉后 WLAN 顶到 slot a，颜色被误认为 LAN；
+ * 2) 用户在设置页禁用 LAN 只改内存，重枚举或重启后又全部启用。
+ * 以 IPv4 为主键（ifIndex 会在适配器重 enumer 时漂移），保存 id/enabled/weight。
+ */
+const LINK_PREFS_KEY = 'hypernet.link.prefs.v1'
+interface LinkPref {
+  id: LinkId
+  enabled: boolean
+  weight: number
+}
+type LinkPrefs = Record<string, LinkPref>
+
+function linkPrefKey(l: Pick<Link, 'ipv4' | 'ifIndex' | 'name'>): string {
+  return l.ipv4 ? `ip:${l.ipv4}` : `if:${l.ifIndex}:${l.name}`
+}
+
+function loadLinkPrefs(): LinkPrefs {
+  try {
+    const raw = localStorage.getItem(LINK_PREFS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as LinkPrefs
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveLinkPrefs(prefs: LinkPrefs): void {
+  try {
+    localStorage.setItem(LINK_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    /* 隐私模式或存储配额不足：退化为会话内有效，不阻断下载 */
+  }
+}
+
+function persistLinkPrefs(links: Link[]): void {
+  const prefs = loadLinkPrefs()
+  for (const l of links) {
+    if (!l.ipv4 && l.ifIndex <= 0) continue
+    prefs[linkPrefKey(l)] = { id: l.id, enabled: l.enabled, weight: l.weight }
+  }
+  saveLinkPrefs(prefs)
+}
 
 /**
  * 合并重枚举结果（用户反馈：连接手机热点后 UI 看不到新网卡）。
@@ -252,7 +302,18 @@ function realDownloadTask(
   const speed = t.speed_bps / (1024 * 1024)
 
   // 每出口字节 → LinkShare（按 IP 匹配链路）。
-  const shares: LinkShare[] = t.per_egress_bytes.map(([ip, bytes]) => {
+  // 旧 Core 的单流降级任务只上报 egress，不写 per_egress_bytes；此时按出口
+  // 数均摊总字节作为估算，并用 estimated 标记，避免下载页整块空白又不冒充
+  // 实测证据。单出口场景（最常见）均摊即精确值。
+  const measured = t.per_egress_bytes
+  const estimated = measured.length === 0 && t.egress.length > 0
+  const entries: [string, number][] = estimated
+    ? t.egress.map((ip, i) => [
+        ip,
+        i === 0 ? doneBytes - Math.floor(doneBytes / t.egress.length) * (t.egress.length - 1) : Math.floor(doneBytes / t.egress.length),
+      ])
+    : measured
+  const shares: LinkShare[] = entries.map(([ip, bytes]) => {
     const link = links.find((l) => l.ipv4 === ip)
     const shareSpeed = t.speed_bps > 0 && doneBytes > 0
       ? (bytes / doneBytes) * speed
@@ -262,7 +323,8 @@ function realDownloadTask(
       bytes,
       speed: shareSpeed,
       // 引擎未逐个上报连接数；按块数均摊作近似展示。
-      streams: t.chunks_total > 0 ? Math.max(1, Math.round(t.chunks_total / Math.max(1, t.per_egress_bytes.length))) : 1,
+      streams: t.chunks_total > 0 ? Math.max(1, Math.round(t.chunks_total / Math.max(1, entries.length))) : 1,
+      estimated,
     }
   })
 
@@ -601,16 +663,42 @@ class MockSource implements DataSource {
   setLinkEnabled(id: LinkId, on: boolean): void {
     const l = this.state.links.find((x) => x.id === id)
     if (!l) return
+    // 不允许把所有链路都关掉：Core 没有出口时只能退回默认路由，
+    // 那会让"禁用 LAN"变成"聚合整体失效"而非"只用 WLAN"。
+    if (!on && this.enabledIfIndices().length <= 1 && l.enabled) return
     l.enabled = on
     if (!on) l.speed = 0
+    persistLinkPrefs(this.state.links)
     for (const fn of this.listeners) fn(this.state)
+    // 真实客户端必须把选择下发 Core；旧实现只改 UI，禁用 LAN 后下载仍绑 LAN。
+    if (this.tauri) void this.applyLinkSelection()
   }
 
   setLinkWeight(id: LinkId, w: number): void {
     const l = this.state.links.find((x) => x.id === id)
     if (!l) return
     l.weight = w
+    persistLinkPrefs(this.state.links)
     for (const fn of this.listeners) fn(this.state)
+  }
+
+  enabledIfIndices(): number[] {
+    return this.state.links
+      .filter((l) => l.enabled && l.up && l.ifIndex > 0)
+      .map((l) => l.ifIndex)
+  }
+
+  /** 把当前启用链路子集应用到正在运行的 Core 数据面。 */
+  private async applyLinkSelection(): Promise<void> {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      const r = await invoke<{ ok: boolean; error?: string }>('set_link_indices', {
+        ifIndices: this.enabledIfIndices(),
+      })
+      if (r && r.ok === false && r.error) console.warn('[HyPerNet] 链路选择下发失败:', r.error)
+    } catch (e) {
+      console.warn('[HyPerNet] 链路选择下发失败:', e)
+    }
   }
 
   pauseDownload(id: string): void {
@@ -931,7 +1019,7 @@ export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Lin
   }
 
   const ids: LinkId[] = ['a', 'b', 'c']
-  return picked.slice(0, 3).map((a, i) => {
+  const links: Link[] = picked.slice(0, 3).map((a, i) => {
     const kind = kindOf(a)
     // 延迟初始值按链路类型估算（有线的低、Wi-Fi 中等、USB 热点最高）；
     // Core 服务就绪后由真实探测值覆盖。
@@ -955,4 +1043,24 @@ export function adaptersToLinks(adapters: RawAdapter[], realClient = false): Lin
       weight: 1,
     }
   })
+
+  // 按 IPv4 恢复用户之前分配的 slot/启用态：LAN 消失后 WLAN 不再顶到 a 的颜色，
+  // 禁用过的网卡重新出现也不会悄悄重新参与聚合。
+  const prefs = loadLinkPrefs()
+  const used = new Set<LinkId>()
+  for (const l of links) {
+    const pref = prefs[linkPrefKey(l)]
+    if (pref && ids.includes(pref.id) && !used.has(pref.id)) {
+      l.id = pref.id
+      l.enabled = pref.enabled
+      l.weight = pref.weight
+    } else {
+      const free = ids.find((id) => !used.has(id))
+      if (free) l.id = free
+    }
+    used.add(l.id)
+    prefs[linkPrefKey(l)] = { id: l.id, enabled: l.enabled, weight: l.weight }
+  }
+  saveLinkPrefs(prefs)
+  return links
 }

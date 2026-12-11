@@ -843,3 +843,11 @@ P1 剩余核心项一次做完，单测 20→28：
 - **体验与空态（项 12–17）**：今日统计上移为首屏固定条；总览链路卡支持第三条链路；下载/任务/规则表补齐「图标 + 说明 + 操作」空态；完成态增加「打开文件夹」主操作；服务区 TUN 改为纯状态、启停统一由入口开关负责并补「需管理员」标签；分块网格补三态图例 + hover/focus outline + 自定义 tooltip + `aria-label`；进度封顶 99%（完成前不显示 100%）、剩余时间 <1m 显示 `<1m`。
 - **首帧与可访问性（项 18–20）**：`index.html` 加阻塞式主题脚本（与 `app.ts` 逻辑一致）+ `color-scheme`，Tauri 窗口 `background_color` 设为深色减少白闪；IP/路径/管道名/错误信息放行选中复制；开关补 `role="switch"` + `aria-checked`、分段补 `aria-pressed`、导航补 `aria-current`、各视图补隐藏 `h1` 与 region 语义。
 - **验证**：`tsc --noEmit && vite build`、`cargo build --release -p hypernet-app` 均通过；浏览器实测 P1/P2/P5 暗/亮主题无溢出，入口状态、空态、图例、单一 TUN 入口均正常；v4.49 安装包 `HyPerNet-0.1.0-v4.49-setup.exe` 编译成功（7.89 MB，SHA256 `18B21E85442DD3F6596F9EC8E31E7C32087EF359EEED4FC8FC4B2A0D2A0D080B`）。
+
+## v4.50 链路选择与下载来源修复（2026-12-11）
+
+- **现场证据**：用户禁用 LAN、只保留 WLAN 后，运行中 Core 的 `download.list` 显示 `Everything-1.5.0.1424b.x64-Setup.exe` 的 `egress=["192.168.1.2"]`（LAN）、`per_egress_bytes=[]`、`chunks_done=0/chunks_total=3`；`engine.tunnel.status` 同时显示 LAN/WLAN 两个出口都在池中且均未冷却。
+- **根因 1（开关没下发）**：`DataSource.setLinkEnabled()` 只改前端内存里的 `Link.enabled`，从未通知 Core；TUN/代理仍按启动时的全部物理网卡建池，`download.start` 自然继续绑定 LAN。新增 Tauri 命令 `set_link_indices`，把用户勾选的 IfIndex 子集校验后重调 `engine.tunnel.start` / `engine.proxy.start`；`tunnel_start` / `proxy_start` 也接受前端传入的子集，启动数据面时不再把已禁用网卡加回。子集按当前候选物理网卡白名单校验，WebView 不能传任意 IfIndex。
+- **根因 2（单流无来源）**：下载引擎降级单流后只更新 `downloaded`，没有写按出口的 `progress`，导致 `download.list.per_egress_bytes` 为空，UI 的「各链路贡献 / 链路表格 / 连接明细」全空。单流路径现在按实际绑定出口实时写进度（监控线程每 50 ms 采样，完成时以真实落盘字节覆盖），并把 `chunks_total` 收敛为 1；旧 Core 留下的空 `per_egress_bytes` 任务在 UI 中按 `egress` 列表估算展示，数值加 `≈` 前缀，不冒充实测证据。
+- **链路身份稳定**：链路 slot（a/b/c 与颜色）原先按枚举顺序分配，LAN 消失后 WLAN 顶到 slot a，用户误以为流量仍来自 LAN。现在以 IPv4 为主键把 slot/启用态/权重持久化到 localStorage，网卡暂时消失再出现时恢复原身份。
+- **验证**：`cargo check --workspace`、`cargo test --workspace`（161 passed）、`tsc --noEmit && vite build`、release 三进程构建均通过；v4.50 安装包 `HyPerNet-0.1.0-v4.50-setup.exe` 编译成功（7.54 MB，SHA256 `FA0A30814688B6695E3C100CD7FE0625D039D69EE5F6AC2AF43E6C7E5AE60979`）。

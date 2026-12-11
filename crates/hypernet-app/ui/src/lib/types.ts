@@ -40,6 +40,8 @@ export interface LinkShare {
   bytes: number
   speed: number
   streams: number
+  /** 旧 Core 的单流任务没有 per_egress_bytes，只能按 egress 列表估算。 */
+  estimated?: boolean
 }
 
 export interface Chunk {

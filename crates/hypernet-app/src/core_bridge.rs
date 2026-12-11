@@ -245,12 +245,17 @@ fn fetch_downloads() -> Result<Vec<proto::DownloadStatusResult>, String> {
 /// 运行，若渲染进程被注入并传入受控目录下同名 exe，就会借 Core 提权执行任意
 /// 代码。生产/控制台统一由 Core 按安装目录或 `HYPERNET_TUN2SOCKS_DIR` 解析。
 #[tauri::command]
-pub async fn tunnel_start() -> TunnelRpc {
+pub async fn tunnel_start(if_indices: Option<Vec<u32>>) -> TunnelRpc {
     let cfg = hypernet_config::EngineConfig::load();
-    let if_indices = if cfg.if_indices.is_empty() {
-        tunnel_if_indices()
-    } else {
-        cfg.if_indices.clone()
+    let if_indices = match resolve_if_indices(if_indices, &cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            return TunnelRpc {
+                ok: false,
+                result: None,
+                error: Some(e),
+            }
+        }
     };
     let params = serde_json::json!({
         "tun_name": cfg.tun_name,
@@ -298,6 +303,29 @@ fn tunnel_if_indices() -> Vec<u32> {
         .collect()
 }
 
+/// 解析实际启用的出口 IfIndex。
+///
+/// 前端链路开关传来的子集必须是当前候选物理网卡的子集——绝不直接采信
+/// WebView 传入的任意 IfIndex（可能指向虚拟网卡或刚拔掉的适配器）。
+/// 未传子集时沿用配置文件/环境变量，保持既有启动行为。
+fn resolve_if_indices(
+    requested: Option<Vec<u32>>,
+    cfg: &hypernet_config::EngineConfig,
+) -> Result<Vec<u32>, String> {
+    if let Some(want) = requested {
+        let allowed = tunnel_if_indices();
+        let picked: Vec<u32> = allowed.into_iter().filter(|i| want.contains(i)).collect();
+        if picked.is_empty() {
+            return Err("所选链路没有可用物理网卡，至少保留一条已启用链路".into());
+        }
+        return Ok(picked);
+    }
+    if !cfg.if_indices.is_empty() {
+        return Ok(cfg.if_indices.clone());
+    }
+    Ok(tunnel_if_indices())
+}
+
 /// 停止数据面。
 #[tauri::command]
 pub async fn tunnel_stop() -> TunnelRpc {
@@ -340,12 +368,17 @@ pub async fn tunnel_status() -> TunnelRpc {
 
 /// 仅启动内置代理（E1 系统代理模式，不建 TUN）。
 #[tauri::command]
-pub async fn proxy_start(port: u16) -> TunnelRpc {
+pub async fn proxy_start(port: u16, if_indices: Option<Vec<u32>>) -> TunnelRpc {
     let cfg = hypernet_config::EngineConfig::load();
-    let if_indices = if cfg.if_indices.is_empty() {
-        tunnel_if_indices()
-    } else {
-        cfg.if_indices.clone()
+    let if_indices = match resolve_if_indices(if_indices, &cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            return TunnelRpc {
+                ok: false,
+                result: None,
+                error: Some(e),
+            }
+        }
     };
     let params = serde_json::json!({
         "if_indices": if_indices,
@@ -354,6 +387,95 @@ pub async fn proxy_start(port: u16) -> TunnelRpc {
     let r = run_with_timeout(TUNNEL_START_TIMEOUT, || {
         rpc_call(proto::methods::PROXY_START, params)
     });
+    match r {
+        Ok(v) => TunnelRpc {
+            ok: true,
+            result: Some(v),
+            error: None,
+        },
+        Err(e) => TunnelRpc {
+            ok: false,
+            result: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// 应用用户在设置页选择的链路子集。
+///
+/// 旧实现只在前端改 `Link.enabled`，Core 的出口池完全不知情：禁用 LAN 后
+/// 下载仍绑定 LAN。这里把已校验的 IfIndex 子集下发到正在运行的数据面：
+/// - TUN 模式：重调 `engine.tunnel.start`，Core 检测到 if_indices 变化会
+///   重建内置代理与调度池；
+/// - E1 系统代理：重调 `engine.proxy.start`；
+/// - 数据面未启动：返回 ok，由下次启动 tunnel/proxy 时带上同一子集生效。
+#[tauri::command]
+pub async fn set_link_indices(if_indices: Vec<u32>) -> TunnelRpc {
+    let cfg = hypernet_config::EngineConfig::load();
+    let indices = match resolve_if_indices(Some(if_indices), &cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            return TunnelRpc {
+                ok: false,
+                result: None,
+                error: Some(e),
+            }
+        }
+    };
+
+    let tunnel = run_with_timeout(FAST_TIMEOUT, || {
+        rpc_call(proto::methods::TUNNEL_STATUS, serde_json::Value::Null)
+    })
+    .ok();
+    let tunnel_running = tunnel
+        .as_ref()
+        .and_then(|v| v.get("running"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (method, params) = if tunnel_running {
+        (
+            proto::methods::TUNNEL_START,
+            serde_json::json!({
+                "tun_name": cfg.tun_name,
+                "tun_ip": cfg.tun_ip,
+                "if_indices": indices,
+                "proxy_port": cfg.proxy_port,
+                "tun2socks_path": null,
+            }),
+        )
+    } else {
+        let proxy = run_with_timeout(FAST_TIMEOUT, || {
+            rpc_call(proto::methods::PROXY_STATUS, serde_json::Value::Null)
+        })
+        .ok();
+        let proxy_running = proxy
+            .as_ref()
+            .and_then(|v| v.get("running"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !proxy_running {
+            return TunnelRpc {
+                ok: true,
+                result: None,
+                error: None,
+            };
+        }
+        let port = proxy
+            .as_ref()
+            .and_then(|v| v.get("port"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(cfg.proxy_port as u64) as u16;
+        (
+            proto::methods::PROXY_START,
+            serde_json::json!({
+                "if_indices": indices,
+                "proxy_port": port,
+            }),
+        )
+    };
+
+    let r = run_with_timeout(TUNNEL_START_TIMEOUT, || rpc_call(method, params));
     match r {
         Ok(v) => TunnelRpc {
             ok: true,

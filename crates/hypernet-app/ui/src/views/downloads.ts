@@ -218,12 +218,13 @@ export function createDownloads(): View {
       contribRows,
       ...dl.shares.map((sh) => {
         const l = s.links.find((x) => x.id === sh.id)
+        const prefix = sh.estimated ? '≈' : ''
         return h(
           'div',
           { class: 'crow' },
           h('i', { style: { background: linkColor(sh.id) } }),
           l?.name ?? linkLabel(sh.id),
-          h('span', { class: 'r' }, `${fmtBytes(sh.bytes)} · ${pct(sh.bytes, totalBytes)}%`),
+          h('span', { class: 'r' }, `${prefix}${fmtBytes(sh.bytes)} · ${pct(sh.bytes, totalBytes)}%`),
         )
       }),
     )
@@ -234,6 +235,7 @@ export function createDownloads(): View {
       ...dl.shares.map((sh) => {
         const l = s.links.find((x) => x.id === sh.id)
         const share = pct(sh.bytes, totalBytes)
+        const prefix = sh.estimated ? '≈' : ''
         return h(
           'div',
           { class: 'trow cols-dl' },
@@ -254,8 +256,8 @@ export function createDownloads(): View {
             ),
           ),
           h('div', { class: 'cell-num hi' }, `${share}%`),
-          h('div', { class: 'cell-num' }, fmtSpeed(sh.speed)),
-          h('div', { class: 'cell-num' }, fmtBytes(sh.bytes)),
+          h('div', { class: 'cell-num' }, `${prefix}${fmtSpeed(sh.speed)}`),
+          h('div', { class: 'cell-num' }, `${prefix}${fmtBytes(sh.bytes)}`),
         )
       }),
     )

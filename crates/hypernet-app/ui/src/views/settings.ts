@@ -255,6 +255,7 @@ export function createSettings(): View {
       if (target) {
         const started = await mod.invoke<{ ok: boolean; error?: string }>('proxy_start', {
           port,
+          ifIndices: app.source.enabledIfIndices(),
         })
         if (!started.ok) throw new Error(started.error || '代理启动失败')
         await mod.invoke('system_proxy_enable', { port })
@@ -288,7 +289,12 @@ export function createSettings(): View {
       const mod = await import('@tauri-apps/api/core')
       const running = app.snapshot.core.tunnel?.running === true
       const cmd = running ? 'tunnel_stop' : 'tunnel_start'
-      const rpc: { ok?: boolean; error?: string } = await mod.invoke(cmd)
+      // 启动时带上用户已启用的链路子集：禁用 LAN 后新建的 TUN/代理池
+      // 不再把 LAN 偷偷加回来。stop 不需要参数。
+      const rpc: { ok?: boolean; error?: string } = await mod.invoke(
+        cmd,
+        running ? {} : { ifIndices: app.source.enabledIfIndices() },
+      )
       if (rpc && rpc.ok === false && rpc.error) tunnelError = rpc.error
     } catch (e) {
       tunnelError = e instanceof Error ? e.message : String(e)

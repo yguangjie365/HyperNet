@@ -641,17 +641,34 @@ fn run_download(
         file.seek(SeekFrom::Start(0))
             .map_err(|e| anyhow::anyhow!("降级单流 seek 失败: {e}"))?;
         downloaded.store(0, Ordering::Release);
+        // 分块计划的进度表在降级时已经作废；单流只有一个"块"，如实收敛块数，
+        // 并把每出口贡献从零开始记录（旧实现完全不写，UI 下载页来源为空）。
+        *chunks_total_out.lock().expect("chunks_total lock") = 1;
+        *progress.lock().expect("progress lock") = BTreeMap::new();
 
+        // 当前单流尝试绑定的出口（None = 默认路由，键为空串）。监控线程据此
+        // 实时写 progress，UI 才能在下载过程中就看到来源与字节贡献。
+        let active_bind: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let mon_stop = Arc::new(AtomicBool::new(false));
         let monitor = {
             let path = part_path.clone();
             let dl = Arc::clone(downloaded);
             let stop = Arc::clone(&mon_stop);
+            let bind = Arc::clone(&active_bind);
+            let pg = Arc::clone(progress);
             thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     if let Ok(meta) = std::fs::metadata(&path) {
                         // 不越过 total：服务端多给字节时不让 UI 超过 100%。
-                        dl.store(meta.len().min(total), Ordering::Release);
+                        let len = meta.len().min(total);
+                        dl.store(len, Ordering::Release);
+                        if let Some(ip) = bind.lock().ok().and_then(|g| g.clone()) {
+                            if let Ok(mut m) = pg.lock() {
+                                m.clear();
+                                m.insert(ip, vec![len]);
+                            }
+                        }
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
@@ -663,9 +680,16 @@ fn run_download(
         let mut candidates: Vec<Option<String>> = egress.iter().cloned().map(Some).collect();
         candidates.push(None);
         let mut last_err: Option<HttpError> = None;
+        let mut used_bind: Option<Option<String>> = None;
         for bind in candidates {
             if cancel.load(Ordering::Acquire) {
                 break;
+            }
+            // 每次尝试都从零记录：失败链路的部分字节不能算作它的贡献。
+            *active_bind.lock().expect("active bind lock") = bind.clone();
+            if let Ok(mut m) = progress.lock() {
+                m.clear();
+                m.insert(bind.clone().unwrap_or_default(), vec![0]);
             }
             file.set_len(0)
                 .map_err(|e| anyhow::anyhow!("单流重试前截断失败: {e}"))?;
@@ -681,6 +705,7 @@ fn run_download(
                 Some(cancel.as_ref()),
             ) {
                 Ok(()) => {
+                    used_bind = Some(bind);
                     last_err = None;
                     break;
                 }
@@ -716,6 +741,12 @@ fn run_download(
             return Err(anyhow::anyhow!(
                 "单流下载字节数不符: {written}/{total}（服务端响应不完整）"
             ));
+        }
+        // 监控线程最后 50ms 可能少采一次，完成时以真实落盘字节为准覆盖。
+        {
+            let mut m = progress.lock().expect("progress lock");
+            m.clear();
+            m.insert(used_bind.flatten().unwrap_or_default(), vec![written]);
         }
         downloaded.store(total, Ordering::Release);
     }
