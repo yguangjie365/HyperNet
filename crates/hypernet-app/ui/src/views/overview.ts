@@ -42,7 +42,6 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
   const name = h('div', { class: 'card-name' }, l.name)
   const state = h('span', { class: 'card-state' })
   const kind = h('div', { class: 'card-kind' }, l.kind)
-  const speedVal = h('div', { class: 'card-n' })
   const latVal = h('div', { class: 'card-n lat-n' })
 
   // v4.59：把原本挤在一行的网卡名/IP/IfIndex 拆成带标签的信息区，
@@ -61,10 +60,11 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
     { class: 'card' },
     h('div', { class: 'card-head' }, dot, name, state, kind),
     info,
+    // v4.62：链路卡不再重复展示「当前速率」——Hero 顶部已按链路显示实时速率，
+    // 这里再写一遍既冗余又多一次每帧 DOM 更新。只保留延迟（低频、非 Hero 覆盖）。
     h(
       'div',
       { class: 'card-metrics' },
-      h('div', { class: 'metric' }, h('div', { class: 'card-k' }, '当前速率'), speedVal),
       h('div', { class: 'metric' }, h('div', { class: 'card-k' }, '延迟'), latVal),
     ),
   )
@@ -87,8 +87,6 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void; id: string
     indexVal.textContent = v.ifIndex > 0 ? `IfIndex ${v.ifIndex}` : '—'
     indexVal.title = v.guid ? `GUID ${v.guid}` : '无接口 GUID'
 
-    const { v: sv, u: su } = splitSpeed(v.speed)
-    replace(speedVal, sv, h('small', null, su))
     replace(latVal, v.latencyMs == null ? '—' : String(v.latencyMs), h('small', null, v.latencyMs == null ? '' : 'ms'))
     // v4.58 UX：与链路详情页一致，"—"要说明来源，避免误以为是加载失败。
     latVal.title = v.latencyMs == null

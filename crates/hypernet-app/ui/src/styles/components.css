@@ -282,19 +282,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* v4.62：链路卡只保留延迟一项（速率已在 Hero 展示），单列避免右侧留空。 */
 .card-metrics {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
+  grid-template-columns: 1fr;
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
 }
 .metric {
   min-width: 0;
-}
-.metric + .metric {
-  border-left: 1px solid var(--border-subtle);
-  padding-left: 14px;
 }
 .card-k {
   font-family: var(--font-mono);
