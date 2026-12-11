@@ -245,7 +245,8 @@ pub fn install(exe: &Path) -> Result<()> {
 /// 把当前（安装者）用户 SID 写入 `%ProgramData%\HyperNet\install.sid`（N-02）。
 ///
 /// 管道 DACL 据此只授予该用户读写，而非所有交互用户。写入失败不阻断安装，
-/// `installed_sddl()` 会回退为默认 IU，保持可用性。
+/// 但服务模式的 DACL 随之 fail-closed（仅 SYSTEM/管理员，不回退 IU）并记录告警，
+/// 需重新执行 `--install` 恢复安装用户访问；见 `pipe::service_sddl()` 与 `server.rs::accept_loop`。
 fn record_install_sid() -> anyhow::Result<()> {
     let Some(sid) = crate::process::current_user_sid() else {
         anyhow::bail!("无法获取安装用户 SID，管道 DACL 将无法收紧");
