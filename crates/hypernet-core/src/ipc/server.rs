@@ -573,6 +573,34 @@ fn dispatch(
                     "proxy_port 不能为 0",
                 );
             }
+            // v4.57：数据面已在运行时，链路开关变化只重建内置代理出口池，
+            // 不重启 tun2socks / 重装路由。此分支必须排在**所有"改系统配置"
+            // 的前置校验之前**（提权 / tun_name 字符 / N-16 同名 / tun_ip）——
+            // 在线换出口一个都不碰。旧实现把它排在 N-16 之后，TUN 模式下拨
+            // 开关先撞同名检查：tun2socks 创建的 TUN 描述为 "tun2socks Tunnel"，
+            // 若 looks_virtual 未收录该关键字就被当成物理网卡，于是"自己撞自己"
+            // 返回 invalid params，update_egress 根本没机会执行。
+            if state.tunnel.status().running {
+                match state
+                    .tunnel
+                    .update_egress(&params.if_indices, params.proxy_port)
+                {
+                    Ok(st) => {
+                        return proto::Response::ok(
+                            req.id.clone(),
+                            serde_json::to_value(tunnel_status_result(&st))
+                                .unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => {
+                        return proto::Response::err(
+                            req.id.clone(),
+                            proto::errors::INTERNAL,
+                            format!("在线更换出口失败: {e:#}"),
+                        )
+                    }
+                }
+            }
             if params.tun_name.is_empty() || params.tun_name.len() > 32 {
                 return proto::Response::err(
                     req.id.clone(),
@@ -674,33 +702,6 @@ fn dispatch(
                 cfg.if_indices,
                 cfg.tun2socks_path.as_deref().unwrap_or("<默认路径解析>")
             ));
-            // M-01：数据面已在运行时，链路开关变化只重建内置代理出口池，
-            // 不重启 tun2socks / 重装路由。原实现直接调 tunnel.start()，而它对
-            // Phase::Running 无条件 bail，导致 set_link_indices 在 TUN 模式下
-            // 必然失败、UI 仅 console.warn 静默吞掉——"禁用 LAN 仍走 LAN"。
-            // 注意：上面的提权/tun_name/tun_ip 校验针对的是"改系统配置"，
-            // 在线换出口不碰这些，但保留校验也无害（cfg 来自同一份配置）。
-            if state.tunnel.status().running {
-                match state
-                    .tunnel
-                    .update_egress(&cfg.if_indices, cfg.proxy_port)
-                {
-                    Ok(st) => {
-                        return proto::Response::ok(
-                            req.id.clone(),
-                            serde_json::to_value(tunnel_status_result(&st))
-                                .unwrap_or_default(),
-                        )
-                    }
-                    Err(e) => {
-                        return proto::Response::err(
-                            req.id.clone(),
-                            proto::errors::INTERNAL,
-                            format!("在线更换出口失败: {e:#}"),
-                        )
-                    }
-                }
-            }
             // 注意：这是耗时操作（等适配器 + DAD 约 4~6s），客户端超时要给足
             match state.tunnel.start(&cfg) {
                 Ok(st) => proto::Response::ok(

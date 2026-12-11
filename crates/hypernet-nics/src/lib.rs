@@ -293,6 +293,29 @@ pub struct BindResult {
 // 网卡枚举
 // ---------------------------------------------------------------------------
 
+/// 依据网卡名与描述判定是否为虚拟网卡（纯函数，便于无 Win32 依赖地单测）。
+///
+/// v4.57：关键字表补 `tun2socks`。tun2socks 创建的 Wintun 适配器描述为
+/// "tun2socks Tunnel"，原表只有 wintun/tap-windows 等关键字，恰好不含它，
+/// 导致 Core 的 N-16 同名检查把正在运行的 TUN 自己误判为物理网卡而拒绝
+/// 链路下发；同时让"允许同名残留 TUN（重启场景）"的设计真正生效。
+pub fn classify_looks_virtual(name: &str, description: &str) -> bool {
+    let s = format!("{} {}", name, description).to_ascii_lowercase();
+    [
+        "virtual",
+        "vethernet",
+        "vmware",
+        "virtualbox",
+        "tap-windows",
+        "wintun",
+        "tun2socks",
+        "hyper-v",
+        "wsl",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
+}
+
 /// 枚举系统全部网卡（含虚拟网卡），用于候选筛选与 Wintun IfIndex 对照。
 pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
     let mut size = 15_000u32;
@@ -362,21 +385,7 @@ pub fn enumerate_adapters() -> Result<Vec<Adapter>> {
             ua = u.next;
         }
 
-        let looks_virtual = {
-            let s = format!("{} {}", name, description).to_ascii_lowercase();
-            [
-                "virtual",
-                "vethernet",
-                "vmware",
-                "virtualbox",
-                "tap-windows",
-                "wintun",
-                "hyper-v",
-                "wsl",
-            ]
-            .iter()
-            .any(|k| s.contains(k))
-        };
+        let looks_virtual = classify_looks_virtual(&name, &description);
 
         adapters.push(Adapter {
             if_index: a.if_index,
@@ -577,3 +586,21 @@ pub fn set_unicast_if(socket: &Socket, if_index: u32, byte_order: ByteOrder) -> 
 
 /// 无效套接字常量（供外部诊断使用）。
 pub const SOCKET_INVALID: isize = INVALID_SOCKET;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v457_tun2socks_adapter_is_virtual() {
+        // v4.57：tun2socks 创建的 Wintun 适配器必须识别为虚拟网卡。
+        // 这正是 N-16 同名检查误判的根源——实测网卡描述为 "tun2socks Tunnel"。
+        assert!(classify_looks_virtual("HyperNet", "tun2socks Tunnel"));
+        // 原有关键字仍需生效，防止回归。
+        assert!(classify_looks_virtual("Ethernet", "Wintun Virtual Adapter"));
+        assert!(classify_looks_virtual("vEthernet", "Hyper-V Virtual Ethernet Adapter"));
+        // 真实物理网卡不应被误判为虚拟（否则 N-16 同名防护被架空）。
+        assert!(!classify_looks_virtual("以太网", "Realtek PCIe GbE Family Controller"));
+        assert!(!classify_looks_virtual("WLAN", "Intel(R) Wi-Fi 6 AX200 160MHz"));
+    }
+}
