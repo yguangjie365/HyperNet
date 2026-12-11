@@ -826,3 +826,10 @@ P1 剩余核心项一次做完，单测 20→28：
 - **暗色**：文字、卡片面、进度轨道、选中态、边框与链路色整体提亮。实测正文/背景 14.6:1、次要 10.2:1、三级 7.65:1（卡片上 6.95:1），卡片/控件边界 ≥3:1，链路文字 ≥7.6:1；浅色主题配色不变，仅继承排版改动。
 - **设计上下文**：项目根目录新增 `.impeccable.md`（精密仪表 / AA 高对比），`Doc/UI设计规范.md` 增加 §13 v1.2 修订。
 - **验证**：`tsc --noEmit && vite build` 通过；浏览器实测总览、下载接管（含密集连接表格）与设置页在暗/亮两主题下无溢出、无截断；release 重建 `hypernet-app`，v4.47 安装包 `HyPerNet-0.1.0-v4.47-setup.exe` 编译成功（7.88 MB，SHA256 `8623AF03D43B44FDA2D4F498454D4B9EB8FA1FC64D62B3A601B268DE44EF06ED`）。
+
+## v4.48 UI 实现缺口与语义 token 收口（2026-12-11）
+
+- **补齐实现**：Hero `gain-badge` 从裸文本改为琥珀 chip（>1.05 才显示）；设置页端口输入改用 `.inp-sm`（可见边界 + focus 环），新增 `.pathline` 只读路径行 + 复制/打开文件夹按钮，`.btn.sm` 替代未定义的 `.btn.small`；「保存位置」不再二次截断目录（此前显示为 `D:`）。
+- **错误态**：TUN 错误改为 `.notice-err`（危险色 + 图标 + `role="alert"`），系统代理失败改为 `.ds.is-error`，失败标签统一 `.tag.err`；琥珀只保留警告语义。
+- **token 分级**：新增 `--border-card` / `--control-border`，容器边框与控件边框分离（浅色控件 3.02–3.26:1）；新增 `.tag.ok/.warn/.err/.neutral`，`.tag.a/.b/.c` 只用于链路身份；新增 `--radius-card` 统一 10px 圆角；浅色 `--accent` 调为 `#b45309`（白字 5.02:1）、`--danger` 调为 `#b91c1c`（淡底 5.91:1）。
+- **验证**：`tsc --noEmit && vite build` 通过；浏览器实测 P1/P5 在暗/亮主题下增益徽章、端口输入、路径行与小按钮均正常呈现；release 重建 `hypernet-app`，v4.48 安装包 `HyPerNet-0.1.0-v4.48-setup.exe` 编译成功（7.88 MB，SHA256 `C30E034FE1801B927770695814DA23A333B243C2A181EDBBCB21CF75F07118B7`）。

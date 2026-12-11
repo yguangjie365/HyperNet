@@ -76,6 +76,22 @@
   color: var(--link-c-text);
   background: var(--link-c-bg);
 }
+/* 状态语义标签：a/b/c 只保留给链路身份，状态一律走下面四个变体 */
+.tag.ok {
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+  background: var(--ok-bg);
+}
+.tag.warn {
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+  background: var(--warn-bg);
+}
+.tag.err {
+  border-color: var(--danger-border);
+  color: var(--danger);
+  background: var(--danger-bg);
+}
 
 /* ---------- 按钮 ---------- */
 .btn {
@@ -122,14 +138,37 @@
 .btn.dgr:hover {
   filter: brightness(1.1);
 }
+.btn.sm {
+  height: 30px;
+  padding: 0 10px;
+  font-size: calc(11.5px * var(--ui-font-scale));
+}
 .btn:disabled {
   opacity: 0.45;
 }
 
+/* Hero 增益徽章：仅在聚合增益 > 1.05 时显示 */
+.gain-badge {
+  display: inline-block;
+  margin-top: 10px;
+  padding: 4px 9px;
+  border-radius: var(--radius-md);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-family: var(--font-mono);
+  font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
+  font-weight: var(--fw-medium);
+  letter-spacing: 0.06em;
+}
+.gain-badge[hidden] {
+  display: none;
+}
+
 /* ---------- 卡片 ---------- */
 .card {
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-card);
   background: var(--bg-secondary);
   padding: 14px 16px 20px;
   position: relative;
@@ -276,8 +315,8 @@
 
 /* ---------- 表格 ---------- */
 .tbl {
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-card);
   overflow: hidden;
   background: var(--bg-secondary);
 }
@@ -376,8 +415,8 @@
 
 /* ---------- 面板（设置类可分组容器） ---------- */
 .panel {
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-card);
   background: var(--bg-secondary);
   overflow: hidden;
 }
@@ -423,7 +462,7 @@
 .seg {
   display: inline-flex;
   background: var(--input-bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-lg);
   padding: 3px;
   gap: 2px;
@@ -495,7 +534,7 @@
 .inp {
   height: 34px;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   background: var(--input-bg);
   display: flex;
   align-items: center;
@@ -529,6 +568,56 @@
   font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
   color: var(--text-tertiary);
   white-space: nowrap;
+}
+/* 小号数字输入：设置页端口等紧凑表单 */
+.inp-sm {
+  height: 28px;
+  width: 76px;
+  flex: none;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--control-border);
+  background: var(--input-bg);
+  color: var(--text);
+  padding: 0 7px;
+  font-family: var(--font-mono);
+  font-size: calc(11.5px * var(--ui-font-scale));
+  font-variant-numeric: tabular-nums;
+}
+.inp-sm:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 15%, transparent);
+}
+/* 只读路径行：不是输入框，避免暗示可编辑 */
+.pathline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  width: 100%;
+  padding: 0 7px 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-card);
+  background: var(--input-bg);
+}
+.pathline .path-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: calc(11.5px * var(--ui-font-scale));
+  color: var(--text-secondary);
+  user-select: text;
+}
+.desc-sm {
+  font-size: calc(11px * var(--ui-font-scale));
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+.lat-n {
+  font-size: calc(14px * var(--ui-font-scale));
 }
 
 /* ---------- 滑块 ---------- */
@@ -565,7 +654,7 @@
   gap: 9px;
   padding: 11px 14px;
   border-radius: 9px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-card);
   background: var(--bg-secondary);
   font-size: calc(11.5px * var(--ui-font-scale));
   color: var(--text-secondary);
@@ -583,6 +672,38 @@
 .note b {
   color: var(--text);
   font-weight: var(--fw-semibold);
+}
+.notice-err {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: max(10.5px, calc(10px * var(--ui-font-scale)));
+  line-height: 1.5;
+  user-select: text;
+}
+.notice-err svg {
+  width: 13px;
+  height: 13px;
+  margin-top: 2px;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  fill: none;
+}
+.ds.is-error,
+.meta.is-error {
+  color: var(--danger);
+  font-weight: var(--fw-medium);
+}
+.meta.is-ok {
+  color: var(--ok-text);
 }
 
 /* ---------- 空状态 ---------- */

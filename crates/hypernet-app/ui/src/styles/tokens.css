@@ -34,12 +34,15 @@
   --text-secondary: #c6cace;
   --text-tertiary: #aab0b5;
 
-  --border: #626b72;
-  --border-subtle: #353c41;
+  /* 装饰性容器边界（卡片/表格/面板）与控件边界（输入/开关/分段）分级 */
+  --border-card: #343b40;
+  --border: var(--border-card);
+  --control-border: #626b72;
+  --border-subtle: #2e3438;
   --border-strong: #707980;
 
   --hero-bg: linear-gradient(180deg, #24282b 0%, #1b1e20 100%);
-  --hero-border: #626b72;
+  --hero-border: var(--border-card);
 
   --link-a: #61bdae;
   --link-a-bg: #253833;
@@ -56,9 +59,19 @@
   --link-c-border: #687ea9;
   --link-c-text: #bbc9e8;
 
+  /* 状态语义色：与链路身份色解耦，避免 tag.a/b 同时表达两种含义 */
+  --ok: #61bdae;
+  --ok-bg: #253833;
+  --ok-border: #628b82;
+  --ok-text: #93d8ca;
+  --warn: #e3b15d;
+  --warn-bg: #392e1e;
+  --warn-border: #94783a;
+  --warn-text: #f2c879;
+
   --neutral: #aab0b5;
   --neutral-bg: #2e3336;
-  --neutral-border: #626b72;
+  --neutral-border: var(--control-border);
   --neutral-text: #c2c7cb;
 
   --accent: #d8a44c;
@@ -83,6 +96,7 @@
   --radius-md: 6.4px;
   --radius-lg: 8px;
   --radius-xl: 11.2px;
+  --radius-card: 10px;
 
   --font-sans: 'Manrope', -apple-system, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'Roboto Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
@@ -104,7 +118,7 @@
 /* ---------- 浅色 ---------- */
 :root[data-theme='light'] {
   --bg: #ffffff;
-  --bg-secondary: #fafafa;
+  --bg-secondary: #f6f6f7;
   --bg-tertiary: #f0f0f0;
   --input-bg: #ffffff;
   --track-bg: #e4e4e6;
@@ -114,12 +128,14 @@
   --text-secondary: #6e6e73;
   --text-tertiary: #737377;
 
-  --border: #e0e0e2;
-  --border-subtle: #ececee;
-  --border-strong: #b9b9bb;
+  --border-card: #d8d8dc;
+  --border: var(--border-card);
+  --control-border: #8e8e93;
+  --border-subtle: #e8e8ea;
+  --border-strong: #6e6e73;
 
   --hero-bg: linear-gradient(180deg, #fbfbfc 0%, #f4f5f7 100%);
-  --hero-border: #e2e4e8;
+  --hero-border: var(--border-card);
 
   --link-a: #1f8a70;
   --link-a-bg: #e6f6f2;
@@ -136,15 +152,24 @@
   --link-c-border: #cbd3ed;
   --link-c-text: #374984;
 
+  --ok: #1f8a70;
+  --ok-bg: #e6f6f2;
+  --ok-border: #b8e6dc;
+  --ok-text: #0e6b54;
+  --warn: #b45309;
+  --warn-bg: #fef3c7;
+  --warn-border: #d9a441;
+  --warn-text: #92400e;
+
   --neutral: #6b7280;
   --neutral-bg: #f3f4f6;
-  --neutral-border: #e5e7eb;
+  --neutral-border: var(--control-border);
   --neutral-text: #4b5563;
 
-  --accent: #d97706;
+  --accent: #b45309;
   --accent-onsolid: #ffffff;
   --success: #1f8a70;
-  --danger: #dc2626;
+  --danger: #b91c1c;
   --danger-bg: #fef2f2;
   --danger-border: #fecaca;
   --node-accent: #5f6e78;

@@ -1,11 +1,14 @@
 /** P5 设置：链路管理 / 下载阈值 / 下载行为 / 流量入口 / 服务与权限 / 外观。 */
 
-import { h, replace } from '../lib/dom'
+import { h, icon, replace } from '../lib/dom'
 import { app } from '../lib/app'
 import { linkColor } from '../lib/link'
 import { fmtSpeed } from '../lib/format'
 import type { LinkId, Snapshot } from '../lib/types'
 import type { View } from './types'
+
+const IC_ALERT =
+  '<circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="13"/><line x1="12" y1="16" x2="12.01" y2="16"/>'
 
 function weightSeg(current: number, onChange: (w: number) => void): HTMLElement {
   const seg = h('div', { class: 'seg' })
@@ -46,22 +49,42 @@ export function createSettings(): View {
   const thValue = h('div', { class: 'meta' }, '由浏览器扩展设置')
   const thDesc = h(
     'div',
-    { style: { fontSize: '11px', color: 'var(--text-secondary)', lineHeight: '1.6' } },
+    { class: 'desc-sm' },
     '接管阈值在浏览器扩展选项页设置（默认 100 MiB）。小于阈值由浏览器原生下载；大于阈值由 HyPerNet 接管并多链路分块。',
   )
 
   // 保存位置：真实显示最近一次接管任务的落盘目录（来自 download.list），
   // 而非写死的 D:\Downloads。无任务时提示由浏览器下载目录决定。
-  const savePathInput = h('input', {
-    value: '暂无接管任务 · 由浏览器下载目录决定',
-    readonly: true,
-    'aria-label': '保存位置',
-  }) as HTMLInputElement
+  const savePathText = h(
+    'span',
+    { class: 'path-text', title: '最近一次接管任务的保存目录' },
+    '暂无接管任务 · 由浏览器下载目录决定',
+  )
   let latestSaveDir = ''
+  const copyPathBtn = h(
+    'button',
+    {
+      class: 'btn sm ghost',
+      title: '复制保存目录',
+      onclick: () => void (async () => {
+        if (!latestSaveDir) return
+        try {
+          await navigator.clipboard.writeText(latestSaveDir)
+          copyPathBtn.textContent = '已复制'
+          window.setTimeout(() => (copyPathBtn.textContent = '复制'), 1200)
+        } catch {
+          copyPathBtn.textContent = '复制失败'
+          window.setTimeout(() => (copyPathBtn.textContent = '复制'), 1200)
+        }
+      })(),
+    },
+    '复制',
+  ) as HTMLButtonElement
+  copyPathBtn.disabled = true
   const openFolderBtn = h(
     'button',
     {
-      class: 'btn small',
+      class: 'btn sm ghost',
       title: '在文件管理器中打开最近任务的保存目录',
       onclick: () => void (async () => {
         if (!latestSaveDir) return
@@ -97,11 +120,11 @@ export function createSettings(): View {
   paintTheme()
 
   // 服务状态
-  const coreTag = h('span', { class: 'tag a' }, '运行中')
+  const coreTag = h('span', { class: 'tag ok' }, '运行中')
   // T-15：面板头由真实 Core 状态驱动，Core 未运行时不再写死「健康」。
-  const healthTag = h('div', { class: 'meta', style: { color: 'var(--link-a-text)' } }, '检测中')
+  const healthTag = h('div', { class: 'meta is-ok' }, '检测中')
   const tunnelTag = h('span', { class: 'tag' }, '已停止')
-  const tunnelBtn = h('button', { class: 'btn small', onclick: () => void toggleTunnel() }, '启动')
+  const tunnelBtn = h('button', { class: 'btn sm sec', onclick: () => void toggleTunnel() }, '启动')
   const tunnelNote = h('div', { class: 'ds' }, '')
   // 流量入口区的 TUN 开关与「服务与权限」区的启动按钮共用同一真实逻辑，
   // 不再是一个点了没反应的假开关。
@@ -121,19 +144,12 @@ export function createSettings(): View {
   let sysProxyOn = localStorage.getItem(SYS_PROXY_KEY) === '1'
   let sysProxyBusy = false
   const sysProxyPortInput = h('input', {
+    class: 'inp-sm',
     type: 'number',
     min: '1024',
     max: '65535',
     value: String(sysProxyPort),
     'aria-label': '系统代理端口',
-    style: {
-      width: '76px',
-      background: 'var(--panel-2)',
-      color: 'var(--text)',
-      border: '1px solid var(--line)',
-      borderRadius: '4px',
-      padding: '2px 4px',
-    },
   }) as HTMLInputElement
   sysProxyPortInput.addEventListener('change', () => {
     const p = Number(sysProxyPortInput.value)
@@ -151,6 +167,12 @@ export function createSettings(): View {
       ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
       : '未启用 · HTTP/HTTPS 走直连',
   )
+  function setSysProxyStatus(text: string, error = false): void {
+    sysProxyStatus.textContent = text
+    sysProxyStatus.classList.toggle('is-error', error)
+    if (error) sysProxyStatus.setAttribute('role', 'alert')
+    else sysProxyStatus.removeAttribute('role')
+  }
 
   // 首次启动从配置文件/环境变量读取默认端口（用户手动改过则以本地值为准）
   void (async () => {
@@ -165,9 +187,9 @@ export function createSettings(): View {
       ) {
         sysProxyPort = cfg.proxy_port
         sysProxyPortInput.value = String(sysProxyPort)
-        sysProxyStatus.textContent = sysProxyOn
+        setSysProxyStatus(sysProxyOn
           ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
-          : '未启用 · HTTP/HTTPS 走直连'
+          : '未启用 · HTTP/HTTPS 走直连')
       }
     } catch {
       /* 配置读取失败时保留默认 8080 */
@@ -192,9 +214,9 @@ export function createSettings(): View {
       } else {
         localStorage.removeItem(SYS_PROXY_ENABLED_PORT_KEY)
       }
-      sysProxyStatus.textContent = st.enabled
+      setSysProxyStatus(st.enabled
         ? `已启用 · ${st.server || `127.0.0.1:${sysProxyPort}`}（HTTP/HTTPS）`
-        : '未启用 · HTTP/HTTPS 走直连'
+        : '未启用 · HTTP/HTTPS 走直连')
       localStorage.setItem(SYS_PROXY_KEY, st.enabled ? '1' : '0')
     } catch {
       /* 非 Tauri 环境保留 localStorage 意图值 */
@@ -206,7 +228,7 @@ export function createSettings(): View {
     const target = !sysProxyOn
     const port = Number(sysProxyPortInput.value)
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-      sysProxyStatus.textContent = '端口无效（1024-65535）'
+      setSysProxyStatus('端口无效（1024-65535）', true)
       sysProxySw.classList.toggle('on', sysProxyOn)
       return
     }
@@ -214,7 +236,7 @@ export function createSettings(): View {
     localStorage.setItem(SYS_PROXY_PORT_KEY, String(port))
     sysProxyBusy = true
     sysProxySw.classList.toggle('on', target)
-    sysProxyStatus.textContent = target ? '正在启用…' : '正在关闭…'
+    setSysProxyStatus(target ? '正在启用…' : '正在关闭…')
     try {
       const mod = await import('@tauri-apps/api/core')
       if (target) {
@@ -231,12 +253,12 @@ export function createSettings(): View {
       }
       sysProxyOn = target
       localStorage.setItem(SYS_PROXY_KEY, target ? '1' : '0')
-      sysProxyStatus.textContent = target
+      setSysProxyStatus(target
         ? `已启用 · 127.0.0.1:${port}（HTTP/HTTPS）`
-        : '未启用 · HTTP/HTTPS 走直连'
+        : '未启用 · HTTP/HTTPS 走直连')
     } catch (e) {
       sysProxySw.classList.toggle('on', sysProxyOn)
-      sysProxyStatus.textContent = `切换失败：${e instanceof Error ? e.message : String(e)}`
+      setSysProxyStatus(`切换失败：${e instanceof Error ? e.message : String(e)}`, true)
     } finally {
       sysProxyBusy = false
     }
@@ -263,20 +285,26 @@ export function createSettings(): View {
     paintTunnelError()
   }
 
-  /** 把 TUN 启动失败原因直接显示在设置页（不 silent 吞错）。 */
-  function paintTunnelError(): void {
-    if (!tunnelError) {
-      tunnelNote.textContent = ''
-      tunnelNote.style.color = ''
+  /** 错误信息用危险色 + 图标 + role=alert，避免三级灰/琥珀色被漏看。 */
+  function setTunnelErrorNote(message: string): void {
+    if (!message) {
+      tunnelNote.replaceChildren()
+      tunnelNote.className = 'ds'
+      tunnelNote.removeAttribute('role')
       return
     }
-    tunnelTag.textContent = '启动失败'
-    tunnelTag.className = 'tag b'
-    tunnelTag.title = tunnelError
-    tunnelNote.textContent = tunnelError
-    tunnelNote.style.color = '#ff8a8a'
+    tunnelNote.replaceChildren(icon(IC_ALERT, 13, 1.7), document.createTextNode(message))
+    tunnelNote.className = 'notice-err'
+    tunnelNote.setAttribute('role', 'alert')
   }
-  const pipeTag = h('span', { class: 'tag a' }, '已连接')
+  /** 把 TUN 启动失败原因直接显示在设置页（不 silent 吞错）。 */
+  function paintTunnelError(): void {
+    tunnelTag.textContent = '启动失败'
+    tunnelTag.className = 'tag err'
+    tunnelTag.title = tunnelError
+    setTunnelErrorNote(tunnelError)
+  }
+  const pipeTag = h('span', { class: 'tag ok' }, '已连接')
   const runningModeTag = h('span', { class: 'tag' }, '未运行')
   // 出口池健康行（P1）：每出口 busy/冷却状态，由 tunnel.status 的 egress 快照驱动
   const egressDs = h('div', { class: 'ds' }, '出口池未运行')
@@ -317,7 +345,7 @@ export function createSettings(): View {
           'div',
           { class: 'field' },
           h('div', { class: 'fl' }, '保存位置'),
-          h('div', { class: 'inp' }, savePathInput, h('div', { class: 'rt' }, openFolderBtn)),
+          h('div', { class: 'pathline' }, savePathText, copyPathBtn, openFolderBtn),
         ),
         h(
           'div',
@@ -335,7 +363,7 @@ export function createSettings(): View {
     h(
       'div',
       { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '流量入口模式'), h('div', { class: 'meta', style: { color: 'var(--link-a-text)' } }, '推荐 E1')),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lbl' }, '流量入口模式'), h('div', { class: 'meta is-ok' }, '推荐 E1')),
       h(
         'div',
         { class: 'panel-body' },
@@ -345,7 +373,7 @@ export function createSettings(): View {
           h(
             'div',
             { style: { flex: '1' } },
-            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统代理', h('span', { class: 'tag a' }, 'E1 推荐')),
+            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, '系统代理', h('span', { class: 'tag ok' }, 'E1 推荐')),
             h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, '无需管理员 · 覆盖 WinINET 的 HTTP/HTTPS'),
             h(
               'div',
@@ -455,9 +483,9 @@ export function createSettings(): View {
     if (sysOn !== sysProxyOn) {
       sysProxyOn = sysOn
       sysProxySw.classList.toggle('on', sysOn)
-      sysProxyStatus.textContent = sysOn
+      setSysProxyStatus(sysOn
         ? `已启用 · 127.0.0.1:${sysProxyPort}（HTTP/HTTPS）`
-        : '未启用 · HTTP/HTTPS 走直连'
+        : '未启用 · HTTP/HTTPS 走直连')
     }
     linkMeta.textContent = `${s.links.length} 张网卡`
     replace(
@@ -484,13 +512,13 @@ export function createSettings(): View {
     )
 
     coreTag.textContent = s.core.running ? '运行中' : '未运行'
-    coreTag.className = 'tag ' + (s.core.running ? 'a' : '')
+    coreTag.className = s.core.running ? 'tag ok' : 'tag'
     healthTag.textContent = s.core.running ? '健康' : '未连接'
-    healthTag.style.color = s.core.running ? 'var(--link-a-text)' : 'var(--danger)'
+    healthTag.className = s.core.running ? 'meta is-ok' : 'meta is-error'
     // 开机自启：如实反映 Core 运行模式，不提供假的开关。
     const isService = s.core.mode === 'service'
     runningModeTag.textContent = !s.core.running ? '未运行' : isService ? '服务模式 · 开机自启' : '控制台 · 手动启动'
-    runningModeTag.className = 'tag ' + (isService ? 'a' : '')
+    runningModeTag.className = isService ? 'tag ok' : 'tag'
     runningModeTag.title = isService
       ? 'Core 已安装为 Windows 服务，随系统启动'
       : 'Core 当前为控制台模式；执行 hypernet-core.exe --install 安装为服务后可开机自启'
@@ -502,9 +530,11 @@ export function createSettings(): View {
       : t?.error
         ? '错误'
         : '已停止'
-    tunnelTag.className = 'tag ' + (tRunning ? 'a' : t?.error ? 'b' : '')
+    tunnelTag.className = tRunning ? 'tag ok' : t?.error || tunnelError ? 'tag err' : 'tag'
     tunnelTag.title = tRunning === false && t?.error ? t.error : tunnelError
     tunnelBtn.textContent = tRunning ? '停止' : '启动'
+    // Core 侧探测到的错误同样要可见；本地操作错误优先，避免互相覆盖。
+    setTunnelErrorNote(tunnelError || t?.error || '')
     // 流量入口区的 TUN 开关与数据面真实状态同步
     entryTunnelSw.classList.toggle('on', tRunning)
     // 保存位置：从最近一次接管任务的真实落盘路径回填
@@ -512,19 +542,21 @@ export function createSettings(): View {
       .filter((t) => t.kind === 'download' && !!t.savePath && t.savePath !== 'HyPerNet 接管下载')
       .sort((a, b) => (a.kind === 'download' && b.kind === 'download' ? b.doneBytes - a.doneBytes : 0))[0]
     if (latestDl && latestDl.kind === 'download') {
-      const raw = latestDl.savePath
-      // Windows 路径形如 D:\Downloads\file.iso，去掉最后一段得到目录
-      const dir = raw.replace(/[\\/][^\\/]+$/, '') || raw
-      latestSaveDir = dir
-      savePathInput.value = dir
+      // datasource 已把 Core 的最终文件路径收敛为目录，这里直接展示，不再二次截断。
+      latestSaveDir = latestDl.savePath
+      savePathText.textContent = latestSaveDir
+      savePathText.title = latestSaveDir
+      copyPathBtn.disabled = false
       openFolderBtn.disabled = false
     } else {
       latestSaveDir = ''
-      savePathInput.value = '暂无接管任务 · 由浏览器下载目录决定'
+      savePathText.textContent = '暂无接管任务 · 由浏览器下载目录决定'
+      savePathText.title = ''
+      copyPathBtn.disabled = true
       openFolderBtn.disabled = true
     }
     pipeTag.textContent = s.core.running ? '已连接' : '断开'
-    pipeTag.className = 'tag ' + (s.core.running ? 'a' : '')
+    pipeTag.className = s.core.running ? 'tag ok' : 'tag'
     // 出口池健康（真实快照回填）
     const eg = t?.egress
     if (eg && eg.length > 0) {

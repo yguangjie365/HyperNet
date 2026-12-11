@@ -21,7 +21,7 @@ function linkCard(l: Link): { el: HTMLElement; update(l: Link): void } {
   const kind = h('div', { class: 'card-kind' }, l.kind)
   const idLine = h('div', { class: 'card-id' })
   const speedVal = h('div', { class: 'card-n' })
-  const latVal = h('div', { class: 'card-n', style: { fontSize: '14px' } })
+  const latVal = h('div', { class: 'card-n lat-n' })
 
   const el = h(
     'div',
@@ -58,12 +58,12 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
     // N-20：失败是终态，不能继续按"下载接管 + 速率"渲染。
     const isError = t.status === 'error'
     const statusTag = isError
-      ? h('span', { class: 'tag' }, '失败')
+      ? h('span', { class: 'tag err' }, '失败')
       : isDone
-        ? h('span', { class: 'tag' }, '已完成')
+        ? h('span', { class: 'tag ok' }, '已完成')
         : t.status === 'paused'
           ? h('span', { class: 'tag' }, '已暂停')
-          : h('span', { class: 'tag a' }, '下载接管')
+          : h('span', { class: 'tag ok' }, '下载接管')
     const row = h(
       'div',
       { class: `task${t.status === 'paused' || isDone || isError ? ' dim' : ''}` },
@@ -99,7 +99,7 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
     h(
       'div',
       null,
-      h('div', { class: 'nm' }, h('span', { class: 'txt' }, `${t.name} · ${t.rules > 0 ? '加速中' : '直连'}`), h('span', { class: 'tag b' }, '应用加速')),
+      h('div', { class: 'nm' }, h('span', { class: 'txt' }, `${t.name} · ${t.rules > 0 ? '加速中' : '直连'}`), h('span', { class: 'tag ok' }, '应用加速')),
       h('div', { class: 'sub' }, `${t.connections} 条连接 · ${t.exe} · ${t.rules > 0 ? '出口轮询' : '未走代理/未命中规则'}`),
     ),
     h('div', { class: 'val', style: { textAlign: 'left' } }, `${t.connections} 流`),
@@ -207,7 +207,8 @@ export function createOverview(): View {
 
     const best = active.reduce((m, l) => Math.max(m, l.speed), 0)
     const gain = best > 0 ? s.totalSpeed / best : 0
-    badge.textContent = gain > 1.05 ? `${gain.toFixed(1)}× 单链路最优` : '单链路运行中'
+    badge.hidden = gain <= 1.05
+    badge.textContent = `${gain.toFixed(1)}× 单链路最优`
 
     // 任务
     // 应用卡只在真正运行时进入"活跃任务"列表，否则总览会被未启动的
