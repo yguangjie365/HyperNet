@@ -1388,6 +1388,7 @@ name = "hypernet-app"
 version = "0.1.0"
 dependencies = [
  "hypernet-config",
+ "hypernet-ipc-auth",
  "hypernet-nics",
  "hypernet-protocol",
  "serde",
@@ -1401,6 +1402,7 @@ name = "hypernet-bridge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hypernet-ipc-auth",
  "hypernet-protocol",
  "serde",
  "serde_json",
@@ -1421,6 +1423,7 @@ dependencies = [
  "anyhow",
  "hypernet-config",
  "hypernet-downloader",
+ "hypernet-ipc-auth",
  "hypernet-nics",
  "hypernet-protocol",
  "hypernet-proxy",
@@ -1438,6 +1441,14 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hypernet-ipc-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sha2",
 ]
 
 [[package]]

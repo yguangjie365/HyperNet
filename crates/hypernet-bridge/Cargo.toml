@@ -14,4 +14,5 @@ path = "src/main.rs"
 serde.workspace = true
 serde_json.workspace = true
 hypernet-protocol = { path = "../hypernet-protocol" }
+hypernet-ipc-auth = { path = "../hypernet-ipc-auth" }
 anyhow.workspace = true

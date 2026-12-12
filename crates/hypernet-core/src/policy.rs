@@ -323,12 +323,71 @@ pub fn install(bridge: &Path) -> anyhow::Result<TrustPolicy> {
     unsafe { RegCloseKey(key) };
     result?;
 
+    // 顺带登记 Core 自身身份（客户端侧校验服务端用，防 Potato 提权）。
+    // 与 BridgeTrustPolicy 独立成键：客户端读 CoreIdentity 严格校验服务端。
+    // 此步失败不回滚 Bridge 策略（兼容无管理员/开发安装），仅告警。
+    if let Err(e) = install_core_identity() {
+        crate::logging::warn(format!(
+            "Core 身份登记失败，客户端将回退同目录校验（生产环境建议重跑 --install-policy）: {e}"
+        ));
+    }
+
     Ok(TrustPolicy {
         schema: SCHEMA_VERSION,
         bridge_path: bridge,
         bridge_sha256: digest,
         extra,
     })
+}
+
+/// 登记 Core 自身路径 + SHA256 到 HKLM `SOFTWARE\HyperNet\CoreIdentity`。
+///
+/// 客户端（Bridge/UI/CLI）连接管道后读此策略校验服务端映像；两阶段提交，
+/// 与 BridgeTrustPolicy 相同语义：先 SchemaVersion=0 失效，写完再置 1。
+pub fn install_core_identity() -> anyhow::Result<()> {
+    const CORE_POLICY_PATH: &str = "SOFTWARE\\HyperNet\\CoreIdentity";
+    let core = std::env::current_exe()
+        .map_err(|e| anyhow::anyhow!("无法取得 Core 路径: {e}"))?
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("Core 路径无效: {e}"))?;
+    let digest = sha256_file(&core)?;
+    if !valid_sha256_hex(&digest) {
+        return Err(anyhow::anyhow!("Core SHA256 计算异常"));
+    }
+
+    let key_path = wide(CORE_POLICY_PATH);
+    let mut key: isize = 0;
+    let mut disposition = 0u32;
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            key_path.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE,
+            std::ptr::null(),
+            &mut key,
+            &mut disposition,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(anyhow::anyhow!("创建 CoreIdentity 注册表项失败: Win32 {rc}（需管理员）"));
+    }
+    // 阶段 1：失效旧策略。
+    if let Err(e) = write_u32(key, VALUE_SCHEMA, 0) {
+        unsafe { RegCloseKey(key) };
+        return Err(e);
+    }
+    // 阶段 2：写路径与哈希，最后提交。
+    let result = (|| -> anyhow::Result<()> {
+        write_sz(key, "CorePath", &core.to_string_lossy())?;
+        write_sz(key, "CoreSHA256", &digest)?;
+        write_u32(key, VALUE_SCHEMA, SCHEMA_VERSION)?;
+        Ok(())
+    })();
+    unsafe { RegCloseKey(key) };
+    result
 }
 
 /// 删除策略，回退到开发期同目录规则。

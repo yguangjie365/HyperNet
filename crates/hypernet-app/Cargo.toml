@@ -16,5 +16,6 @@ tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 hypernet-protocol = { path = "../hypernet-protocol" }
+hypernet-ipc-auth = { path = "../hypernet-ipc-auth" }
 hypernet-config = { path = "../hypernet-config" }
 hypernet-nics = { path = "../hypernet-nics" }

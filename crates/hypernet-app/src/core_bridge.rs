@@ -87,6 +87,10 @@ fn rpc_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value
             }
             format!("无法连接管道（Core 未运行？）: {e}")
         })?;
+    // 服务端身份认证（防 Potato 提权）：必须在发送任何字节之前完成。
+    // 失败即断开，不给伪造服务端读到 hello/auth 的机会。
+    hypernet_ipc_auth::verify_pipe_server_file(&file)
+        .map_err(|e| format!("Core 管道服务端身份认证失败，已断开（未发送任何数据）: {e:#}"))?;
     let mut writer = file.try_clone().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(file);
 

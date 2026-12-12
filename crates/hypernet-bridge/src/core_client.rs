@@ -47,6 +47,13 @@ fn call_core(method: &str, params: serde_json::Value) -> Result<serde_json::Valu
         .write(true)
         .open(proto::CORE_PIPE_PATH)
         .with_context(|| format!("无法连接 Core 管道 {}（Core 是否运行？）", proto::CORE_PIPE_PATH))?;
+
+    // 服务端身份认证（防 Potato 提权）：必须在发送任何字节之前完成。
+    // 若连到攻击者抢占的管道，下面的 hello/auth 帧会被恶意服务端读到，
+    // 从而满足 ImpersonateNamedPipeClient 的「先读一条消息」前提。
+    hypernet_ipc_auth::verify_pipe_server_file(&file)
+        .context("Core 管道服务端身份认证失败，已断开（未发送任何数据）")?;
+
     let mut writer = file.try_clone()?;
     let mut reader = BufReader::new(file);
 

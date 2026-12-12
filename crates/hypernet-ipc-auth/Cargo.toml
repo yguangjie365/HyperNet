@@ -1,0 +1,11 @@
+[package]
+name = "hypernet-ipc-auth"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "客户端侧命名管道服务端身份认证（防 Potato 类本地提权）"
+
+[dependencies]
+anyhow.workspace = true
+sha2 = "0.11"

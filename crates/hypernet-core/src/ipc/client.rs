@@ -73,13 +73,21 @@ fn handshake(w: &mut impl Write, r: &mut impl BufRead) -> Result<proto::HelloRes
     Ok(result)
 }
 
-/// 跑一遍握手 → ping → status，任一失败即报错。
-pub fn smoke_test(pipe_path: &str) -> Result<()> {
+/// 打开管道并校验服务端身份（发任何字节之前）。
+fn open_verified(pipe_path: &str) -> Result<std::fs::File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(pipe_path)
         .with_context(|| format!("无法连接管道 {pipe_path}（Core 是否在运行？）"))?;
+    hypernet_ipc_auth::verify_pipe_server_file(&file)
+        .context("Core 管道服务端身份认证失败，已断开（未发送任何数据）")?;
+    Ok(file)
+}
+
+/// 跑一遍握手 → ping → status，任一失败即报错。
+pub fn smoke_test(pipe_path: &str) -> Result<()> {
+    let file = open_verified(pipe_path)?;
     let mut writer = file.try_clone()?;
     let mut reader = BufReader::new(file);
 
@@ -165,11 +173,7 @@ pub fn smoke_test(pipe_path: &str) -> Result<()> {
 
 /// 请求控制台模式的服务端退出（服务模式会拒绝）。
 pub fn request_shutdown(pipe_path: &str) -> Result<()> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_path)
-        .with_context(|| format!("无法连接管道 {pipe_path}（Core 是否在运行？）"))?;
+    let file = open_verified(pipe_path)?;
     let mut writer = file.try_clone()?;
     let mut reader = BufReader::new(file);
 
@@ -194,11 +198,7 @@ pub fn request_shutdown(pipe_path: &str) -> Result<()> {
 /// 通用 RPC 调用：握手一次，然后执行指定方法。
 fn rpc_call(pipe_path: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
     eprintln!("[cli] 连接管道…");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_path)
-        .with_context(|| format!("无法连接管道 {pipe_path}（Core 是否在运行？）"))?;
+    let file = open_verified(pipe_path)?;
     eprintln!("[cli] 已连接");
     let mut writer = file.try_clone()?;
     let mut reader = BufReader::new(file);

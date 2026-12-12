@@ -12,6 +12,7 @@ members = [
     "crates/hypernet-proxy-probe",
     "crates/hypernet-bridge",
     "crates/hypernet-downloader",
+    "crates/hypernet-ipc-auth",
 ]
 
 [workspace.package]
