@@ -3,7 +3,7 @@ name = "hypernet-mpt"
 version = "0.1.0-prototype"
 edition = "2021"
 authors = ["HyperNet Dev"]
-license = "Proprietary"
+license = "Apache-2.0"
 description = "E3 prototype: multipath QUIC tunnel (Windows client + Linux VPS server). NOT part of the main workspace."
 
 # 独立原型：显式空 workspace，避免被主仓 workspace 接管构建。
