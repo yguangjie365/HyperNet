@@ -15,7 +15,7 @@
 //!
 //! 本 crate 只做身份核验，不读/写管道数据，调用方负责在认证失败时立即断开。
 
-use std::ffi::OsString;
+use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,39 @@ pub struct ServerIdentity {
 }
 
 // Kernel32 FFI（手写，延续 hypernet-core::ipc::pipe 的做法避免 windows-rs 版本漂移）。
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> isize;
+    fn OpenServiceW(scm: isize, name: *const u16, access: u32) -> isize;
+    fn QueryServiceStatusEx(
+        service: isize,
+        level: u32,
+        buffer: *mut c_void,
+        size: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn CloseServiceHandle(handle: isize) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ServiceStatusProcess {
+    service_type: u32,
+    current_state: u32,
+    controls: u32,
+    win32_exit: u32,
+    service_exit: u32,
+    check_point: u32,
+    wait_hint: u32,
+    process_id: u32,
+    tag: u32,
+}
+
+const SC_MANAGER_CONNECT: u32 = 0x0001;
+const SERVICE_QUERY_STATUS: u32 = 0x0004;
+const SC_STATUS_PROCESS_INFO: u32 = 0;
+const SERVICE_RUNNING: u32 = 4;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetNamedPipeServerProcessId(pipe: RawHandle, pid: *mut u32) -> i32;
@@ -60,14 +93,66 @@ pub fn verify_pipe_server(handle: RawHandle) -> Result<ServerIdentity> {
     if pid == 0 {
         bail!("管道服务端 PID 为 0，拒绝连接");
     }
-    let image = process_image_path(pid).ok_or_else(|| anyhow!("无法取得服务端 PID={pid} 映像路径"))?;
-    verify_server_image(&image)?;
-    Ok(ServerIdentity { pid, image_path: image })
+    // 服务模式下 Core 以 SYSTEM 运行：非管理员 UI 无法读其映像路径
+    //（OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) 被进程 DACL 拒绝）。
+    // 回退：核对管道对端 PID 是否就是 HyperNetCore 服务进程——PID 唯一占用，
+    // 这是比路径更精确的"对端就是 Core 服务"证明，且服务状态普通用户可读。
+    match process_image_path(pid) {
+        Some(image) => {
+            verify_server_image(&image)?;
+            Ok(ServerIdentity { pid, image_path: image })
+        }
+        None => {
+            let core_pid = core_service_pid()
+                .ok_or_else(|| anyhow!("无法取得服务端 PID={pid} 映像路径，且无法核对 Core 服务 PID"))?;
+            if core_pid != pid {
+                bail!("管道服务端 PID={pid} 与 Core 服务 PID={core_pid} 不符，拒绝连接");
+            }
+            Ok(ServerIdentity { pid, image_path: "<SYSTEM 服务进程，路径不可见>".into() })
+        }
+    }
 }
 
 /// 便捷封装：从 `std::fs::File` 校验（Bridge/UI 用它打开命名管道）。
 pub fn verify_pipe_server_file(file: &std::fs::File) -> Result<ServerIdentity> {
     verify_pipe_server(file.as_raw_handle())
+}
+
+/// 查询 HyperNetCore 服务的进程 PID。
+///
+/// 用最小权限：SC_MANAGER_CONNECT + SERVICE_QUERY_STATUS，普通安装用户可读。
+/// 不读服务二进制路径，避免受 C:\Program Files ACL 影响；PID 唯一占用即可
+/// 作为"管道对端就是 Core 服务"的强证明。
+fn core_service_pid() -> Option<u32> {
+    let name: Vec<u16> = "HyperNetCore".encode_utf16().chain(std::iter::once(0)).collect();
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm == 0 {
+        return None;
+    }
+    let service = unsafe { OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS) };
+    unsafe { CloseServiceHandle(scm) };
+    if service == 0 {
+        return None;
+    }
+    let mut status = ServiceStatusProcess::default();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            &mut status as *mut _ as *mut c_void,
+            std::mem::size_of_val(&status) as u32,
+            &mut needed,
+        )
+    };
+    unsafe { CloseServiceHandle(service) };
+    if ok == 0
+        || status.current_state != SERVICE_RUNNING
+        || status.process_id == 0
+    {
+        return None;
+    }
+    Some(status.process_id)
 }
 
 fn process_image_path(pid: u32) -> Option<String> {
@@ -265,6 +350,17 @@ pub mod policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn core_service_pid_readable_by_regular_user() {
+        // 服务模式下 Core 以 SYSTEM 运行，非管理员 UI 读不到其映像路径，
+        // 但必须能通过最小权限服务查询拿到 PID（认证回退路径依赖此）。
+        // 未安装服务的开发机上返回 None 也是合法结果。
+        if let Some(pid) = core_service_pid() {
+            assert!(pid > 0, "服务 PID 必须有效");
+        }
+    }
 
     #[test]
     fn sha256_hex_check_rejects_bad_input() {
