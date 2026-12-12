@@ -18,9 +18,9 @@ function bigCard(id: Link['id']) {
     class: 'sub',
     title: 'IfIndex 是 Windows 给每张网卡分配的内部编号，用于把下载流精确绑定到这块网卡。',
   })
+  // 链路详情不展示延迟/丢包：数据面无主动 RTT/丢包探测，两项恒为"—"，
+  // 是无效占位（与总览 v4.64 口径一致）。
   const kv = {
-    lat: h('div', { class: 'v' }),
-    loss: h('div', { class: 'v' }),
     total: h('div', { class: 'v' }),
     weight: h('div', { class: 'v' }),
   }
@@ -35,8 +35,6 @@ function bigCard(id: Link['id']) {
     h(
       'div',
       { class: 'mgrid' },
-      h('div', null, h('div', { class: 'k' }, '延迟'), kv.lat),
-      h('div', null, h('div', { class: 'k' }, '丢包'), kv.loss),
       h('div', null, h('div', { class: 'k' }, '累计流量'), kv.total),
       h('div', null, h('div', { class: 'k' }, '权重'), kv.weight),
     ),
@@ -62,25 +60,6 @@ function bigCard(id: Link['id']) {
 
     sub.textContent = `${l.description || '—'} · IfIndex ${l.ifIndex}`
 
-    kv.lat.replaceChildren(
-      ...(l.latencyMs == null
-        ? [document.createTextNode('—')]
-        : [document.createTextNode(String(l.latencyMs)), h('small', null, 'ms')]),
-    )
-    // v4.58 UX：真实客户端没有主动 RTT/丢包探测，"—"表示无实测数据，
-    // 不是加载失败或 Bug。把原因放进 title，正文保持简洁（术语渐进披露）。
-    const probeTip = l.latencyMs == null
-      ? '当前数据面不做主动延迟/丢包探测，"—" 表示无实测数据，并非加载失败'
-      : '来自客户端实测的 RTT / 丢包统计'
-    kv.lat.title = probeTip
-    kv.loss.title = probeTip
-    // M-11：真实客户端无 RTT/丢包探测（latencyMs=null），不得把 lossPct=0
-    // 冒充"实测 0% 丢包"。无探测数据时与延迟一致显示"—"。
-    const hasProbe = l.latencyMs != null
-    kv.loss.replaceChildren(
-      document.createTextNode(l.up && hasProbe ? l.lossPct.toFixed(1) : '—'),
-      ...(l.up && hasProbe ? [h('small', null, '%')] : []),
-    )
     const tb = fmtBytes(l.totalBytes).split(' ')
     replace(kv.total, tb[0], h('small', null, tb[1]))
     // v4.56 R-05：权重由 Core 自动调度，本地 l.weight 未生效，不能展示为已生效值。

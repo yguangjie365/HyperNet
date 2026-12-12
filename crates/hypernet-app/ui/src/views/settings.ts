@@ -32,7 +32,14 @@ function weightSeg(current: number): HTMLElement {
       ),
     )
   }
-  wrap.append(seg, h('span', { class: 'ds', title: 'Core 按实时容量自动分配SWRR权重' }, '自动'))
+  // 灰显按钮旁直接写明原因，避免用户以为控件坏了：不用 hover 才能看到解释。
+  wrap.append(
+    h('span', {
+      class: 'ds',
+      title: '手动权重尚未接入 Core，设置后不会生效，因此暂不可用；Core 按链路实时容量自动分配 SWRR 权重。',
+      style: { color: 'var(--text-dim, var(--muted-foreground))' },
+    }, '自动调度 · 手动暂不可用'),
+  )
   return wrap
 }
 
@@ -464,17 +471,6 @@ export function createSettings(): View {
             h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Wintun 虚拟网卡 + 定向路由 · 需提权的 Core 进程（不是只提权界面）'),
           ),
           h('div', { class: 'rt' }, entryTunnelSw),
-        ),
-        h(
-          'div',
-          { class: 'srow', style: { alignItems: 'flex-start', opacity: '0.55' } },
-          h(
-            'div',
-            { style: { flex: '1' } },
-            h('div', { class: 'nm', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, 'WFP 进程重定向', h('span', { class: 'tag' }, 'E3 · 未实装')),
-            h('div', { class: 'ds', style: { marginTop: '5px', lineHeight: '1.5' } }, 'Callout 驱动 · 精确到进程 · 尚未实现，当前由 TUN 全局分流覆盖'),
-          ),
-          h('div', { class: 'rt' }, h('span', { class: 'tag', title: 'WFP Callout 是 Windows 过滤平台的驱动级回调，可按进程精确分流。该模式尚未实现，未提供开关；当前由 TUN 全局分流覆盖。' }, '规划中')),
         ),
       ),
     ),
