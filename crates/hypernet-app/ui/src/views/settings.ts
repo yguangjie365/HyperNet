@@ -4,7 +4,7 @@ import { h, icon, replace } from '../lib/dom'
 import { app } from '../lib/app'
 import { entryConflictFor, getEntryState } from '../lib/entry'
 import { linkColor } from '../lib/link'
-import { fmtSpeed } from '../lib/format'
+import { fmtBytes, fmtSpeed } from '../lib/format'
 import type { LinkId, Snapshot } from '../lib/types'
 import type { View } from './types'
 
@@ -494,7 +494,7 @@ export function createSettings(): View {
             'div',
             { class: 'sc' },
             h('div', { class: 'nm' }, '数据面（TUN + 分流）'),
-            h('div', { class: 'ds' }, 'tun2socks + Wintun + /1 路由 · 经 Core 托管 · 启停请用上方入口开关'),
+            h('div', { class: 'ds' }, '虚拟网卡全局分流 · Core 托管 · 在上方入口启停'),
             // 错误提示归入左侧文字块，避免占用 .rt 后的 flex 空间导致状态标签无法贴右。
             tunnelNote,
           ),
@@ -509,13 +509,13 @@ export function createSettings(): View {
         h(
           'div',
           { class: 'srow' },
-          h('div', null, h('div', { class: 'nm' }, '命名管道'), h('div', { class: 'ds', title: 'DACL（自主访问控制列表）限定只有安装用户和 SYSTEM 能连接该管道，防止本机其他程序伪造控制指令。' }, '\\\\.\\pipe\\hypernet-core · DACL 已加固')),
+          h('div', null, h('div', { class: 'nm' }, '命名管道'), h('div', { class: 'ds', title: 'DACL 仅允许安装用户与 SYSTEM 连接，防止本机其他程序伪造控制指令。' }, '本地 IPC · DACL 已加固')),
           h('div', { class: 'rt' }, pipeTag),
         ),
         h(
           'div',
           { class: 'srow' },
-          h('div', null, h('div', { class: 'nm' }, '开机自启'), h('div', { class: 'ds' }, '服务模式随系统启动；由安装时 --install 决定')),
+          h('div', null, h('div', { class: 'nm' }, '开机自启'), h('div', { class: 'ds' }, '随系统启动 · 安装时确立')),
           h('div', { class: 'rt' }, runningModeTag),
         ),
       ),
@@ -650,15 +650,11 @@ export function createSettings(): View {
       egressDs.textContent = eg
         .map((e) => {
           const rate = fmtSpeed((e.bytes_per_sec ?? 0) / (1024 * 1024))
-          // v4.66：上下行累计（UDP 已精确分向；TCP relay 计入下行）
-          const io = e.upload_bytes || e.download_bytes
-            ? ` · ↑${fmtSpeed((e.upload_bytes ?? 0) / 1024 / 1024)} ↓${fmtSpeed((e.download_bytes ?? 0) / 1024 / 1024)}`
-            : ''
-          // v4.67：仅在有实测样本时显示 RTT，避免把无样本的 0ms 当成实测值。
-          const q = (e.confidence ?? 0) > 0 && (e.rtt_ms ?? 0) > 0
-            ? ` · RTT ${Math.round(e.rtt_ms ?? 0)}ms`
-            : ''
-          const base = `${e.name}(${e.if_index}) 活跃 ${e.busy} · ${rate}${io}${q}`
+          // 累计量用 fmtBytes（此前误用 fmtSpeed，把 3565 字节显示成 3565 MB/s）。
+          const up = e.upload_bytes ? fmtBytes(e.upload_bytes) : ''
+          const down = e.download_bytes ? fmtBytes(e.download_bytes) : ''
+          const io = up || down ? ` · 累计 ↑${up || '0 B'} ↓${down || '0 B'}` : ''
+          const base = `${e.name} · ${e.busy} 路 · ${rate}${io}`
           if (e.cooling) return `${base} · 冷却 ${Math.ceil(e.cooldown_left_ms / 1000)}s`
           return e.consec_fail > 0 ? `${base} · 失败 ${e.consec_fail} 次` : `${base} · 正常`
         })

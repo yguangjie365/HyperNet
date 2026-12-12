@@ -197,7 +197,11 @@ export function createDownloads(): View {
     // 旧实现用 status !== 'complete' 过滤，任务一完成就显示空状态，无法查看
     // 每出口字节/分块/链路贡献等聚合证据。
     const downloads = s.tasks.filter((t) => t.kind === 'download') as DownloadTask[]
-    const dl = downloads.find((t) => t.status === 'active' || t.status === 'paused') ?? downloads[0]
+    // 从总览任务卡跳转时优先选中用户点击的那条（此前无条件选第一条，
+    // 导致点 sysdiag 却显示 qiyou）。focusTask 是一次性的，取用后即清除。
+    const focusId = app.takeFocusTask()
+    const focused = focusId ? downloads.find((t) => t.id === focusId) : undefined
+    const dl = focused ?? downloads.find((t) => t.status === 'active' || t.status === 'paused') ?? downloads[0]
 
     if (!dl) {
       current = null

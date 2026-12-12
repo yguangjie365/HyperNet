@@ -654,6 +654,19 @@ pub async fn download_cancel(task_id: String) -> bool {
     }
 }
 
+/// 清除 Core 中所有终态接管任务（完成/失败/取消），供 UI 手动清理列表。
+/// 返回实际清除数量。失败返回 Err，由 UI 下次 core_probe 自然回填。
+#[tauri::command]
+pub async fn download_clear_completed() -> Result<usize, String> {
+    let result = run_with_timeout(FAST_TIMEOUT, move || {
+        rpc_call(proto::methods::DOWNLOAD_CLEAR_COMPLETED, serde_json::json!({}))
+    });
+    match result {
+        Ok(v) => Ok(v.get("removed").and_then(|n| n.as_u64()).unwrap_or(0) as usize),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// 在系统文件管理器中打开目录（用于「完成后打开文件夹」/「保存位置」）。
 ///
 /// T-19：仅接受**已存在且可证实为本应用任务落盘目录或用户下载目录**的路径。

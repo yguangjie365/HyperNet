@@ -21,6 +21,8 @@ class AppState {
   private _source: DataSource | null = null
   private _snapshot: Snapshot | null = null
   private _view: ViewId = 'p1'
+  /** 从总览任务卡跳转时携带的目标任务 ID，供目标视图一次性选中。 */
+  private _focusTaskId: string | null = null
   private _theme: ThemeMode = 'dark'
   private _resolved: 'light' | 'dark' = 'dark'
 
@@ -45,6 +47,18 @@ class AppState {
 
   get view(): ViewId {
     return this._view
+  }
+
+  /** 设置一次性跳转目标（总览任务卡 → 详情视图）。 */
+  setFocusTask(id: string): void {
+    this._focusTaskId = id
+  }
+
+  /** 详情视图读取并消费跳转目标；没有则返回 null。 */
+  takeFocusTask(): string | null {
+    const id = this._focusTaskId
+    this._focusTaskId = null
+    return id
   }
 
   get theme(): ThemeMode {

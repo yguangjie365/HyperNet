@@ -1344,6 +1344,16 @@ fn dispatch(
             )
         }
 
+        // 变更操作（不在 394 行只读白名单内）：仅授信客户端可调用。
+        proto::methods::DOWNLOAD_CLEAR_COMPLETED => {
+            let removed = state.downloads.clear_completed();
+            logging::info(format!("已清除 {removed} 个终态接管任务"));
+            proto::Response::ok(
+                req.id.clone(),
+                serde_json::json!({ "removed": removed }),
+            )
+        }
+
         other => proto::Response::err(
             req.id.clone(),
             proto::errors::UNKNOWN_METHOD,

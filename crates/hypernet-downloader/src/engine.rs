@@ -530,6 +530,39 @@ impl DownloadManager {
             })
             .unwrap_or(false)
     }
+
+    /// 清除所有终态任务（完成/失败/取消），供 UI 手动清理任务列表。
+    /// 同步清理 by_request / by_target 索引，避免旧任务无限累积或重名冲突。
+    /// 返回清除数量。活跃任务不受影响。
+    pub fn clear_completed(&self) -> usize {
+        let terminal = |s: &TaskState| {
+            matches!(s, TaskState::Completed | TaskState::Failed | TaskState::Canceled)
+        };
+        let removed_ids: std::collections::HashSet<String> = {
+            let tasks = self.tasks.lock().expect("tasks lock");
+            tasks
+                .iter()
+                .filter(|t| terminal(&t.status().state))
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        if removed_ids.is_empty() {
+            return 0;
+        }
+        {
+            let mut tasks = self.tasks.lock().expect("tasks lock");
+            tasks.retain(|t| !removed_ids.contains(&t.id));
+        }
+        {
+            let mut by_request = self.by_request.lock().expect("by_request lock");
+            by_request.retain(|_, t| !removed_ids.contains(&t.id));
+        }
+        {
+            let mut by_target = self.by_target.lock().expect("by_target lock");
+            by_target.retain(|_, t| !removed_ids.contains(&t.id));
+        }
+        removed_ids.len()
+    }
 }
 
 /// 执行真实下载：Range 探测 → 分块计划 → 并发下载 → 校验 → 原子发布。
@@ -1872,6 +1905,59 @@ mod tests {
             classify_target(&map, "dir|same.bin", "http://example/x"),
             TargetClaim::Free
         ));
+    }
+
+    #[test]
+    fn clear_completed_removes_only_terminal_tasks() {
+        let mk = |id: &str, state: TaskState| {
+            Arc::new(DownloadTask {
+                id: id.into(),
+                state: Arc::new(std::sync::Mutex::new(state)),
+                downloaded: Arc::new(AtomicU64::new(0)),
+                total: Arc::new(std::sync::Mutex::new(None)),
+                path: Arc::new(std::sync::Mutex::new(None)),
+                error: Arc::new(std::sync::Mutex::new(None)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                started: std::time::Instant::now(),
+                filename: format!("{id}.bin"),
+                url: "http://example/x".into(),
+                egress: Arc::new(std::sync::Mutex::new(Vec::new())),
+                progress: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                chunks_total: Arc::new(std::sync::Mutex::new(0)),
+                speed_sample: Arc::new(std::sync::Mutex::new((std::time::Instant::now(), 0, 0))),
+            })
+        };
+        let mgr = DownloadManager::new();
+        let done = mk("done", TaskState::Completed);
+        let failed = mk("failed", TaskState::Failed);
+        let active = mk("active", TaskState::Running);
+        {
+            let mut tasks = mgr.tasks.lock().expect("tasks lock");
+            tasks.push(Arc::clone(&done));
+            tasks.push(Arc::clone(&failed));
+            tasks.push(Arc::clone(&active));
+        }
+        mgr.by_request
+            .lock()
+            .expect("by_request lock")
+            .insert("req-done".into(), Arc::clone(&done));
+        mgr.by_request
+            .lock()
+            .expect("by_request lock")
+            .insert("req-active".into(), Arc::clone(&active));
+
+        assert_eq!(mgr.clear_completed(), 2, "应清除完成+失败两个终态任务");
+        assert_eq!(mgr.list().len(), 1, "活跃任务必须保留");
+        assert_eq!(mgr.list()[0].task_id, "active");
+        assert!(
+            !mgr.by_request.lock().expect("by_request lock").contains_key("req-done"),
+            "终态任务的 request 索引必须同步清理"
+        );
+        assert!(
+            mgr.by_request.lock().expect("by_request lock").contains_key("req-active"),
+            "活跃任务的 request 索引必须保留"
+        );
+        assert_eq!(mgr.clear_completed(), 0, "重复清除应幂等");
     }
 
     #[test]

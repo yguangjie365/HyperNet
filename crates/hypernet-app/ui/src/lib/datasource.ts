@@ -34,6 +34,8 @@ export interface DataSource {
   pauseDownload(id: string): void
   resumeDownload(id: string): void
   cancelDownload(id: string): void
+  /** 清除所有终态（已完成/失败/取消）接管任务。 */
+  clearCompletedDownloads(): void
 
   /** Core 探测结果回填（由 Tauri 侧 core_probe 驱动）。 */
   applyCoreStatus(probe: CoreStatusProbe): void
@@ -821,6 +823,19 @@ class MockSource implements DataSource {
           if (!ok) rollback()
         })
         .catch(rollback)
+    }
+  }
+
+  clearCompletedDownloads(): void {
+    // 乐观移除终态任务；Core 确认后完成，失败则由下次 core_probe 自然回填。
+    const done = (t: { kind: string; status?: string }): boolean =>
+      t.kind === 'download' && (t.status === 'complete' || t.status === 'error' || t.status === 'canceled')
+    this.state.tasks = this.state.tasks.filter((t) => !done(t))
+    for (const fn of this.listeners) fn(this.state)
+    if (this.tauri) {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke<{ removed: number }>('download_clear_completed'))
+        .catch(() => {})
     }
   }
 

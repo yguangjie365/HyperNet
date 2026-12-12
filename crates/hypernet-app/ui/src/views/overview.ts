@@ -13,16 +13,20 @@ import type { View } from './types'
  * v4.58 UX：把总览的"监控项"变成可跳转到对应操作页的入口，打通闭环。
  * 用 role/tabindex + Enter/Space 保持键盘可达，title 说明去向。
  */
-function asJump(el: HTMLElement, view: ViewId, tip: string): HTMLElement {
+function asJump(el: HTMLElement, view: ViewId, tip: string, taskId?: string): HTMLElement {
   el.classList.add('jumpable')
   el.setAttribute('role', 'button')
   el.setAttribute('tabindex', '0')
   el.title = tip
-  el.addEventListener('click', () => app.setView(view))
+  const jump = (): void => {
+    if (taskId) app.setFocusTask(taskId)
+    app.setView(view)
+  }
+  el.addEventListener('click', jump)
   el.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
-      app.setView(view)
+      jump()
     }
   })
   return el
@@ -129,7 +133,7 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
       h('div', null, h('div', { class: 'bar' }, h('i', { style: { width: `${ratio}%` } }))),
       h('div', { class: 'val' }, isDone || isError || t.status === 'paused' ? '—' : fmtSpeed(t.speed)),
     )
-    return asJump(row, 'p2', '打开「下载接管」查看分块与链路贡献')
+    return asJump(row, 'p2', '打开「下载接管」查看分块与链路贡献', t.id)
   }
 
   const row = h(
@@ -152,7 +156,7 @@ function taskRow(t: Task, share: number, tunnelRunning: boolean): HTMLElement {
       t.rules > 0 && t.speed <= 0 && tunnelRunning ? '—' : fmtSpeed(t.speed),
     ),
   )
-  return asJump(row, 'p3', '打开「应用加速」查看该进程的策略与连接')
+  return asJump(row, 'p3', '打开「应用加速」查看该进程的策略与连接', t.id)
 }
 
 export function createOverview(): View {
@@ -166,6 +170,20 @@ export function createOverview(): View {
 
   const tasksWrap = h('div', { class: 'tasks' })
   const taskMeta = h('div', { class: 'meta' })
+  // 手动清除已完成任务：不自动清除，保留聚合统计回看能力；
+  // 仅在存在终态任务时显示，避免空列表时误触。
+  const clearDoneBtn = h(
+    'button',
+    {
+      class: 'btn sm sec',
+      title: '清除所有已完成/失败/取消的接管任务（不影响进行中的任务）',
+      onclick: () => {
+        app.source.clearCompletedDownloads()
+      },
+    },
+    '清除已完成',
+  )
+  clearDoneBtn.style.display = 'none'
 
   // 审查项 12：预建 3 张链路卡（a/b/c），update 时按真实链路数显示，
   // 第三条链路不再在总览不可见。
@@ -238,7 +256,13 @@ export function createOverview(): View {
         h(
           'div',
           null,
-          h('div', { class: 'sec-head' }, h('div', { class: 'lbl-cn' }, '活跃任务'), taskMeta),
+          h(
+            'div',
+            { class: 'sec-head' },
+            h('div', { class: 'lbl-cn' }, '活跃任务'),
+            clearDoneBtn,
+            taskMeta,
+          ),
           tasksWrap,
         ),
       ),
@@ -304,6 +328,10 @@ export function createOverview(): View {
     const dl = visible.filter((t) => t.kind === 'download').length
     const app = visible.filter((t) => t.kind === 'app').length
     taskMeta.textContent = `${visible.length} 项 · ${dl} 下载 / ${app} 应用`
+    const hasTerminal = s.tasks.some(
+      (t) => t.kind === 'download' && ['complete', 'error', 'canceled'].includes(t.status),
+    )
+    clearDoneBtn.style.display = hasTerminal ? '' : 'none'
 
     // 链路卡：按真实链路数显示（审查项 12，第三条链路可见）
     s.links.slice(0, 3).forEach((l, i) => {
