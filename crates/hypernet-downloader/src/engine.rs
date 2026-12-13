@@ -510,6 +510,19 @@ impl DownloadManager {
                         TaskState::Completed
                     };
                     *state.lock().expect("state lock") = final_state;
+                    // 性能佐证日志：块数/总耗时/平均与峰值。用户可据此判断
+                    // 「下完一块顿一下」是否已由块大小调整解决——平均越接近
+                    // 峰值，说明握手开销占比越低。
+                    let st = task_for_thread.status();
+                    crate::log(format!(
+                        "下载完成 task={} chunks={} 耗时={:.1}s 平均={:.1}MB/s 峰值={:.1}MB/s 出口={}",
+                        task_for_thread.id(),
+                        st.chunks_total,
+                        task_for_thread.started.elapsed().as_secs_f64(),
+                        st.avg_speed_bps as f64 / (1024.0 * 1024.0),
+                        st.peak_speed_bps as f64 / (1024.0 * 1024.0),
+                        st.per_egress_perf.len(),
+                    ));
                 }
                 Err(e) => {
                     *error.lock().expect("error lock") = Some(e.to_string());

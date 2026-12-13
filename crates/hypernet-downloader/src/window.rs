@@ -19,7 +19,11 @@ use std::time::Duration;
 use crate::http::HttpError;
 
 /// 连续成功多少次提升一级。
-const PROMOTE_AFTER: u32 = 4;
+///
+/// 4 次对短任务太慢：24 块的任务总共只有 24 次成功机会，窗口从 3 爬到 8
+/// 需要 20 次，整个下载过程并发都上不去，表现为「峰值高但平均低」。
+/// 2 次让窗口在十几块内即可爬到硬上限。
+const PROMOTE_AFTER: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowSignal {

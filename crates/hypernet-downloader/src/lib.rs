@@ -16,3 +16,23 @@ pub mod integrity;
 pub mod policy;
 pub mod scheduler;
 pub mod window;
+
+use std::sync::{Arc, OnceLock};
+
+pub type LogFn = dyn Fn(&str) + Send + Sync;
+static DL_LOGGER: OnceLock<Arc<LogFn>> = OnceLock::new();
+
+/// 安装日志接收器（Core 服务模式用它把下载引擎日志接进 core.log）。
+///
+/// 未安装时回退到 stderr（独立测试 / 控制台可见），与 hypernet-proxy 一致。
+pub fn set_logger(f: Arc<LogFn>) {
+    let _ = DL_LOGGER.set(f);
+}
+
+pub(crate) fn log(msg: impl std::fmt::Display) {
+    let s = msg.to_string();
+    match DL_LOGGER.get() {
+        Some(f) => f(&s),
+        None => eprintln!("{s}"),
+    }
+}

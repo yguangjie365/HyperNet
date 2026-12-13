@@ -49,16 +49,21 @@ class AppState {
     return this._view
   }
 
-  /** 设置一次性跳转目标（总览任务卡 → 详情视图）。 */
-  setFocusTask(id: string): void {
+  /**
+   * 当前选中的任务（详情视图跟随）。
+   *
+   * 旧实现是「一次性消费」：详情视图每秒重算，第二次 `takeFocusTask()` 就
+   * 返回 null 并回退到 `downloads[0]`——表现为「点第二个任务，1 秒后显示
+   * 第一个」。现在改为**持久选中**：只有用户主动选其它任务、或该任务从
+   * 列表消失时才会改变。
+   */
+  setFocusTask(id: string | null): void {
     this._focusTaskId = id
   }
 
-  /** 详情视图读取并消费跳转目标；没有则返回 null。 */
-  takeFocusTask(): string | null {
-    const id = this._focusTaskId
-    this._focusTaskId = null
-    return id
+  /** 详情视图读取当前选中任务（不清除）。 */
+  get focusedTaskId(): string | null {
+    return this._focusTaskId
   }
 
   get theme(): ThemeMode {

@@ -39,6 +39,8 @@ impl CoreState {
         ensure_kill_on_close_job();
         // 代理库的日志接入 Core 日志（服务模式 stderr 不可见）
         hypernet_proxy::set_logger(std::sync::Arc::new(|m: &str| crate::logging::info(m)));
+        // 下载引擎同理：完成日志带块数/耗时/平均与峰值，用于验证分块调参效果。
+        hypernet_downloader::set_logger(std::sync::Arc::new(|m: &str| crate::logging::info(m)));
         Self {
             started_at: Instant::now(),
             tunnel: crate::tunnel::TunnelManager::new(),

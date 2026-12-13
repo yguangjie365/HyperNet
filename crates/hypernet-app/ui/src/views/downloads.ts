@@ -201,10 +201,13 @@ export function createDownloads(): View {
     // 旧实现用 status !== 'complete' 过滤，任务一完成就显示空状态，无法查看
     // 每出口字节/分块/链路贡献等聚合证据。
     const downloads = s.tasks.filter((t) => t.kind === 'download') as DownloadTask[]
-    // 从总览任务卡跳转时优先选中用户点击的那条（此前无条件选第一条，
-    // 导致点 sysdiag 却显示 qiyou）。focusTask 是一次性的，取用后即清除。
-    const focusId = app.takeFocusTask()
+    // 从总览任务卡跳转时优先选中用户点击的那条。
+    // 选中态**持久**（不再一次性消费）：详情页每秒重算，一次性 focus 会在
+    // 第二次更新后回退到 downloads[0]，表现为「点第二个却显示第一个」。
+    const focusId = app.focusedTaskId
     const focused = focusId ? downloads.find((t) => t.id === focusId) : undefined
+    // 选中任务已被清理：释放选中，避免一直落在默认项上却看不出原因。
+    if (focusId && !focused) app.setFocusTask(null)
     const dl = focused ?? downloads.find((t) => t.status === 'active' || t.status === 'paused') ?? downloads[0]
 
     if (!dl) {

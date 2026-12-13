@@ -1,15 +1,21 @@
 //! Range 分块计划（设计 §3.4 第 3 条）。
 //!
-//! 目标分块数 ≈ 并发上限 × 2~3（为工作窃取留余量），块大小 =
-//! `Content-Length / 目标分块数`，再 clamp 到 [1 MiB, 8 MiB]。
+//! 目标分块数 ≈ 并发上限 × 2（为工作窃取留余量），块大小 =
+//! `Content-Length / 目标分块数`，再 clamp 到 [1 MiB, 16 MiB]。
+//!
+//! **块不能太小**：每个块都是一次独立的 curl 进程调用，含 DNS + TCP + TLS
+//! 完整握手（实测约 1s）。2 MiB 的块在 18 MB/s 下传输仅 0.13s，握手开销
+//! 是传输时间的 8 倍，导致「下完一块要顿一下」。把每连接块数从 3 降到 2、
+//! 上限提到 16 MiB，可用更少的握手传同样字节。
 //! 本模块是纯函数：不发起网络请求，不触碰磁盘。
 
 /// 小于 1 MiB 的文件不切块（设计 §3.4）。
 pub const MIN_CHUNK_BYTES: u64 = 1024 * 1024;
-/// 块大小上限，避免单块过大拖尾与内存压力。
-pub const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-/// 每连接预留 2~3 块供工作窃取；取上限 3。
-pub const CHUNKS_PER_CONNECTION: usize = 3;
+/// 块大小上限，避免单块过大拖尾与内存压力。大文件用更大块换取更少握手。
+pub const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+/// 每连接预留的块数。2 = 每个 worker 平均两块，既有工作窃取余量
+/// （慢块不会成为唯一拖尾），又不至于把块切碎到握手开销主导。
+pub const CHUNKS_PER_CONNECTION: usize = 2;
 
 /// 单个 Range 块，`start`/`end` 均为闭区间字节偏移。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,12 +175,13 @@ mod tests {
 
     #[test]
     fn large_file_clamps_chunk_size_to_cap() {
-        let plan = plan_chunks(Some(1024 * MIB), true, 8); // 1 GiB, cap=8 → target 24
+        let plan = plan_chunks(Some(1024 * MIB), true, 8); // 1 GiB, cap=8 → target 16
         let ChunkPlan::Ranged { chunk_size, chunks, .. } = plan else {
             panic!("expected ranged plan");
         };
+        // 上限已提到 16 MiB：大文件用更少的块换更少的 TLS 握手。
         assert_eq!(chunk_size, MAX_CHUNK_BYTES);
-        assert_eq!(chunks.len(), 128);
+        assert_eq!(chunks.len(), 64);
     }
 
     #[test]
