@@ -41,6 +41,24 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 并发 worker 上限（与 engine 的 DEFAULT_CONCURRENCY 一致）。
 const MAX_WORKERS: usize = 8;
 
+/// 实际 worker 数。
+///
+/// 平均速度 ≈ 并发数 × 单连接速率，而单连接速率受 CDN 与 TCP BDP 限制基本
+/// 恒定（实测约 2.6 MB/s），**并发数是唯一可调的提速变量**。参考实现
+/// FluxDown 对 >1GB 文件用 32 段、MDM 最多 32 连接。
+///
+/// 但盲目加并发有风险：部分 CDN 发现多连接后会按连接数均分带宽再惩罚性
+/// 压制单连接（FluxDown 实测见过 59 MB/s 掉到 2 MB/s）。因此做成可调，
+/// 由 `HYPERNET_DL_WORKERS` 覆盖，实测确定各档位的最优值后再固化为默认。
+fn worker_limit(chunks: usize) -> usize {
+    let want = std::env::var("HYPERNET_DL_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_WORKERS)
+        .clamp(1, 32);
+    want.min(chunks).max(1)
+}
+
 /// 单链路快速路径的结果。
 pub enum FastOutcome {
     /// 全部块完成。
@@ -119,7 +137,10 @@ pub fn run_ranged_pooled(
     ));
     let first_try = Arc::new(AtomicBool::new(true));
 
-    let workers = MAX_WORKERS.min(chunks.len()).max(1);
+    let workers = worker_limit(chunks.len());
+    if workers != MAX_WORKERS.min(chunks.len()).max(1) {
+        crate::log(format!("连接复用路径并发数被覆盖为 {workers}（块数 {}）", chunks.len()));
+    }
     let mut handles = Vec::with_capacity(workers);
 
     for _ in 0..workers {
