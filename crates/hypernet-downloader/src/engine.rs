@@ -152,7 +152,7 @@ pub struct DownloadTask {
 /// 任务级性能证据：整体与每出口的峰值速率。
 #[derive(Debug, Default)]
 struct TaskPerf {
-    /// 上次采样时刻（None = 从未采样）。
+    /// 上次采样时刻（None = 尚未采样，首次用"开始至今"作为窗口）。
     last_at: Option<Instant>,
     /// 上次各出口累计字节，用于两点差分。
     last_per_egress: std::collections::HashMap<String, u64>,
@@ -160,6 +160,9 @@ struct TaskPerf {
     peak_bps: u64,
     /// 每出口峰值（字节/秒）。
     egress_peak: std::collections::HashMap<String, u64>,
+    /// 任务进入终态的时刻。平均速度必须用它冻结分母——否则任务完成后
+    /// `started.elapsed()` 继续增长，平均值会一直往下掉。
+    done_at: Option<Instant>,
 }
 
 /// M-09：滑动窗口瞬时速率。停滞后字节不增 → 速率归零，不再用
@@ -223,16 +226,27 @@ impl DownloadTask {
         let egress = self.egress.lock().map(|g| g.clone()).unwrap_or_default();
 
         // ---- 峰值与平均（任务完成后 speed_bps=0，用户靠这两项判断加速效果）----
-        let elapsed_s = self.started.elapsed().as_secs_f64().max(0.001);
-        let avg_speed_bps = (downloaded as f64 / elapsed_s) as u64;
-        let (peak_speed_bps, egress_peak) = {
+        let (peak_speed_bps, egress_peak, elapsed_s) = {
             let mut perf = self.perf.lock().expect("perf lock");
             let now = Instant::now();
+            // 终态冻结分母：否则 avg = 字节/已运行秒数 会随界面停留时间一直下降。
+            if matches!(
+                state,
+                TaskState::Completed | TaskState::Failed | TaskState::Canceled
+            ) && perf.done_at.is_none()
+            {
+                perf.done_at = Some(now);
+            }
+            let end = perf.done_at.unwrap_or(now);
+            let elapsed = end.duration_since(self.started).as_secs_f64().max(0.001);
+
+            // 首次采样没有 last_at：若直接跳过，dt 永远是 0，峰值就永远记不上
+            //（初始 None + `dt >= 0.5` 的分支条件曾构成死锁）。这里退化为
+            //「开始至今」窗口，用全程平均给峰值一个不虚高的下界。
             let dt = perf
                 .last_at
                 .map(|t| now.duration_since(t).as_secs_f64())
-                .unwrap_or(0.0);
-            // 间隔 <500ms 的重复查询不参与差分，避免把采样噪声当成峰值。
+                .unwrap_or(elapsed);
             if dt >= 0.5 {
                 for (ip, bytes) in &per_egress_bytes {
                     let prev = perf.last_per_egress.get(ip).copied().unwrap_or(0);
@@ -244,8 +258,9 @@ impl DownloadTask {
                 perf.peak_bps = perf.peak_bps.max(speed);
                 perf.last_at = Some(now);
             }
-            (perf.peak_bps, perf.egress_peak.clone())
+            (perf.peak_bps, perf.egress_peak.clone(), elapsed)
         };
+        let avg_speed_bps = (downloaded as f64 / elapsed_s) as u64;
         let per_egress_perf: Vec<(String, u64, u64, u64)> = per_egress_bytes
             .iter()
             .map(|(ip, bytes)| {
@@ -1935,6 +1950,72 @@ mod tests {
         // 立即查询不应 panic；状态为 Pending 或 Running 或已失败均可。
         let status = task.status();
         assert!(status.total.is_some());
+    }
+
+    /// 峰值必须有值（首次采样用「开始至今」窗口），且平均在终态后冻结。
+    ///
+    /// 这两条各对应一个真实缺陷：
+    /// 1) `last_at` 初始 None + `dt >= 0.5` 判据 → dt 恒为 0，峰值永远是 0，
+    ///    UI 只能显示 "—"；
+    /// 2) avg 用 `started.elapsed()` 做分母 → 任务完成后界面停留越久平均值越小。
+    #[test]
+    fn peak_recorded_on_first_sample_and_avg_frozen_after_terminal() {
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(std::sync::Mutex::new(TaskState::Running));
+        let progress = Arc::new(std::sync::Mutex::new(BTreeMap::<String, Vec<u64>>::new()));
+        let task = Arc::new(DownloadTask {
+            id: "dl-perf".into(),
+            state: Arc::clone(&state),
+            downloaded: Arc::clone(&downloaded),
+            total: Arc::new(std::sync::Mutex::new(Some(4_000_000))),
+            path: Arc::new(std::sync::Mutex::new(None)),
+            error: Arc::new(std::sync::Mutex::new(None)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: std::time::Instant::now(),
+            filename: "p.bin".into(),
+            url: "https://example.com/p.bin".into(),
+            egress: Arc::new(std::sync::Mutex::new(vec!["10.0.0.2".into()])),
+            progress: Arc::clone(&progress),
+            chunks_total: Arc::new(std::sync::Mutex::new(4)),
+            speed_sample: Arc::new(std::sync::Mutex::new((std::time::Instant::now(), 0, 0))),
+            perf: Arc::new(std::sync::Mutex::new(TaskPerf::default())),
+        });
+
+        // 模拟已下载 2 MB（分布在一个出口），并让窗口跨过 500ms。
+        downloaded.store(2_000_000, Ordering::Release);
+        progress
+            .lock()
+            .unwrap()
+            .insert("10.0.0.2".into(), vec![2_000_000, 0, 0, 0]);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+
+        let s1 = task.status();
+        assert!(
+            s1.peak_speed_bps > 0,
+            "首次采样应给出峰值（旧实现的 None+dt>=0.5 死锁会得到 0）"
+        );
+        assert!(
+            s1.per_egress_perf[0].2 > 0,
+            "每出口峰值也应被记录，否则链路表格显示 —"
+        );
+        let avg_before = s1.avg_speed_bps;
+        assert!(avg_before > 0);
+
+        // 转终态：平均值必须冻结，不再随时间下降。
+        *state.lock().unwrap() = TaskState::Completed;
+        let s2 = task.status();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let s3 = task.status();
+        assert_eq!(
+            s2.avg_speed_bps, s3.avg_speed_bps,
+            "终态后平均速度必须冻结（旧实现分母随 elapsed 增长而持续下降）"
+        );
+        // 终态时刻比首次采样略晚，分母稍大，均值允许极小的自然回落。
+        assert!(
+            s3.avg_speed_bps <= avg_before,
+            "平均值不能因界面停留而反向增长"
+        );
+        assert!(s3.peak_speed_bps >= s3.avg_speed_bps, "峰值不应低于平均");
     }
 
     #[test]
