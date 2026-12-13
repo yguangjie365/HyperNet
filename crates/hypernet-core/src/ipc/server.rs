@@ -364,7 +364,7 @@ fn dispatch(
     if matches!(
         req.method.as_str(),
         TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
-        | DOWNLOAD_START | DOWNLOAD_CANCEL | DOWNLOAD_PROBE
+        | DOWNLOAD_START | DOWNLOAD_CANCEL | DOWNLOAD_PROBE | DOWNLOAD_CLEAR_COMPLETED
     ) {
         if !trusted {
             logging::warn(format!(
@@ -1522,6 +1522,45 @@ mod tests {
                 "保留地址应被拒绝: {ip}"
             );
         }
+    }
+
+    #[test]
+    fn download_clear_completed_requires_trust_and_auth() {
+        // HN-NEW-01：clear_completed 是变更操作，必须同样受受信客户端 + 两阶段认证约束。
+        let state = std::sync::Arc::new(CoreState::new("console"));
+        let req = proto::Request {
+            id: "c1".into(),
+            method: proto::methods::DOWNLOAD_CLEAR_COMPLETED.into(),
+            params: serde_json::json!({}),
+        };
+
+        // 未受信客户端 → UNAUTHORIZED
+        let mut authed = true;
+        let mut auth_ok = true;
+        let mut sid = "s".to_string();
+        let mut challenge = "c".to_string();
+        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, false, None);
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(proto::errors::UNAUTHORIZED.to_string()),
+            "未受信客户端不得清除任务"
+        );
+
+        // 受信但未完成两阶段认证 → NOT_AUTHENTICATED
+        let mut authed2 = false;
+        let mut auth_ok2 = false;
+        let resp2 = dispatch(&req, &state, &mut authed2, &mut auth_ok2, &mut sid, &mut challenge, 1, true, None);
+        assert_eq!(
+            resp2.error.map(|e| e.code),
+            Some(proto::errors::NOT_AUTHENTICATED.to_string()),
+            "未认证客户端不得清除任务"
+        );
+
+        // 受信 + 已认证 → 允许
+        let mut authed3 = true;
+        let mut auth_ok3 = true;
+        let resp3 = dispatch(&req, &state, &mut authed3, &mut auth_ok3, &mut sid, &mut challenge, 1, true, None);
+        assert!(resp3.error.is_none(), "受信且已认证应允许清除");
     }
 
     #[test]

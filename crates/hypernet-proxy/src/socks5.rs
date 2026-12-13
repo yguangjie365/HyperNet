@@ -247,14 +247,22 @@ impl UdpFlowTable {
     }
 
     /// 取该流已绑定的出口；无记录或已过期返回 None。
-    fn get(&self, key: (IpAddr, u16), now: Instant) -> Option<usize> {
-        self.flows.get(&key).and_then(|(idx, seen)| {
-            if now.duration_since(*seen) <= self.idle_timeout {
-                Some(*idx)
-            } else {
-                None
+    ///
+    /// 命中时刷新最后活动时间（HN-NEW-02）：TTL 语义是"空闲超时"，持续活跃
+    /// 的流必须一直固定在原出口，不能因建立时长超过 TTL 被重新分配。
+    fn get(&mut self, key: (IpAddr, u16), now: Instant) -> Option<usize> {
+        let idle_timeout = self.idle_timeout;
+        match self.flows.get_mut(&key) {
+            Some((idx, seen)) => {
+                if now.duration_since(*seen) <= idle_timeout {
+                    *seen = now;
+                    Some(*idx)
+                } else {
+                    None
+                }
             }
-        })
+            None => None,
+        }
     }
 
     /// 为新流绑定出口，并做空闲/容量回收。
@@ -531,6 +539,36 @@ mod tests {
         let now = Instant::now();
         flows.bind(key, 0, now);
         assert_eq!(flows.get(key, now + Duration::from_secs(11)), None);
+    }
+
+    /// HN-NEW-02：持续活跃超过 TTL 的流必须固定在原出口。
+    /// 每 10 秒一次活动、总时长 120 秒（远超 60 秒 TTL），出口不得变化。
+    #[test]
+    fn udp_flow_stays_bound_while_active_beyond_ttl() {
+        let mut flows = UdpFlowTable::new(Duration::from_secs(60), 16);
+        let key = (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20)), 27016);
+        let start = Instant::now();
+        flows.bind(key, 1, start);
+        for step in 1..=12 {
+            let now = start + Duration::from_secs(step * 10);
+            assert_eq!(
+                flows.get(key, now),
+                Some(1),
+                "第 {step} 次活动（{step}0 秒）时出口不应变化"
+            );
+        }
+    }
+
+    /// 空闲超过 TTL 后允许重新选择出口（与上一条互补）。
+    #[test]
+    fn udp_flow_rebinds_after_idle_gap() {
+        let mut flows = UdpFlowTable::new(Duration::from_secs(60), 16);
+        let key = (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21)), 27017);
+        let start = Instant::now();
+        flows.bind(key, 1, start);
+        assert_eq!(flows.get(key, start + Duration::from_secs(30)), Some(1));
+        // 30 秒后最后一次活动，再空闲 61 秒 → 过期。
+        assert_eq!(flows.get(key, start + Duration::from_secs(30 + 61)), None);
     }
 
     #[test]

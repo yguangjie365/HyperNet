@@ -139,20 +139,28 @@ impl EgressPool {
 
     /// 各客户端进程的累计代理字节（PID → 字节）。
     ///
-    /// 协议层仍按 PID 暴露（UI 按 exe 名匹配）；同一 PID 不同创建时间的
-    /// 历史条目在此合并，避免改变 RPC 契约。
+    /// HN-NEW-03：每次查询都回收过期条目（不再只在超容量时清理），并且
+    /// **只输出创建时间与当前一致的进程**——PID 复用后旧进程的历史字节
+    /// 不得合并到新进程头上。已退出进程的记录由 TTL 统一回收。
     pub fn app_totals(&self) -> std::collections::HashMap<u32, u64> {
-        self.app_bytes
-            .lock()
-            .map(|m| {
-                let mut out = std::collections::HashMap::new();
-                for ((pid, _), (bytes, _)) in m.iter() {
-                    let e = out.entry(*pid).or_insert(0u64);
-                    *e = e.saturating_add(*bytes);
-                }
-                out
-            })
-            .unwrap_or_default()
+        let Ok(mut m) = self.app_bytes.lock() else {
+            return std::collections::HashMap::new();
+        };
+        let now = Instant::now();
+        m.retain(|_, (_, seen)| now.duration_since(*seen) <= APP_ACCOUNT_TTL);
+        let mut out = std::collections::HashMap::new();
+        for ((pid, start), (bytes, _)) in m.iter() {
+            let current = crate::clientid::process_start_time(*pid);
+            // 查到创建时间且与记录不符 → PID 已被复用，跳过。
+            // 查不到（0）时无法判定（进程已退或偶发权限失败），保守保留输出，
+            // 由 TTL 兜底回收，避免正常进程流量因一次查询失败凭空消失。
+            if current != 0 && current != *start {
+                continue;
+            }
+            let e = out.entry(*pid).or_insert(0u64);
+            *e = e.saturating_add(*bytes);
+        }
+        out
     }
 
     pub fn adapters(&self) -> &[Adapter] {

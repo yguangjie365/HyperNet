@@ -261,12 +261,26 @@ function sendToBridge(message: Record<string, unknown>): Promise<Record<string, 
  *
  * Bridge 对 queryStatus 已按 Core state 映射 completed/failed；这里用
  * chrome.alarms 周期查询（MV3 SW 空闲会被回收，setInterval 不可靠）。
- * 终态清 activeTask 并停表；失败时回退浏览器原生下载，兑现"文件不丢"。
+ * 终态移除对应任务并停表；失败时回退浏览器原生下载，兑现"文件不丢"。
+ *
+ * HN-NEW-04：Core 支持多任务并发，扩展也必须按 taskId 分别记账。
+ * 旧实现只存单个 `activeTask`，第二个被接管的下载会覆盖第一个的监控记录，
+ * 导致先受理的任务失败后失去回退、文件静默丢失。
  */
 const TASK_WATCH_ALARM = "hypernet-task-watch";
+const ACTIVE_TASKS_KEY = "activeTasks";
+const LEGACY_ACTIVE_TASK_KEY = "activeTask";
 // Chrome 对 alarms 周期有最小节流（未打包扩展约 30s），取 0.5 分钟以确保可靠注册。
 // 接管后失败的回退不需要秒级响应——30s 内回退浏览器远好于文件静默丢失。
 const TASK_WATCH_INTERVAL_MIN = 0.5;
+
+interface ActiveTask {
+  taskId: string;
+  filename: string;
+  url: string;
+  startedAt?: string;
+  bytes?: number | null;
+}
 
 async function armTaskWatch(): Promise<void> {
   await chrome.alarms.create(TASK_WATCH_ALARM, {
@@ -277,6 +291,28 @@ async function armTaskWatch(): Promise<void> {
 
 async function disarmTaskWatch(): Promise<void> {
   await chrome.alarms.clear(TASK_WATCH_ALARM);
+}
+
+/** 读取全部在监控中的接管任务（含旧版单任务键的一次性迁移）。 */
+async function readActiveTasks(): Promise<Record<string, ActiveTask>> {
+  const values = await chrome.storage.local.get([ACTIVE_TASKS_KEY, LEGACY_ACTIVE_TASK_KEY]);
+  const map = { ...((values[ACTIVE_TASKS_KEY] ?? {}) as Record<string, ActiveTask>) };
+  const legacy = values[LEGACY_ACTIVE_TASK_KEY] as ActiveTask | undefined;
+  if (legacy?.taskId) {
+    // 旧版本升级上来的在途任务：并入多任务表，避免失去监控。
+    map[legacy.taskId] = legacy;
+    await chrome.storage.local.remove([LEGACY_ACTIVE_TASK_KEY]);
+    await chrome.storage.local.set({ [ACTIVE_TASKS_KEY]: map });
+  }
+  return map;
+}
+
+async function writeActiveTasks(map: Record<string, ActiveTask>): Promise<void> {
+  if (Object.keys(map).length === 0) {
+    await chrome.storage.local.remove([ACTIVE_TASKS_KEY]);
+  } else {
+    await chrome.storage.local.set({ [ACTIVE_TASKS_KEY]: map });
+  }
 }
 
 /**
@@ -311,38 +347,44 @@ async function alreadyLanded(
 }
 
 async function watchTick(): Promise<void> {
-  const values = await chrome.storage.local.get(["activeTask"]);
-  const task = values["activeTask"] as
-    | { taskId: string; filename: string; url: string; startedAt?: string; bytes?: number | null }
-    | undefined;
-  if (!task || !task.taskId) {
+  const tasks = await readActiveTasks();
+  const entries = Object.values(tasks).filter((t) => t && t.taskId);
+  if (entries.length === 0) {
     await disarmTaskWatch();
     return;
   }
-  try {
-    const reply = await sendToBridge({ type: Msg.QueryStatus, taskId: task.taskId });
-    if (reply.type === Msg.Completed) {
-      await chrome.storage.local.remove(["activeTask"]);
-      await disarmTaskWatch();
-      await diag("WATCH", `task=${task.taskId} 完成`);
-    } else if (reply.type === Msg.Failed) {
-      // 受理后失败：浏览器副本已取消，必须回退原生下载，否则文件丢失。
-      await diag("WATCH", `task=${task.taskId} 失败，回退浏览器：${reply.reason ?? "?"}`);
-      await chrome.storage.local.remove(["activeTask"]);
-      await disarmTaskWatch();
-      // R-06：Core 重启后任务表丢失会伪装成失败；先确认文件没落盘再回退。
-      if (await alreadyLanded(task.filename, task.startedAt, task.bytes)) {
-        await diag("WATCH", `task=${task.taskId} 失败响应但文件已落盘（Core 重启），跳过回退避免重复下载`);
-        return;
+  // 串行查询，避免一次 tick 打爆 Bridge；每个任务独立处理终态。
+  for (const task of entries) {
+    try {
+      const reply = await sendToBridge({ type: Msg.QueryStatus, taskId: task.taskId });
+      if (reply.type === Msg.Completed) {
+        delete tasks[task.taskId];
+        await writeActiveTasks(tasks);
+        await diag("WATCH", `task=${task.taskId} 完成`);
+      } else if (reply.type === Msg.Failed) {
+        // 受理后失败：浏览器副本已取消，必须回退原生下载，否则文件丢失。
+        await diag("WATCH", `task=${task.taskId} 失败，回退浏览器：${reply.reason ?? "?"}`);
+        // 先从监控表移除，防止下一 tick 重复回退同一任务。
+        delete tasks[task.taskId];
+        await writeActiveTasks(tasks);
+        // R-06：Core 重启后任务表丢失会伪装成失败；先确认文件没落盘再回退。
+        if (await alreadyLanded(task.filename, task.startedAt, task.bytes)) {
+          await diag("WATCH", `task=${task.taskId} 失败响应但文件已落盘（Core 重启），跳过回退避免重复下载`);
+          continue;
+        }
+        const stub = { id: -1, url: task.url, finalUrl: task.url, filename: task.filename } as
+          chrome.downloads.DownloadItem;
+        await fallbackToBrowser(stub, task.url, task.filename, String(reply.reason ?? "任务失败"));
       }
-      const stub = { id: -1, url: task.url, finalUrl: task.url, filename: task.filename } as
-        chrome.downloads.DownloadItem;
-      await fallbackToBrowser(stub, task.url, task.filename, String(reply.reason ?? "任务失败"));
+      // progress：保留该任务记录，下一 tick 继续。
+    } catch (error) {
+      // Bridge 暂不可用不视为失败（可能 Core 重启中）；保留任务下轮再查。
+      await diag("WATCH", `task=${task.taskId} 查询暂不可用：${String(error)}`);
     }
-    // progress：保持 activeTask 与 alarm，下一 tick 继续。
-  } catch (error) {
-    // Bridge 暂不可用不视为失败（可能 Core 重启中）；保留任务下轮再查。
-    await diag("WATCH", `task=${task.taskId} 查询暂不可用：${String(error)}`);
+  }
+  // 全部到终态后停表，避免空转。
+  if (Object.keys(tasks).length === 0) {
+    await disarmTaskWatch();
   }
 }
 
@@ -443,16 +485,17 @@ async function capture(item: chrome.downloads.DownloadItem): Promise<boolean> {
         userAgent: ctx.userAgent,
       });
       if (reply["type"] === Msg.Accepted && typeof reply["taskId"] === "string") {
-        await chrome.storage.local.set({
-          activeTask: {
-            taskId: reply["taskId"],
-            filename,
-            url,
-            startedAt: new Date().toISOString(),
-            // HN-05：记录预期大小，Core 重启后用它验证落盘文件确属本任务。
-            bytes,
-          },
-        });
+        // HN-NEW-04：按 taskId 分别登记，多个并发接管互不覆盖。
+        const tasks = await readActiveTasks();
+        tasks[reply["taskId"]] = {
+          taskId: reply["taskId"],
+          filename,
+          url,
+          startedAt: new Date().toISOString(),
+          // HN-05：记录预期大小，Core 重启后用它验证落盘文件确属本任务。
+          bytes,
+        };
+        await writeActiveTasks(tasks);
         await diag("BRIDGE", `id=${item.id} 接管成功 task=${reply["taskId"]}`);
         // M-03：受理后必须持续监控 Core 任务至终态。浏览器原生副本已取消，
         // 若受理后 Core 失败且不回退，文件会静默丢失。用 alarms 周期性查询

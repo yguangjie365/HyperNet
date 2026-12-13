@@ -18,7 +18,7 @@
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,10 @@ struct Inner {
     net_rolled_back: AtomicBool,
     /// true = stop() 主动停止；false = 子进程意外退出。
     stop_requested: AtomicBool,
+    /// 运行代次（RISK-01）：每次 start 递增，watcher 持自己的代次，
+    /// 循环内不匹配即退出——避免快速 stop→start 后旧 watcher 继续
+    /// 观察并干扰新实例（Inner 在进程内复用，旧 watcher 的 Arc 指向同一对象）。
+    generation: AtomicU64,
 }
 
 /// 数据面生命周期管理器。线程安全；放在 [`crate::state::CoreState`] 中全局共享。
@@ -149,6 +153,7 @@ impl TunnelManager {
                 child: Mutex::new(None),
                 net_rolled_back: AtomicBool::new(false),
                 stop_requested: AtomicBool::new(false),
+                generation: AtomicU64::new(0),
             }),
         }
     }
@@ -355,8 +360,10 @@ impl TunnelManager {
         }
         self.inner.net_rolled_back.store(false, Ordering::SeqCst);
 
+        // RISK-01：递增代次，旧 watcher 在下一轮检测到代次变化即自行退出。
+        let my_gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let inner = self.inner.clone();
-        std::thread::spawn(move || watcher(inner));
+        std::thread::spawn(move || watcher(inner, my_gen));
 
         logging::info(format!(
             "数据面已启动 tun={} IfIndex={if_index} tun2socks_pid={pid} 代理=127.0.0.1:{}",
@@ -1142,11 +1149,17 @@ fn rollback_net(inner: &Arc<Inner>) {
 /// 任何一项连续 2 次失败都立即回滚网络并停止数据面——这是 TUN 全局
 /// 接管场景的“断网保险”：代理一旦不能转发，/1 路由会把整机流量黑洞，
 /// 必须在数秒内退回直连。
-fn watcher(inner: Arc<Inner>) {
+fn watcher(inner: Arc<Inner>, my_gen: u64) {
     let mut tick: u64 = 0;
     let mut health_failures: u32 = 0;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        // RISK-01：代次已变 = 本 watcher 所属实例已被 stop/重启取代，立即退出。
+        // 必须先检查代次再检查 stop_requested：后者是共享标志，新实例 start
+        // 会把它复位为 false，旧 watcher 会误判为"继续运行"。
+        if inner.generation.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
         if inner.stop_requested.load(Ordering::SeqCst) {
             return; // stop()/取消已接管
         }

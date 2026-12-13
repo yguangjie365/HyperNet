@@ -38,8 +38,11 @@ RestartApplications=no
 Source: "{#SourceDir}\hypernet-core.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\hypernet-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\hypernet-bridge.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\tun2socks.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: FileExists(ExpandConstant('{#SourceDir}\tun2socks.exe'))
-Source: "{#SourceDir}\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: FileExists(ExpandConstant('{#SourceDir}\wintun.dll'))
+; RISK-02：TUN 必需组件去掉 `Check: FileExists(...)`。打包阶段缺文件时
+; ISCC 直接报错中止，避免生成"安装成功但 E2 启动失败"的残缺安装包。
+; 两个文件由 scripts/fetch-tun2socks.ps1 校验哈希后放入 release 目录。
+Source: "{#SourceDir}\tun2socks.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\scripts\register-native-host.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\fetch-tun2socks.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion

@@ -283,10 +283,28 @@ pub fn enable(port: u16) -> Result<(), String> {
 }
 
 /// ProxyServer 是否指向指定端口的本机代理。
+/// 判断系统代理是否指向本应用的实际端口。
+///
+/// HN-NEW-06：不能做子串匹配——端口 8080 会命中 `127.0.0.1:80801`，
+/// 导致关闭时误以为代理仍属于自己，用备份覆盖其他软件刚设置的值。
+/// 这里拆 `;` 分项、剥 `scheme=` 前缀，取末段端口做整数比对。
 fn server_uses_port(server: Option<&str>, port: u16) -> bool {
-    server
-        .map(|s| s.contains(&format!("127.0.0.1:{port}")))
-        .unwrap_or(false)
+    let Some(server) = server else {
+        return false;
+    };
+    server.split(';').any(|entry| {
+        // 形如 `http=127.0.0.1:8080` 或裸 `127.0.0.1:8080`
+        let value = entry.rsplit('=').next().unwrap_or(entry).trim();
+        // 只认本机回环
+        let Some((host, port_str)) = value.rsplit_once(':') else {
+            return false;
+        };
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host != "127.0.0.1" && host != "localhost" {
+            return false;
+        }
+        port_str.trim().parse::<u16>().map(|p| p == port).unwrap_or(false)
+    })
 }
 
 /// 还原系统代理：有备份则恢复原值，否则关闭 ProxyEnable。
@@ -410,6 +428,28 @@ mod tests {
         assert!(server_uses_port(server.as_deref(), 8888));
         // 配置默认 8080 时不能误判为「不是本应用」而留下残留代理。
         assert!(!server_uses_port(server.as_deref(), 8080));
+    }
+
+    /// HN-NEW-06：端口前缀碰撞不得误判归属。
+    #[test]
+    fn ownership_rejects_port_prefix_collision() {
+        let s = |v: &str| Some(v.to_string());
+        // 80801 / 80800 都不能被当成 8080
+        assert!(!server_uses_port(s("127.0.0.1:80801").as_deref(), 8080));
+        assert!(!server_uses_port(s("127.0.0.1:80800").as_deref(), 8080));
+        assert!(!server_uses_port(s("127.0.0.1:808").as_deref(), 8080));
+        // 精确匹配仍成立（裸值、多协议、localhost、方括号 IPv6 形式）
+        assert!(server_uses_port(s("127.0.0.1:8080").as_deref(), 8080));
+        assert!(server_uses_port(
+            s("http=127.0.0.1:8080;https=127.0.0.1:8080;socks=127.0.0.1:8080").as_deref(),
+            8080
+        ));
+        assert!(server_uses_port(s("localhost:8888").as_deref(), 8888));
+        // 非本机地址不属于本应用
+        assert!(!server_uses_port(s("10.0.0.5:8080").as_deref(), 8080));
+        // 非法端口不 panic
+        assert!(!server_uses_port(s("127.0.0.1:abc").as_deref(), 8080));
+        assert!(!server_uses_port(None, 8080));
     }
 
     #[test]

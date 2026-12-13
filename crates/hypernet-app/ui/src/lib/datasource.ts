@@ -636,8 +636,9 @@ class MockSource implements DataSource {
         l.speed = 0
         continue
       }
-      if (!this.liveEgress) {
-        // 仅在真实吞吐不可用时模拟；Core 出口数据到位后链路速率由 applyCoreStatus 写入。
+      if (!this.liveEgress && !this.tauri) {
+        // 仅浏览器预览模拟；真实客户端首帧前速率必须保持 0（HN-NEW-05），
+        // 否则 Core 首份快照返回前会凭空出现模拟速率并污染累计字节。
         const target = baseSpeed(l.kind) * (0.82 + Math.random() * 0.36)
         l.speed = clamp(l.speed + (target - l.speed) * 0.35, 0.2, 60)
         // T-11：累计流量只在模拟模式按 tick 积分。真实模式下 Core 未上报
