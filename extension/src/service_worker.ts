@@ -282,6 +282,14 @@ interface ActiveTask {
   bytes?: number | null;
 }
 
+/**
+ * HN-NEW-09：周期报警器**常驻**，不再随任务表清空而拆除。
+ *
+ * 原实现两处 `disarmTaskWatch`（watchTick 发现空表时）与 capture 的
+ * `armTaskWatch` 是两条独立异步流程：空表快照下发的 clear 可能落在
+ * 新任务 create 之后，导致「任务在表内但周期监控已停」，失败无法回退。
+ * 现在始终保留 alarm，空表时 tick 直接返回——代价仅每 30 秒一次 storage 读。
+ */
 async function armTaskWatch(): Promise<void> {
   await chrome.alarms.create(TASK_WATCH_ALARM, {
     delayInMinutes: TASK_WATCH_INTERVAL_MIN,
@@ -289,30 +297,36 @@ async function armTaskWatch(): Promise<void> {
   });
 }
 
-async function disarmTaskWatch(): Promise<void> {
-  await chrome.alarms.clear(TASK_WATCH_ALARM);
+/** 纯读取任务表——**不得在此写入**（HN-NEW-08：迁移会绕过串行锁）。 */
+async function readTasksOnly(): Promise<Record<string, ActiveTask>> {
+  const values = await chrome.storage.local.get([ACTIVE_TASKS_KEY]);
+  return { ...((values[ACTIVE_TASKS_KEY] ?? {}) as Record<string, ActiveTask>) };
 }
 
-/** 读取全部在监控中的接管任务（含旧版单任务键的一次性迁移）。 */
-async function readActiveTasksRaw(): Promise<Record<string, ActiveTask>> {
-  const values = await chrome.storage.local.get([ACTIVE_TASKS_KEY, LEGACY_ACTIVE_TASK_KEY]);
-  const map = { ...((values[ACTIVE_TASKS_KEY] ?? {}) as Record<string, ActiveTask>) };
-  const legacy = values[LEGACY_ACTIVE_TASK_KEY] as ActiveTask | undefined;
-  if (legacy?.taskId) {
-    // 旧版本升级上来的在途任务：并入多任务表，避免失去监控。
-    map[legacy.taskId] = legacy;
-    await chrome.storage.local.remove([LEGACY_ACTIVE_TASK_KEY]);
-    await chrome.storage.local.set({ [ACTIVE_TASKS_KEY]: map });
-  }
-  return map;
-}
-
-async function writeActiveTasksRaw(map: Record<string, ActiveTask>): Promise<void> {
+async function writeTasksOnly(map: Record<string, ActiveTask>): Promise<void> {
   if (Object.keys(map).length === 0) {
     await chrome.storage.local.remove([ACTIVE_TASKS_KEY]);
   } else {
     await chrome.storage.local.set({ [ACTIVE_TASKS_KEY]: map });
   }
+}
+
+/**
+ * HN-NEW-08：旧版单任务键迁移**必须在串行锁内执行**。
+ *
+ * 原实现把迁移写操作放在读取函数里，而读取函数也被锁外的 watchTick 调用，
+ * 迁移时的 `set(activeTasks)` 会绕过 taskWriteChain，与 upsert 交错覆盖新任务。
+ * 现在迁移是独立的锁内操作，读函数保持只读。
+ */
+async function migrateLegacyInLock(): Promise<void> {
+  const values = await chrome.storage.local.get([LEGACY_ACTIVE_TASK_KEY]);
+  const legacy = values[LEGACY_ACTIVE_TASK_KEY] as ActiveTask | undefined;
+  if (!legacy?.taskId) return;
+  const map = await readTasksOnly();
+  // 旧版本升级上来的在途任务：并入多任务表，避免失去监控。
+  map[legacy.taskId] = legacy;
+  await chrome.storage.local.remove([LEGACY_ACTIVE_TASK_KEY]);
+  await writeTasksOnly(map);
 }
 
 /**
@@ -339,9 +353,11 @@ function withTaskLock<T>(fn: () => Promise<T>): Promise<T> {
 /** 锁内读最新表 → 应用 mutator → 写回。mutator 只应改动目标任务。 */
 async function mutateTasks(mutator: (map: Record<string, ActiveTask>) => void): Promise<void> {
   await withTaskLock(async () => {
-    const map = await readActiveTasksRaw();
+    // 迁移必须先于本次修改完成，否则旧版任务会被写回覆盖掉。
+    await migrateLegacyInLock();
+    const map = await readTasksOnly();
     mutator(map);
-    await writeActiveTasksRaw(map);
+    await writeTasksOnly(map);
   });
 }
 
@@ -359,19 +375,25 @@ async function upsertActiveTask(task: ActiveTask): Promise<void> {
 async function takeActiveTask(taskId: string): Promise<boolean> {
   let removed = false;
   await withTaskLock(async () => {
-    const map = await readActiveTasksRaw();
+    await migrateLegacyInLock();
+    const map = await readTasksOnly();
     if (map[taskId]) {
       delete map[taskId];
-      await writeActiveTasksRaw(map);
+      await writeTasksOnly(map);
       removed = true;
     }
   });
   return removed;
 }
 
-/** 读取当前监控表快照（chrome.storage.get 本身原子，无需加锁）。 */
+/** 读取当前监控表快照；若存在旧版单任务键，先经锁内迁移再读。 */
 async function readActiveTasks(): Promise<Record<string, ActiveTask>> {
-  return readActiveTasksRaw();
+  const legacy = await chrome.storage.local.get([LEGACY_ACTIVE_TASK_KEY]);
+  if (legacy[LEGACY_ACTIVE_TASK_KEY]) {
+    // 迁移走串行锁，避免与 capture 的 upsert 交错（HN-NEW-08）。
+    await withTaskLock(migrateLegacyInLock);
+  }
+  return readTasksOnly();
 }
 
 /**
@@ -409,7 +431,7 @@ async function watchTick(): Promise<void> {
   const tasks = await readActiveTasks();
   const entries = Object.values(tasks).filter((t) => t && t.taskId);
   if (entries.length === 0) {
-    await disarmTaskWatch();
+    // HN-NEW-09：报警器常驻，空表直接返回，不清 alarm（见 armTaskWatch 注释）。
     return;
   }
   // 串行查询，避免一次 tick 打爆 Bridge；每个任务独立处理终态。
@@ -445,16 +467,16 @@ async function watchTick(): Promise<void> {
       await diag("WATCH", `task=${task.taskId} 查询暂不可用：${String(error)}`);
     }
   }
-  // 重新读取确认是否还有残留任务，避免用旧快照误停表。
-  const remaining = await readActiveTasks();
-  if (Object.keys(remaining).length === 0) {
-    await disarmTaskWatch();
-  }
+  // 任务表可能已空，但报警器常驻（HN-NEW-09），不在此拆除。
 }
 
 safeListen(chrome.alarms.onAlarm, (alarm) => {
   if (alarm.name === TASK_WATCH_ALARM) void watchTick();
 }, "alarms.onAlarm");
+
+// HN-NEW-09：SW 每次唤醒都会执行顶层代码，ensure 常驻报警器存在（create 幂等）。
+// 空表 tick 只做一次 storage 读即返回，开销可忽略；换取永不停摆的失败回退监控。
+void armTaskWatch();
 
 /**
  * 接管全流程。返回 true 表示浏览器副本已被取消且 Core 已受理；

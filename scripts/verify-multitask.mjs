@@ -24,32 +24,30 @@ const queryDelayMs = new Map();
 const queryState = new Map();
 
 const storage = { enabled: true, thresholdBytes: 1, diagnostics: [] };
-const portListeners = { message: [] };
 
 globalThis.chrome = {
   runtime: {
     lastError: undefined,
     connectNative() {
+      // 每个 port 独立持有自己的监听者：真实 chrome.runtime.Port 是 per-port
+      // 投递，若共享全局数组，并发请求的回复会互相串扰（A 的回复被 B 收到）。
+      const myListeners = [];
       const port = {
         onMessage: {
           addListener(cb) {
-            portListeners.message.push(cb);
+            myListeners.push(cb);
           },
         },
         onDisconnect: { addListener() {} },
         postMessage(msg) {
           bridgeCalls.push(msg);
           const reply = buildReply(msg);
+          const deliver = () => {
+            for (const cb of myListeners) cb(reply);
+          };
           const delay = msg.type === "queryStatus" ? (queryDelayMs.get(msg.taskId) ?? 0) : 0;
-          if (delay > 0) {
-            setTimeout(() => {
-              for (const cb of portListeners.message) cb(reply);
-            }, delay);
-          } else {
-            queueMicrotask(() => {
-              for (const cb of portListeners.message) cb(reply);
-            });
-          }
+          if (delay > 0) setTimeout(deliver, delay);
+          else queueMicrotask(deliver);
         },
         disconnect() {},
       };
@@ -107,6 +105,9 @@ Object.defineProperty(globalThis, "navigator", {
 });
 
 let taskSeq = 0;
+let probeSeq = 0;
+/** HN-NEW-04R2：模拟 Core 启动代次，切换后 taskId 前缀变化但序号可重复。 */
+let currentBoot = "boot1";
 function buildReply(msg) {
   if (msg.type === "probeSize") {
     return {
@@ -114,11 +115,13 @@ function buildReply(msg) {
       bytes: 50_000_000,
       finalUrl: msg.url,
       supportsRange: true,
-      handoffToken: `h-${++taskSeq}`,
+      handoffToken: `h-${++probeSeq}`,
     };
   }
   if (msg.type === "takeOver") {
-    return { type: "accepted", taskId: `dl-boot1-${taskSeq}` };
+    // 真实 Core 每次受理都 fetch_add 分配唯一序号；mock 必须同样唯一，
+    // 否则两个并发任务会拿到同一个 taskId，测试结论失真。
+    return { type: "accepted", taskId: `dl-${currentBoot}-${++taskSeq}` };
   }
   if (msg.type === "queryStatus") {
     const state = queryState.get(msg.taskId) ?? "progress";
@@ -150,29 +153,31 @@ await import("../extension/js/service_worker.js");
 assert(typeof determiningCb === "function", "onDeterminingFilename 监听器已注册");
 assert(alarmCbs.length > 0, "alarms.onAlarm 监听器已注册");
 
-// T1：并发接管 A、B，两者都应进入监控表
-determiningCb({ id: 1, url: BASE + "a.bin", finalUrl: BASE + "a.bin", filename: "a.bin", referrer: "", totalBytes: 50_000_000 }, () => suggestCalls.push(1));
-await sleep(120);
-const idA = activeIds()[0];
-determiningCb({ id: 2, url: BASE + "b.bin", finalUrl: BASE + "b.bin", filename: "b.bin", referrer: "", totalBytes: 50_000_000 }, () => suggestCalls.push(2));
-await sleep(120);
-const idB = activeIds().find((k) => k !== idA);
-assert(activeIds().length === 2, `T1 并发接管后应有两个任务，实际 ${JSON.stringify(activeIds())}`);
-assert(typeof idB === "string", "T1 第二个任务已登记");
+// T1：**同时**触发 A、B 两个下载事件（不等待 A 完成），验证真正并发登记
+const itemA = { id: 1, url: BASE + "a.bin", finalUrl: BASE + "a.bin", filename: "a.bin", referrer: "", totalBytes: 50_000_000 };
+const itemB = { id: 2, url: BASE + "b.bin", finalUrl: BASE + "b.bin", filename: "b.bin", referrer: "", totalBytes: 50_000_000 };
+// 两个 capture() 在同一事件循环轮次内启动，模拟浏览器连续发起两个下载。
+determiningCb(itemA, () => suggestCalls.push(1));
+determiningCb(itemB, () => suggestCalls.push(2));
+await sleep(250);
+const ids = activeIds();
+assert(ids.length === 2, `T1 并发接管后应有两个任务，实际 ${JSON.stringify(ids)}`);
+const idA = ids[0];
+const idB = ids[1];
+assert(idA !== idB, "T1 两个任务的 taskId 必须不同");
 
-// T2：A 的查询挂起期间 B 被接管 → A 完成后不得覆盖 B（R1 竞态）
+// T2：A 的查询挂起期间，**走真实接管流程**登记 C → A 完成后不得覆盖 C（R1 竞态）
 queryState.set(idA, "completed");
-queryDelayMs.set(idA, 250);
-const idC = "dl-boot1-manual-c";
+queryDelayMs.set(idA, 300);
 fireAlarm(); // watchTick 开始：读 {A,B}，查询 A 挂起
-await sleep(60); // 挂起窗口内插入新任务 C
-await chrome.storage.local.set({
-  activeTasks: { ...activeTasks(), [idC]: { taskId: idC, filename: "c.bin", url: BASE + "c.bin", startedAt: new Date().toISOString(), bytes: 1 } },
-});
-await sleep(400); // 等 A 的 completed 回来并处理完
+await sleep(60); // 挂起窗口内用真实 capture 登记 C（而非直接写 storage）
+const itemC = { id: 3, url: BASE + "c.bin", finalUrl: BASE + "c.bin", filename: "c.bin", referrer: "", totalBytes: 50_000_000 };
+determiningCb(itemC, () => suggestCalls.push(3));
+await sleep(450); // 等 A 的 completed 回来并处理完
+const idC = activeIds().find((k) => k !== idA && k !== idB);
 assert(!activeIds().includes(idA), "T2 A 完成后已从监控表移除");
 assert(activeIds().includes(idB), "T2 A 的终态处理不得覆盖 B 的监控记录（R1）");
-assert(activeIds().includes(idC), "T2 挂起窗口内新增的 C 不得被旧快照覆盖（R1）");
+assert(typeof idC === "string", "T2 挂起窗口内通过真实 capture 登记了 C（R1）");
 
 // T3：A/B/C 中让 B 失败，只回退 B 一次，A/C 不受影响
 queryState.set(idB, "failed");
@@ -189,12 +194,15 @@ fireAlarm();
 await sleep(250);
 assert(downloadsCalls.length === 1, "T3 重复 tick 不重复回退（幂等门）");
 
-// T4：不同 taskId 互不覆盖（含跨 Core 重启的同序号 ID）
+// T4：模拟 Core 重启（新代次前缀）后经真实 capture 登记新任务，与旧代次任务共存
 queryState.set(idC, "progress");
-const rebootId = "dl-boot2-0"; // 新 Core 代次前缀，与旧 dl-boot1-0 不同
-await chrome.storage.local.set({
-  activeTasks: { ...activeTasks(), [rebootId]: { taskId: rebootId, filename: "r.bin", url: BASE + "r.bin", startedAt: new Date().toISOString(), bytes: 1 } },
-});
-assert(activeIds().includes(idC) && activeIds().includes(rebootId), "T4 不同 taskId 的记录互不覆盖（R2 键隔离）");
+currentBoot = "boot2"; // 新 Core 代次：序号会与旧代次重复，但前缀不同
+const itemR = { id: 4, url: BASE + "r.bin", finalUrl: BASE + "r.bin", filename: "r.bin", referrer: "", totalBytes: 50_000_000 };
+determiningCb(itemR, () => suggestCalls.push(4));
+await sleep(250);
+const rebootId = activeIds().find((k) => k.startsWith("dl-boot2-"));
+assert(typeof rebootId === "string", `T4 新代次任务已登记（实际 ${JSON.stringify(activeIds())}）`);
+assert(activeIds().includes(idC), "T4 旧代次任务 C 仍保留，未被新代次覆盖（R2 键隔离）");
+assert(activeIds().includes(rebootId), "T4 新代次任务独立存在");
 
 console.log("\n=== HN-NEW-04R1/R2 多任务并发验证全部通过 ===");

@@ -296,6 +296,16 @@ pub struct DownloadManager {
     boot: String,
 }
 
+/// HN-NEW-04R2：任务 ID = `dl-<启动代次>-<序号>`，跨 Core 重启唯一。
+/// `boot` 为空（`Default` 构造，测试用）时退回旧格式，保持既有断言兼容。
+fn make_task_id(boot: &str, seq: u64) -> String {
+    if boot.is_empty() {
+        format!("dl-{seq}")
+    } else {
+        format!("dl-{boot}-{seq}")
+    }
+}
+
 /// 生成一次性启动代次令牌（纳秒时间戳 + PID）。
 fn boot_token() -> String {
     let nanos = std::time::SystemTime::now()
@@ -343,13 +353,7 @@ impl DownloadManager {
         // 两个近乎同时到达的同名 takeOver 可双双通过检查，各自 spawn 后
         // 交替写同一 .part/.meta；现在单临界区彻底关闭 check-then-insert 窗口。
         let seq = self.next_id.fetch_add(1, Ordering::AcqRel);
-        // HN-NEW-04R2：带启动代次的 ID 跨 Core 重启唯一；Default 构造
-        //（测试用，boot 为空）退回旧格式，保持既有断言兼容。
-        let id = if self.boot.is_empty() {
-            format!("dl-{seq}")
-        } else {
-            format!("dl-{}-{seq}", self.boot)
-        };
+        let id = make_task_id(&self.boot, seq);
         let state = Arc::new(std::sync::Mutex::new(TaskState::Pending));
         let downloaded = Arc::new(AtomicU64::new(0));
         let total = Arc::new(std::sync::Mutex::new(request.total_bytes));
@@ -1929,6 +1933,24 @@ mod tests {
             classify_target(&map, "dir|same.bin", "http://example/x"),
             TargetClaim::Free
         ));
+    }
+
+    /// HN-NEW-04R2：两个 Core 实例（模拟重启）生成的启动代次与任务 ID 必须不同，
+    /// 否则扩展的持久化监控表会以相同 taskId 互相覆盖。
+    #[test]
+    fn task_id_unique_across_manager_instances() {
+        let a = DownloadManager::new();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = DownloadManager::new();
+        assert!(!a.boot.is_empty() && !b.boot.is_empty(), "生产构造必须带启动代次");
+        assert_ne!(a.boot, b.boot, "两次 Core 启动的代次必须不同");
+        // 同序号在不同代次下产生不同 ID（重启后 dl-0 不会撞车）。
+        assert_ne!(make_task_id(&a.boot, 0), make_task_id(&b.boot, 0));
+        // 同代次下序号递增产生不同 ID。
+        assert_ne!(make_task_id(&a.boot, 0), make_task_id(&a.boot, 1));
+        // Default 构造保持旧格式，兼容既有测试断言。
+        assert_eq!(make_task_id("", 7), "dl-7");
+        assert_eq!(make_task_id(&a.boot, 0), format!("dl-{}-0", a.boot));
     }
 
     #[test]
