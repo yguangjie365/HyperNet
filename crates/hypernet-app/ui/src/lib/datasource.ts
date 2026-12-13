@@ -1081,7 +1081,9 @@ class MockSource implements DataSource {
 }
 
 export function createDataSource(links: Link[], coreAvailable = true, tauri = false): DataSource {
-  const src = new MockSource(links.length ? links : demoLinks(), coreAvailable, tauri)
+  // HN-NEW-07：真实客户端网卡枚举为空时不能回退到演示网卡（否则会展示
+  // 示例 WLAN/手机热点身份与模拟延迟）。只有浏览器预览才允许 demoLinks()。
+  const src = new MockSource(tauri ? links : links.length ? links : demoLinks(), coreAvailable, tauri)
   src.start()
   return src
 }

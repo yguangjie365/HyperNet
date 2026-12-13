@@ -289,11 +289,28 @@ pub struct DownloadManager {
     by_target:
         Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<DownloadTask>>>>,
     next_id: AtomicU64,
+    /// HN-NEW-04R2：任务 ID 的启动代次前缀。扩展把在监控中的任务按 taskId
+    /// 持久化在 `chrome.storage.local`，Core 重启后序列若从 0 重新开始，
+    /// 新 `dl-0` 会覆盖尚未回退的旧 `dl-0` 记录。混入启动时刻（纳秒）
+    /// 与 PID 保证跨进程重启唯一。
+    boot: String,
+}
+
+/// 生成一次性启动代次令牌（纳秒时间戳 + PID）。
+fn boot_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}{:x}", std::process::id())
 }
 
 impl DownloadManager {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            boot: boot_token(),
+            ..Self::default()
+        }
     }
 
     /// 提交下载任务，立即返回（后台线程执行）。不带请求 ID（无幂等保证）。
@@ -325,7 +342,14 @@ impl DownloadManager {
         // 完成"检查 + 登记"。原实现先加锁检查再解锁、构造后重新加锁插入，
         // 两个近乎同时到达的同名 takeOver 可双双通过检查，各自 spawn 后
         // 交替写同一 .part/.meta；现在单临界区彻底关闭 check-then-insert 窗口。
-        let id = format!("dl-{}", self.next_id.fetch_add(1, Ordering::AcqRel));
+        let seq = self.next_id.fetch_add(1, Ordering::AcqRel);
+        // HN-NEW-04R2：带启动代次的 ID 跨 Core 重启唯一；Default 构造
+        //（测试用，boot 为空）退回旧格式，保持既有断言兼容。
+        let id = if self.boot.is_empty() {
+            format!("dl-{seq}")
+        } else {
+            format!("dl-{}-{seq}", self.boot)
+        };
         let state = Arc::new(std::sync::Mutex::new(TaskState::Pending));
         let downloaded = Arc::new(AtomicU64::new(0));
         let total = Arc::new(std::sync::Mutex::new(request.total_bytes));

@@ -84,7 +84,17 @@ globalThis.chrome = {
           diagEvents.push(...obj.diagnostics.map((d) => d.event));
         }
       },
+      async remove(keys) {
+        for (const k of keys) delete storage[k];
+      },
     },
+  },
+  // M-03 起 SW 注册了 alarms.onAlarm（失败回退监控）；HN-NEW-04 后还会
+  // create/clear 告警。本脚本只验证单次被拒回退，不触发 tick，故为静态桩。
+  alarms: {
+    async create() {},
+    async clear() {},
+    onAlarm: { addListener() {} },
   },
   action: { onClicked: { addListener() {} } },
 };

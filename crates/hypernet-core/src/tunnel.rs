@@ -163,6 +163,8 @@ impl TunnelManager {
     /// 任何一步失败都会清理已完成的步骤：网络资源（IP/路由）成功即登记，
     /// 统一回滚；tun2socks 子进程由 cleanup 强制终止（不依赖 watcher）。
     pub fn start(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
+        // RISK-01R：本次启动的代次，在 Starting 状态转换内分配。
+        let mut my_gen: u64 = 0;
         // ---- 占位：防并发 start（MJ-2）----
         {
             let mut g = self.inner.state.lock().unwrap();
@@ -173,6 +175,12 @@ impl TunnelManager {
                 ),
                 Phase::Starting => bail!("数据面正在启动中，请等待当前启动完成"),
                 Phase::Stopped => {
+                    // RISK-01R：代次递增必须与 stop_requested 复位同临界区，
+                    // 且发生在 Starting 阶段——旧 watcher 在新实例创建子进程
+                    // 之前就已失效。若推迟到启动成功后再递增，旧 watcher 在
+                    // 整个启动窗口内仍可通过 generation 检查并读到复位的
+                    // stop_requested=false。
+                    my_gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
                     // 取消标志的复位必须和 Starting 状态在同一把锁内完成，
                     // 否则 stop() 可能在这两步之间置位又被覆盖（复审 R4）。
                     self.inner.stop_requested.store(false, Ordering::SeqCst);
@@ -183,7 +191,7 @@ impl TunnelManager {
             }
         }
 
-        let result = self.start_inner(cfg);
+        let result = self.start_inner(cfg, my_gen);
         if result.is_err() {
             // 复位 Starting（start_inner 内部已完成网络/子进程清理）
             let mut g = self.inner.state.lock().unwrap();
@@ -201,7 +209,7 @@ impl TunnelManager {
     }
 
     /// start 的实际执行体。失败时必须先 cleanup（rollback + kill）再返回 Err。
-    fn start_inner(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
+    fn start_inner(&self, cfg: &TunnelConfig, my_gen: u64) -> Result<TunnelStatus> {
         // ---- 1. 内置代理（幂等：端口与出口集合相同则复用）----
         self.ensure_proxy(&cfg.if_indices, cfg.proxy_port, false)?;
         if self.cancelled() {
@@ -360,8 +368,7 @@ impl TunnelManager {
         }
         self.inner.net_rolled_back.store(false, Ordering::SeqCst);
 
-        // RISK-01：递增代次，旧 watcher 在下一轮检测到代次变化即自行退出。
-        let my_gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // RISK-01R：代次已在 Starting 转换时分配（见 start 开头）。
         let inner = self.inner.clone();
         std::thread::spawn(move || watcher(inner, my_gen));
 

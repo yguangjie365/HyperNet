@@ -294,7 +294,7 @@ async function disarmTaskWatch(): Promise<void> {
 }
 
 /** 读取全部在监控中的接管任务（含旧版单任务键的一次性迁移）。 */
-async function readActiveTasks(): Promise<Record<string, ActiveTask>> {
+async function readActiveTasksRaw(): Promise<Record<string, ActiveTask>> {
   const values = await chrome.storage.local.get([ACTIVE_TASKS_KEY, LEGACY_ACTIVE_TASK_KEY]);
   const map = { ...((values[ACTIVE_TASKS_KEY] ?? {}) as Record<string, ActiveTask>) };
   const legacy = values[LEGACY_ACTIVE_TASK_KEY] as ActiveTask | undefined;
@@ -307,12 +307,71 @@ async function readActiveTasks(): Promise<Record<string, ActiveTask>> {
   return map;
 }
 
-async function writeActiveTasks(map: Record<string, ActiveTask>): Promise<void> {
+async function writeActiveTasksRaw(map: Record<string, ActiveTask>): Promise<void> {
   if (Object.keys(map).length === 0) {
     await chrome.storage.local.remove([ACTIVE_TASKS_KEY]);
   } else {
     await chrome.storage.local.set({ [ACTIVE_TASKS_KEY]: map });
   }
+}
+
+/**
+ * HN-NEW-04R1：所有 activeTasks 修改串行执行。
+ *
+ * 原实现是「整表读 → await 查询 → 整表写回」。异步在 await 处让出执行权后，
+ * capture(B) 可能已把 B 写入存储，而 watchTick 随后用旧快照整表覆盖，
+ * 导致 B 的监控记录丢失（文件失败后无人回退）。这里用单条 Promise 链
+ * 串行化所有写入，并在每次修改时重新读取最新状态，只动目标任务。
+ */
+let taskWriteChain: Promise<unknown> = Promise.resolve();
+
+function withTaskLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = (): Promise<T> => fn();
+  const next = taskWriteChain.then(run, run);
+  // 前一次失败不阻塞后续操作。
+  taskWriteChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+/** 锁内读最新表 → 应用 mutator → 写回。mutator 只应改动目标任务。 */
+async function mutateTasks(mutator: (map: Record<string, ActiveTask>) => void): Promise<void> {
+  await withTaskLock(async () => {
+    const map = await readActiveTasksRaw();
+    mutator(map);
+    await writeActiveTasksRaw(map);
+  });
+}
+
+async function upsertActiveTask(task: ActiveTask): Promise<void> {
+  await mutateTasks((map) => {
+    map[task.taskId] = task;
+  });
+}
+
+/**
+ * 原子移除单个任务，返回「本次是否真的删掉了」。
+ * 作为终态处理的幂等门：并发 tick 或重复触发时只有一次能返回 true，
+ * 避免同一任务被回退两次。
+ */
+async function takeActiveTask(taskId: string): Promise<boolean> {
+  let removed = false;
+  await withTaskLock(async () => {
+    const map = await readActiveTasksRaw();
+    if (map[taskId]) {
+      delete map[taskId];
+      await writeActiveTasksRaw(map);
+      removed = true;
+    }
+  });
+  return removed;
+}
+
+/** 读取当前监控表快照（chrome.storage.get 本身原子，无需加锁）。 */
+async function readActiveTasks(): Promise<Record<string, ActiveTask>> {
+  return readActiveTasksRaw();
 }
 
 /**
@@ -354,19 +413,23 @@ async function watchTick(): Promise<void> {
     return;
   }
   // 串行查询，避免一次 tick 打爆 Bridge；每个任务独立处理终态。
+  // 注意：这里**不持有整表快照回写**——终态一律走 takeActiveTask 原子删单键，
+  // 期间新接管的任务不会被这份旧快照覆盖（HN-NEW-04R1）。
   for (const task of entries) {
     try {
       const reply = await sendToBridge({ type: Msg.QueryStatus, taskId: task.taskId });
       if (reply.type === Msg.Completed) {
-        delete tasks[task.taskId];
-        await writeActiveTasks(tasks);
+        await takeActiveTask(task.taskId);
         await diag("WATCH", `task=${task.taskId} 完成`);
       } else if (reply.type === Msg.Failed) {
         // 受理后失败：浏览器副本已取消，必须回退原生下载，否则文件丢失。
+        // 先原子摘除；拿不到即说明已被其它 tick/流程处理过，跳过以免重复回退。
+        const owned = await takeActiveTask(task.taskId);
+        if (!owned) {
+          await diag("WATCH", `task=${task.taskId} 已被其它流程处理，跳过重复回退`);
+          continue;
+        }
         await diag("WATCH", `task=${task.taskId} 失败，回退浏览器：${reply.reason ?? "?"}`);
-        // 先从监控表移除，防止下一 tick 重复回退同一任务。
-        delete tasks[task.taskId];
-        await writeActiveTasks(tasks);
         // R-06：Core 重启后任务表丢失会伪装成失败；先确认文件没落盘再回退。
         if (await alreadyLanded(task.filename, task.startedAt, task.bytes)) {
           await diag("WATCH", `task=${task.taskId} 失败响应但文件已落盘（Core 重启），跳过回退避免重复下载`);
@@ -382,8 +445,9 @@ async function watchTick(): Promise<void> {
       await diag("WATCH", `task=${task.taskId} 查询暂不可用：${String(error)}`);
     }
   }
-  // 全部到终态后停表，避免空转。
-  if (Object.keys(tasks).length === 0) {
+  // 重新读取确认是否还有残留任务，避免用旧快照误停表。
+  const remaining = await readActiveTasks();
+  if (Object.keys(remaining).length === 0) {
     await disarmTaskWatch();
   }
 }
@@ -486,16 +550,15 @@ async function capture(item: chrome.downloads.DownloadItem): Promise<boolean> {
       });
       if (reply["type"] === Msg.Accepted && typeof reply["taskId"] === "string") {
         // HN-NEW-04：按 taskId 分别登记，多个并发接管互不覆盖。
-        const tasks = await readActiveTasks();
-        tasks[reply["taskId"]] = {
+        // HN-NEW-04R1：走串行队列内的原子 upsert，不整表覆盖。
+        await upsertActiveTask({
           taskId: reply["taskId"],
           filename,
           url,
           startedAt: new Date().toISOString(),
           // HN-05：记录预期大小，Core 重启后用它验证落盘文件确属本任务。
           bytes,
-        };
-        await writeActiveTasks(tasks);
+        });
         await diag("BRIDGE", `id=${item.id} 接管成功 task=${reply["taskId"]}`);
         // M-03：受理后必须持续监控 Core 任务至终态。浏览器原生副本已取消，
         // 若受理后 Core 失败且不回退，文件会静默丢失。用 alarms 周期性查询
