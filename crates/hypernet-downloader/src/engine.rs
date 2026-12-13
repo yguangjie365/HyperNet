@@ -840,22 +840,79 @@ fn run_download(
     let ranged_ok = match plan {
         ChunkPlan::Ranged { chunks, .. } => {
             let validator_changed = Arc::new(AtomicBool::new(false));
-            let ranged = run_ranged(
-                &head.final_url,
-                curl,
-                &chunks,
-                &part_path,
-                cancel,
-                downloaded,
-                total,
-                &egress,
-                total_connections,
-                &dl_ctx,
-                progress,
-                &resume_set,
-                if_range.as_deref(),
-                &validator_changed,
-            );
+            // v4.76：单出口优先走 reqwest 连接池路径。
+            //
+            // 旧路径每块一个 curl 子进程 → 每块一次完整 DNS+TCP+TLS 握手
+            //（约 1s），而 2MB 块的传输只要 0.13s，握手开销是传输的 8 倍。
+            // 新路径用同一个 reqwest Client，连接在块之间 keep-alive 复用，
+            // 只有首块付握手成本（对齐 FluxDown / MDM / aria2 的做法）。
+            //
+            // 失败即回退：任何异常都重置进度后走既有 curl 路径，保证行为不变。
+            let mut fast_result: Option<Result<crate::fastpath::FastOutcome, crate::http::HttpError>> =
+                None;
+            if crate::fastpath::supports_single_egress(egress.len())
+                && !chunks.is_empty()
+                && crate::fastpath::pooled_enabled()
+            {
+                let ip = egress
+                    .first()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                fast_result = Some(crate::fastpath::run_ranged_pooled(
+                    &head.final_url,
+                    &chunks,
+                    &part_path,
+                    cancel,
+                    downloaded,
+                    ip,
+                    progress,
+                    &resume_set,
+                    if_range.as_deref(),
+                ));
+            }
+
+            let ranged = match fast_result {
+                Some(Ok(crate::fastpath::FastOutcome::Done)) => {
+                    crate::log("分块下载完成（连接复用路径，单出口）");
+                    Ok(true)
+                }
+                other => {
+                    if let Some(res) = other {
+                        match &res {
+                            Ok(crate::fastpath::FastOutcome::NotApplicable(why)) => {
+                                crate::log(format!("连接复用路径不适用（{why}），回退 curl"));
+                            }
+                            Err(e) => {
+                                crate::log(format!("连接复用路径失败（{e}），回退 curl"));
+                            }
+                            Ok(_) => {}
+                        }
+                        // 回退前必须重置：新路径可能已写盘并累加了字节/进度，
+                        // 不重置会让 curl 路径重复计数、进度翻倍。
+                        downloaded.store(0, Ordering::Release);
+                        reset_speed_sample(speed_sample, 0);
+                        if let Ok(mut pg) = progress.lock() {
+                            pg.clear();
+                        }
+                    }
+                    run_ranged(
+                        &head.final_url,
+                        curl,
+                        &chunks,
+                        &part_path,
+                        cancel,
+                        downloaded,
+                        total,
+                        &egress,
+                        total_connections,
+                        &dl_ctx,
+                        progress,
+                        &resume_set,
+                        if_range.as_deref(),
+                        &validator_changed,
+                    )
+                }
+            };
             // 无论成败都落盘进度：取消/超时后下次只重下未完成块。
             write_progress_meta(&meta_path, &head.final_url, total, &validator, progress);
             let mut ok = ranged?;

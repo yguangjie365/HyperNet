@@ -11,6 +11,7 @@
 
 pub mod chunks;
 pub mod engine;
+pub mod fastpath;
 pub mod http;
 pub mod integrity;
 pub mod policy;

@@ -10,3 +10,7 @@ description = "Range 分块下载骨架：分块计划、动态并发窗口、�
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# v4.76：连接复用的单链路快速路径（reqwest Client 内置连接池）。
+reqwest.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
