@@ -42,6 +42,10 @@ export interface LinkShare {
   bytes: number
   speed: number
   streams: number
+  /** 该链路本次任务的峰值速率（MB/s）。任务完成后 speed 归零，靠它回看。 */
+  peakSpeed: number
+  /** 该链路本次任务的平均速率 = 字节 / 任务运行时长（MB/s）。 */
+  avgSpeed: number
   /** 旧 Core 的单流任务没有 per_egress_bytes，只能按 egress 列表估算。 */
   estimated?: boolean
 }
@@ -74,6 +78,12 @@ export interface DownloadTask {
   fromCore?: boolean
   /** 失败原因（Core 的 `error` 字段）。error 状态时用于渲染错误条。 */
   error?: string
+  /**
+   * 本次任务的峰值/平均速率（MB/s）。完成后 `speed` 归零，
+   * 这两项是用户判断"加速到底有多大效果"的唯一依据。
+   */
+  peakSpeed?: number
+  avgSpeed?: number
   /**
    * Core 无可用出口时接管任务走系统直连：没有任何链路贡献证据，
    * 不能计入"今日加速"/峰值，也不应伪装成"未归属的加速流量"。

@@ -16,6 +16,9 @@ use crate::state::CoreState;
 /// 剥离可能超长的 URL 与诊断文本；`severe` 再去掉 path/error。
 fn compact_download_status(st: &mut proto::DownloadStatusResult, severe: bool) {
     st.url.clear();
+    // 帧预算紧张时逐出口明细优先丢弃：UI 无该字段时会回退到
+    // per_egress_bytes 只显示累计字节，不会崩。
+    st.per_egress_perf.clear();
     if severe {
         st.error = None;
         st.path = None;
@@ -1224,6 +1227,9 @@ fn dispatch(
                     url: String::new(),
                     egress: Vec::new(),
                     per_egress_bytes: Vec::new(),
+                    peak_speed_bps: 0,
+                    avg_speed_bps: 0,
+                    per_egress_perf: Vec::new(),
                     chunks_total: 0,
                     chunks_done: 0,
                 };
@@ -1386,6 +1392,18 @@ fn task_status_to_proto(
         url: st.url,
         egress: st.egress,
         per_egress_bytes: st.per_egress_bytes,
+        peak_speed_bps: st.peak_speed_bps,
+        avg_speed_bps: st.avg_speed_bps,
+        per_egress_perf: st
+            .per_egress_perf
+            .into_iter()
+            .map(|(ip, bytes, peak_bps, avg_bps)| proto::EgressPerf {
+                ip,
+                bytes,
+                peak_bps,
+                avg_bps,
+            })
+            .collect(),
         chunks_total: st.chunks_total,
         chunks_done: st.chunks_done,
     }
@@ -1471,11 +1489,21 @@ mod tests {
             url: "http://example/".to_string() + &"x".repeat(100_000),
             egress: vec!["192.168.1.2".into()],
             per_egress_bytes: vec![("192.168.1.2".into(), 1024)],
+            peak_speed_bps: 2048,
+            avg_speed_bps: 1536,
+            per_egress_perf: vec![proto::EgressPerf {
+                ip: "192.168.1.2".into(),
+                bytes: 1024,
+                peak_bps: 2048,
+                avg_bps: 1536,
+            }],
             chunks_total: 8,
             chunks_done: 2,
         };
         compact_download_status(&mut st, false);
         assert!(st.url.is_empty(), "URL 必须剥离");
+        // 逐出口明细优先丢弃；UI 会回退到 per_egress_bytes 只显示累计字节。
+        assert!(st.per_egress_perf.is_empty(), "逐出口明细必须被裁掉");
         assert_eq!(st.error.as_ref().unwrap().chars().count(), 160);
         assert_eq!(st.path.as_ref().unwrap().chars().count(), 260);
         assert_eq!(st.downloaded, 1024);

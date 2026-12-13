@@ -539,12 +539,38 @@ pub struct DownloadStatusResult {
     /// 每出口已交付字节 [(ip, bytes)]，聚合加速的直接证据。
     #[serde(default)]
     pub per_egress_bytes: Vec<(String, u64)>,
+    /// 整体峰值速率（字节/秒）。任务完成后 `speed_bps` 归零，这里是
+    /// 用户回看"这次到底跑多快"的唯一证据。旧 Core 缺省 0。
+    #[serde(default)]
+    pub peak_speed_bps: u64,
+    /// 整体平均速率 = 已下载字节 / 任务运行秒数。旧 Core 缺省 0。
+    #[serde(default)]
+    pub avg_speed_bps: u64,
+    /// 每出口性能明细（峰值/平均）。旧 Core 缺省为空，UI 应回退到
+    /// `per_egress_bytes` 仅展示累计字节。
+    #[serde(default)]
+    pub per_egress_perf: Vec<EgressPerf>,
     /// 分块总数（0=单流）。
     #[serde(default)]
     pub chunks_total: usize,
     /// 已完成分块数。
     #[serde(default)]
     pub chunks_done: usize,
+}
+
+/// 单条出口在本次任务中的性能证据。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct EgressPerf {
+    /// 出口源 IP（空串=默认路由直连）。
+    pub ip: String,
+    /// 该出口累计交付字节。
+    pub bytes: u64,
+    /// 该出口观测到的峰值速率（字节/秒）。
+    #[serde(default)]
+    pub peak_bps: u64,
+    /// 该出口平均速率 = 累计字节 / 任务运行秒数。
+    #[serde(default)]
+    pub avg_bps: u64,
 }
 
 /// `download.list` 结果：全部接管任务状态。

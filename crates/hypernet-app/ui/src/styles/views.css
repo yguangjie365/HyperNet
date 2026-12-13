@@ -171,6 +171,14 @@
   margin-left: 3px;
   font-weight: var(--fw-medium);
 }
+/* 峰值/平均副行：完成任务后「当前速率」恒为 0，这两项才是加速效果证据。 */
+.file-head .rate-extra {
+  margin-top: 4px;
+  font-size: max(10.5px, calc(10.5px * var(--ui-font-scale)));
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 
 /* ---------- 分块进度网格（标志性组件） ---------- */
 .grid-wrap {

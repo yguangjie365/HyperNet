@@ -119,6 +119,12 @@ export interface CoreStatusProbe {
     egress: string[]
     /** 每出口已交付字节 [[ip, bytes]]，聚合加速证据。 */
     per_egress_bytes: [string, number][]
+    /** 整体峰值速率（B/s）。完成后 speed_bps 归零，靠它回看表现。 */
+    peak_speed_bps?: number
+    /** 整体平均速率（B/s）。 */
+    avg_speed_bps?: number
+    /** 每出口性能明细（峰值/平均）。旧 Core 无此字段。 */
+    per_egress_perf?: { ip: string; bytes: number; peak_bps: number; avg_bps: number }[]
     chunks_total: number
     chunks_done: number
   }[]
@@ -328,6 +334,8 @@ function realDownloadTask(
   // 数均摊总字节作为估算，并用 estimated 标记，避免下载页整块空白又不冒充
   // 实测证据。单出口场景（最常见）均摊即精确值。
   const measured = t.per_egress_bytes
+  // 每出口性能明细按 IP 建索引，供 shares 填充峰值/平均。
+  const perfByIp = new Map((t.per_egress_perf ?? []).map((p) => [p.ip, p]))
   // 空出口 IP 是 Core 在"数据面未启动、只能直连"时写入的占位键，
   // 不代表链路贡献；必须标记为直连，否则 UI 会显示"未归属"并把
   // 直连字节算进今日加速。
@@ -354,10 +362,15 @@ function realDownloadTask(
     const shareSpeed = t.speed_bps > 0 && doneBytes > 0
       ? (bytes / doneBytes) * speed
       : 0
+    // 峰值/平均由 Core 记录（任务完成后 speed 归零，这两项才有参考价值）。
+    // 旧 Core 无 per_egress_perf 时留 0，UI 以 "—" 显示而不是编造数值。
+    const perf = perfByIp.get(ip)
     return {
       id: link?.id ?? ('other' as LinkId),
       bytes,
       speed: shareSpeed,
+      peakSpeed: perf ? perf.peak_bps / (1024 * 1024) : 0,
+      avgSpeed: perf ? perf.avg_bps / (1024 * 1024) : 0,
       // 引擎未逐个上报连接数；按块数均摊作近似展示。
       streams: t.chunks_total > 0 ? Math.max(1, Math.round(t.chunks_total / Math.max(1, entries.length))) : 1,
       estimated,
@@ -408,6 +421,9 @@ function realDownloadTask(
     fromCore: true,
     // N-20：把 Core 的失败原因带到 UI，否则 failed 只能显示成一个空错误态。
     error: t.error ?? undefined,
+    // 峰值/平均：任务完成后 speed 归零，这两项用于回看加速效果。
+    peakSpeed: (t.peak_speed_bps ?? 0) / (1024 * 1024),
+    avgSpeed: (t.avg_speed_bps ?? 0) / (1024 * 1024),
     direct,
     shares,
     chunks,
@@ -496,9 +512,12 @@ class MockSource implements DataSource {
       status: 'active',
       savePath: 'D:\\Downloads',
       resumable: true,
+      // 演示任务也给出峰值/平均，保证预览与真实客户端的信息布局一致。
+      peakSpeed: 21.4,
+      avgSpeed: 18.1,
       shares: [
-        { id: 'a', bytes: 2.9 * GB, speed: 8.7, streams: 4 },
-        { id: 'b', bytes: 3.3 * GB, speed: 9.9, streams: 4 },
+        { id: 'a', bytes: 2.9 * GB, speed: 8.7, streams: 4, peakSpeed: 9.4, avgSpeed: 8.2 },
+        { id: 'b', bytes: 3.3 * GB, speed: 9.9, streams: 4, peakSpeed: 10.6, avgSpeed: 9.1 },
       ],
       chunks,
       streams: [],
@@ -671,15 +690,32 @@ class MockSource implements DataSource {
         const ratio = dl.doneBytes / dl.totalBytes
         dl.chunks = buildChunks(ratio, 14, ['a', 'b'])
 
-        // 贡献按链路权重分摊
+        // 贡献按链路权重分摊。演示模式同步维护峰值/平均，让表格两列有内容
+        // （真实客户端这两项由 Core 记录）。
         const share = enabled.map((l) => ({ id: l.id, speed: l.speed }))
         const sum = share.reduce((a, b) => a + b.speed, 0) || 1
-        dl.shares = share.map((x) => ({
-          id: x.id,
-          speed: x.speed,
-          bytes: dl.doneBytes * (x.speed / sum),
-          streams: 4,
-        }))
+        const prevPeak = new Map(dl.shares.map((s) => [s.id, s.peakSpeed ?? 0]))
+        // dl.speed 单位是 MB/s，换算成 B/s 后再求耗时（漏掉 MB 换算会让
+        // elapsedS 变成"字节/(MB/s)"这种离谱量级，平均值恒为 0）。
+        const elapsedS = Math.max(
+          1,
+          dl.doneBytes / Math.max(0.001, dl.speed * 1024 * 1024),
+        )
+        dl.shares = share.map((x) => {
+          const bytes = dl.doneBytes * (x.speed / sum)
+          return {
+            id: x.id,
+            speed: x.speed,
+            bytes,
+            streams: 4,
+            // 演示峰值取当前与历史的较大值，平均按已下载字节/时长。
+            peakSpeed: Math.max(prevPeak.get(x.id) ?? 0, x.speed * 1.08),
+            avgSpeed: bytes / (1024 * 1024) / elapsedS,
+          }
+        })
+        // 整体峰值/平均同步维护（文件头展示）。
+        dl.peakSpeed = Math.max(dl.peakSpeed ?? 0, dl.speed)
+        dl.avgSpeed = dl.doneBytes / (1024 * 1024) / elapsedS
         dl.streams = buildStreams(dl)
       } else {
         dl.speed = 0

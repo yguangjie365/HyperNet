@@ -164,7 +164,8 @@ impl TunnelManager {
     /// 统一回滚；tun2socks 子进程由 cleanup 强制终止（不依赖 watcher）。
     pub fn start(&self, cfg: &TunnelConfig) -> Result<TunnelStatus> {
         // RISK-01R：本次启动的代次，在 Starting 状态转换内分配。
-        let mut my_gen: u64 = 0;
+        // 其余两个分支都 bail! 返回，因此到这里必然已赋值。
+        let my_gen: u64;
         // ---- 占位：防并发 start（MJ-2）----
         {
             let mut g = self.inner.state.lock().unwrap();

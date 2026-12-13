@@ -333,9 +333,23 @@
   color: var(--text-tertiary);
 }
 
-/* 列宽由类统一声明，thead 与 trow 必须共用同一类，否则会错位 */
+/* 列宽由类统一声明，thead 与 trow 必须共用同一类，否则会错位。
+   峰值/平均两列替代原「速率」列：完成任务后瞬时速率恒为 0，无参考价值。
+   固定列刻意收窄：六列在 900px 以下窗口仍能完整显示（窄窗口曾把
+   峰值/平均挤到视口外，等于功能失效）。 */
 .cols-dl {
-  grid-template-columns: 190px 1fr 52px 108px 96px;
+  grid-template-columns: minmax(132px, 168px) minmax(48px, 1fr) 46px 88px 88px 84px;
+}
+/* 极窄窗口（侧栏占去大半）：隐藏「已下载」——占比列已表达同一信息，
+   优先保住峰值/平均这两列本次新增的核心数据。thead 与 trow 共用该类，
+   :last-child 同时命中两者，列数与 grid-template 同步降为 5 列。 */
+@media (max-width: 820px) {
+  .cols-dl {
+    grid-template-columns: minmax(104px, 1fr) minmax(36px, 1fr) 40px 76px 76px;
+  }
+  .cols-dl > :last-child {
+    display: none;
+  }
 }
 /* 应用加速规则表：进程名与策略均衡占宽，连接数/状态固定且留足标签空间。 */
 .cols-rules {

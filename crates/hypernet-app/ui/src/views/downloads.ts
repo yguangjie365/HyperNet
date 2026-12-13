@@ -32,6 +32,9 @@ export function createDownloads(): View {
   const name = h('div', { class: 'nm' }, '—')
   const meta = h('div', { class: 'meta' }, '')
   const bigSpeed = h('div', { class: 'big' })
+  // 峰值/平均作为速率区副行：完成后「当前速率」恒为 0，这两项才是
+  // 用户判断加速效果的依据。放副行也不会把文件名的元信息挤成两行。
+  const rateExtra = h('div', { class: 'rate-extra' })
 
   const legend = h('div', { class: 'legend' })
   const chunkMeta = h('div', { class: 'meta' })
@@ -132,7 +135,8 @@ export function createDownloads(): View {
         h('div', null, '链路'),
         h('div', null, '进度'),
         h('div', null, '占比'),
-        h('div', null, '速率'),
+        h('div', null, '峰值'),
+        h('div', null, '平均'),
         h('div', null, '已下载'),
       ),
       tblBody,
@@ -163,7 +167,7 @@ export function createDownloads(): View {
   const el = h(
     'section',
     { class: 'view', id: 'p2' },
-    h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed)),
+    h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed, rateExtra)),
     truncatedNotice,
     egressNotice,
     scroll,
@@ -242,6 +246,14 @@ export function createDownloads(): View {
             ? ' · 已暂停'
             : ` · 剩余 ${fmtRemain(remainSec) || '—'}`)
 
+    // 峰值/平均：任务完成后「当前速率」归零，这里给出本次实际表现。
+    const peak = dl.peakSpeed ?? 0
+    const avg = dl.avgSpeed ?? 0
+    rateExtra.textContent =
+      peak > 0 || avg > 0
+        ? `${peak > 0 ? `峰值 ${fmtSpeed(peak)}` : ''}${peak > 0 && avg > 0 ? ' · ' : ''}${avg > 0 ? `平均 ${fmtSpeed(avg)}` : ''}`
+        : ''
+
     const sp = splitSpeed(isDone || isError || dl.status === 'paused' ? 0 : dl.speed)
     replace(bigSpeed, sp.v, h('small', null, sp.u))
 
@@ -308,7 +320,10 @@ export function createDownloads(): View {
             ),
           ),
           h('div', { class: 'cell-num hi' }, `${share}%`),
-          h('div', { class: 'cell-num' }, `${prefix}${fmtSpeed(sh.speed)}`),
+          // 峰值/平均：已完成任务 speed 归零，这两列才是"加速效果"的证据。
+          // 旧 Core 不上报时显示 "—"，不拿 0.0 冒充实测。
+          h('div', { class: 'cell-num' }, sh.peakSpeed > 0 ? fmtSpeed(sh.peakSpeed) : '—'),
+          h('div', { class: 'cell-num' }, sh.avgSpeed > 0 ? fmtSpeed(sh.avgSpeed) : '—'),
           h('div', { class: 'cell-num' }, `${prefix}${fmtBytes(sh.bytes)}`),
         )
       }),

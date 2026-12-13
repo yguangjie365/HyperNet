@@ -75,6 +75,12 @@ pub struct TaskStatus {
     pub chunks_total: usize,
     /// 已完成分块数。
     pub chunks_done: usize,
+    /// 整体峰值速率（字节/秒）。完成后 `speed_bps` 归零，靠它回看表现。
+    pub peak_speed_bps: u64,
+    /// 整体平均速率 = 已下载字节 / 运行秒数。
+    pub avg_speed_bps: u64,
+    /// 每出口 (ip, 累计字节, 峰值, 平均)。
+    pub per_egress_perf: Vec<(String, u64, u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +144,22 @@ pub struct DownloadTask {
     /// M-09：速率滑动窗口采样点（上次采样时刻、上次字节、缓存瞬时速率）。
     /// status() 每次调用做两点差分，间隔 ≥500ms 才刷新，避免高频调用打乱窗口。
     speed_sample: Arc<std::sync::Mutex<(Instant, u64, u64)>>,
+    /// 峰值与每出口速率追踪。任务完成后 `speed_bps` 归零，用户仍需要
+    /// "这次峰值多少、每条链路各自跑了多快"来判断加速效果。
+    perf: Arc<std::sync::Mutex<TaskPerf>>,
+}
+
+/// 任务级性能证据：整体与每出口的峰值速率。
+#[derive(Debug, Default)]
+struct TaskPerf {
+    /// 上次采样时刻（None = 从未采样）。
+    last_at: Option<Instant>,
+    /// 上次各出口累计字节，用于两点差分。
+    last_per_egress: std::collections::HashMap<String, u64>,
+    /// 整体峰值（字节/秒）。
+    peak_bps: u64,
+    /// 每出口峰值（字节/秒）。
+    egress_peak: std::collections::HashMap<String, u64>,
 }
 
 /// M-09：滑动窗口瞬时速率。停滞后字节不增 → 速率归零，不再用
@@ -199,6 +221,40 @@ impl DownloadTask {
         drop(progress_guard);
         let chunks_total = *self.chunks_total.lock().expect("chunks_total lock");
         let egress = self.egress.lock().map(|g| g.clone()).unwrap_or_default();
+
+        // ---- 峰值与平均（任务完成后 speed_bps=0，用户靠这两项判断加速效果）----
+        let elapsed_s = self.started.elapsed().as_secs_f64().max(0.001);
+        let avg_speed_bps = (downloaded as f64 / elapsed_s) as u64;
+        let (peak_speed_bps, egress_peak) = {
+            let mut perf = self.perf.lock().expect("perf lock");
+            let now = Instant::now();
+            let dt = perf
+                .last_at
+                .map(|t| now.duration_since(t).as_secs_f64())
+                .unwrap_or(0.0);
+            // 间隔 <500ms 的重复查询不参与差分，避免把采样噪声当成峰值。
+            if dt >= 0.5 {
+                for (ip, bytes) in &per_egress_bytes {
+                    let prev = perf.last_per_egress.get(ip).copied().unwrap_or(0);
+                    let inst = window_speed_bps(prev, *bytes, dt);
+                    let slot = perf.egress_peak.entry(ip.clone()).or_insert(0);
+                    *slot = (*slot).max(inst);
+                    perf.last_per_egress.insert(ip.clone(), *bytes);
+                }
+                perf.peak_bps = perf.peak_bps.max(speed);
+                perf.last_at = Some(now);
+            }
+            (perf.peak_bps, perf.egress_peak.clone())
+        };
+        let per_egress_perf: Vec<(String, u64, u64, u64)> = per_egress_bytes
+            .iter()
+            .map(|(ip, bytes)| {
+                let peak = egress_peak.get(ip).copied().unwrap_or(0);
+                let avg = (*bytes as f64 / elapsed_s) as u64;
+                (ip.clone(), *bytes, peak, avg)
+            })
+            .collect();
+
         TaskStatus {
             task_id: self.id.clone(),
             state,
@@ -213,6 +269,9 @@ impl DownloadTask {
             per_egress_bytes,
             chunks_total,
             chunks_done,
+            peak_speed_bps,
+            avg_speed_bps,
+            per_egress_perf,
         }
     }
 
@@ -386,6 +445,7 @@ impl DownloadManager {
             progress: Arc::clone(&progress),
             chunks_total: Arc::clone(&chunks_total),
             speed_sample: Arc::new(std::sync::Mutex::new((Instant::now(), 0, 0))),
+            perf: Arc::new(std::sync::Mutex::new(TaskPerf::default())),
         });
         {
             let mut by_target = self.by_target.lock().expect("by_target lock");
@@ -1909,6 +1969,7 @@ mod tests {
                 progress: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 chunks_total: Arc::new(std::sync::Mutex::new(0)),
                 speed_sample: Arc::new(std::sync::Mutex::new((std::time::Instant::now(), 0, 0))),
+                perf: Arc::new(std::sync::Mutex::new(TaskPerf::default())),
             })
         };
         let mut map: HashMap<String, Arc<DownloadTask>> = HashMap::new();
@@ -1971,6 +2032,7 @@ mod tests {
                 progress: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 chunks_total: Arc::new(std::sync::Mutex::new(0)),
                 speed_sample: Arc::new(std::sync::Mutex::new((std::time::Instant::now(), 0, 0))),
+                perf: Arc::new(std::sync::Mutex::new(TaskPerf::default())),
             })
         };
         let mgr = DownloadManager::new();
