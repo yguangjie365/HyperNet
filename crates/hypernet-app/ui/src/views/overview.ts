@@ -170,20 +170,10 @@ export function createOverview(): View {
 
   const tasksWrap = h('div', { class: 'tasks' })
   const taskMeta = h('div', { class: 'meta' })
-  // 手动清除已完成任务：不自动清除，保留聚合统计回看能力；
-  // 仅在存在终态任务时显示，避免空列表时误触。
-  const clearDoneBtn = h(
-    'button',
-    {
-      class: 'btn sm sec',
-      title: '清除所有已完成/失败/取消的接管任务（不影响进行中的任务）',
-      onclick: () => {
-        app.source.clearCompletedDownloads()
-      },
-    },
-    '清除已完成',
-  )
-  clearDoneBtn.style.display = 'none'
+  // 总览只列**进行中**的任务。已完成/失败/取消的任务属于历史结果，
+  // 全部收在「下载接管」页（顶部任务条可切换回看），避免总览被终态任务
+  // 长期占位（用户批注：总览的「活跃任务」里出现了已下载完成的任务）。
+  const TERMINAL_STATUS = new Set(['complete', 'error', 'canceled'])
 
   // 审查项 12：预建 3 张链路卡（a/b/c），update 时按真实链路数显示，
   // 第三条链路不再在总览不可见。
@@ -260,7 +250,6 @@ export function createOverview(): View {
             'div',
             { class: 'sec-head' },
             h('div', { class: 'lbl-cn' }, '活跃任务'),
-            clearDoneBtn,
             taskMeta,
           ),
           tasksWrap,
@@ -301,7 +290,11 @@ export function createOverview(): View {
     // Steam/WeGame 占位行填满（它们的真实数据在"应用加速"页）。
     // T-09：`running` 只表示进程有 TCP 连接；只有 `rules>0`（app.stats.proxied）
     // 才是真被加速。直连进程不进入活跃任务列表，避免与应用页状态矛盾。
-    const visible = s.tasks.filter((t) => t.kind !== 'app' || (t.running && t.rules > 0))
+    const visible = s.tasks.filter((t) =>
+      t.kind === 'app'
+        ? t.running && t.rules > 0
+        : !TERMINAL_STATUS.has(t.status),
+    )
     const appConns = visible.reduce(
       (n, t) => n + (t.kind === 'app' ? t.connections : 0),
       0,
@@ -311,7 +304,7 @@ export function createOverview(): View {
     if (visible.length === 0) {
       replace(
         tasksWrap,
-        h('div', { class: 'task-empty' }, '暂无活跃任务 · 浏览器下载或应用加速启动后显示于此'),
+        h('div', { class: 'task-empty' }, '暂无活跃任务 · 已完成的接管任务请在「下载接管」查看'),
       )
     } else {
       replace(
@@ -328,10 +321,6 @@ export function createOverview(): View {
     const dl = visible.filter((t) => t.kind === 'download').length
     const app = visible.filter((t) => t.kind === 'app').length
     taskMeta.textContent = `${visible.length} 项 · ${dl} 下载 / ${app} 应用`
-    const hasTerminal = s.tasks.some(
-      (t) => t.kind === 'download' && ['complete', 'error', 'canceled'].includes(t.status),
-    )
-    clearDoneBtn.style.display = hasTerminal ? '' : 'none'
 
     // 链路卡：按真实链路数显示（审查项 12，第三条链路可见）
     s.links.slice(0, 3).forEach((l, i) => {

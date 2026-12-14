@@ -11,6 +11,18 @@ import type { View } from './types'
 const IC_EMPTY_DOWNLOAD =
   '<path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/>'
 
+/** 终态：总览不展示，历史回看只在下载页任务条里。 */
+const TERMINAL_STATUS = new Set(['complete', 'error', 'canceled'])
+
+/** 任务条状态文案（与详情页头部口径一致，避免两处措辞不同）。 */
+const STATUS_LABEL: Record<string, string> = {
+  active: '进行中',
+  paused: '已暂停',
+  complete: '已完成',
+  error: '失败',
+  canceled: '已取消',
+}
+
 function emptyState(): HTMLElement {
   // 审查项 13：空态 = 图标 + 说明 + 主操作。阈值由扩展配置，UI 不再写死
   // 「≥100 MB」这类会与设置页可配置值矛盾的数字，改为「达到当前阈值时」。
@@ -104,6 +116,14 @@ export function createDownloads(): View {
 
   let current: DownloadTask | null = null
 
+  /**
+   * 任务条：总览只列进行中的任务，已完成/失败的历史任务改由这里切换回看。
+   * 旧实现下载页只能看到「聚焦项 / 进行中 / 最近一条」，多任务完成后无法
+   * 再选回第二条去核对每链路贡献（用户批注：点任务卡片显示详情）。
+   */
+  const taskStrip = h('div', { class: 'task-strip', role: 'group' })
+  taskStrip.style.display = 'none'
+
   const body = h(
     'div',
     { class: 'content' },
@@ -170,6 +190,7 @@ export function createDownloads(): View {
     h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed, rateExtra)),
     truncatedNotice,
     egressNotice,
+    taskStrip,
     scroll,
     footbar,
   )
@@ -186,6 +207,50 @@ export function createDownloads(): View {
     if (!eg.every((e) => e.cooling)) return null
     const names = eg.map((e) => e.name).join('、')
     return `所选链路（${names}）全部处于冷却/故障状态，Core 已拒绝接管，下载已交回浏览器原生通道（文件不会丢失）。请在「设置 → 流量入口」恢复链路或勾选其他可用网卡后重试。`
+  }
+
+  /** 任务条渲染：仅在存在 ≥2 条任务时出现，避免单任务时多出一行噪声。 */
+  function renderTaskStrip(list: DownloadTask[], activeId: string | null): void {
+    if (list.length < 2) {
+      taskStrip.style.display = 'none'
+      taskStrip.replaceChildren()
+      return
+    }
+    taskStrip.style.display = ''
+    // 只列最近 8 条：Core 已按帧预算裁剪任务表，这里再做一次视觉上限，
+    // 避免任务很多时任务条把详情区挤下去。
+    const chips = list.slice(0, 8).map((t) => {
+      const label = STATUS_LABEL[t.status] ?? t.status
+      const on = t.id === activeId
+      return h(
+        'button',
+        {
+          class: `task-chip${on ? ' on' : ''}`,
+          'aria-pressed': on ? 'true' : 'false',
+          title: `${t.name} · ${label}`,
+          onclick: () => app.setFocusTask(t.id),
+        },
+        h('span', { class: 'n' }, t.name),
+        h('span', { class: 's' }, label),
+      )
+    })
+    // 「清除已完成」原在总览头部，总览不再展示终态任务后迁到这里，
+    // 否则该能力将无处可达（只清历史记录，不影响进行中的任务）。
+    const hasTerminal = list.some((t) => TERMINAL_STATUS.has(t.status))
+    if (hasTerminal) {
+      chips.push(
+        h(
+          'button',
+          {
+            class: 'task-chip act',
+            title: '清除所有已完成/失败/取消的接管任务（不影响进行中的任务）',
+            onclick: () => app.source.clearCompletedDownloads(),
+          },
+          '清除已完成',
+        ),
+      )
+    }
+    taskStrip.replaceChildren(...chips)
   }
 
   function update(s: Snapshot): void {
@@ -212,6 +277,7 @@ export function createDownloads(): View {
 
     if (!dl) {
       current = null
+      renderTaskStrip(downloads, null)
       body.style.display = 'none'
       emptyEl.style.display = ''
       el.querySelector<HTMLElement>('.file-head')!.style.display = 'none'
@@ -220,6 +286,7 @@ export function createDownloads(): View {
     }
 
     current = dl
+    renderTaskStrip(downloads, dl.id)
     body.style.display = ''
     emptyEl.style.display = 'none'
     el.querySelector<HTMLElement>('.file-head')!.style.display = ''

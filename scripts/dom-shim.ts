@@ -4,6 +4,8 @@ class El {
   children: El[] = []
   className = ''
   style: Record<string, string> = {}
+  dataset: Record<string, string> = {}
+  title = ''
   textContent = ''
   _text = ''
   constructor(tag: string) { this.tag = tag }
@@ -24,13 +26,19 @@ class El {
   set innerHTML(v: string) { this._text = String(v).replace(/<[^>]*>/g, '') }
   get innerHTML() { return this._text }
   setAttribute() {}
-  addEventListener() {}
+  /** h() 用 addEventListener 绑事件；shim 记录句柄，供 dispatch 触发。 */
+  _listeners: Record<string, ((e: any) => void)[]> = {}
+  addEventListener(t: string, fn: (e: any) => void) { (this._listeners[t] ||= []).push(fn) }
+  dispatch(t: string) {
+    for (const fn of this._listeners[t] || []) fn({ preventDefault() {}, stopPropagation() {}, key: '', target: this })
+  }
   querySelector(sel: string): El | null {
     if (!sel.startsWith('.')) return null
     const cls = sel.slice(1)
     const find = (e: El): El | null => {
-      if (e.className.split(/\s+/).includes(cls)) return e
-      for (const c of e.children) { const r = find(c); if (r) return r }
+      // 文本节点（append 包装出的纯文本对象）没有 className，按无类名处理。
+      if ((e.className || '').split(/\s+/).includes(cls)) return e
+      for (const c of e.children || []) { const r = find(c); if (r) return r }
       return null
     }
     return find(this)
@@ -53,5 +61,8 @@ class El {
 }
 ;(globalThis as any).document = {
   createElement: (tag: string) => new El(tag),
+  // SVG 组件（合并图/速率曲线）走 createElementNS；shim 只关心结构与文本，
+  // 命名空间不影响断言，直接复用 El。
+  createElementNS: (_ns: string, tag: string) => new El(tag),
   createTextNode: (t: string) => { const e = new (globalThis as any).El('#text'); e._text = String(t); return e },
 }

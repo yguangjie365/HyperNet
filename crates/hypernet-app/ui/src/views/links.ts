@@ -164,6 +164,11 @@ export function createLinks(): View {
     cardC.update(l2)
 
     const active = s.links.filter((l) => l.enabled && l.up)
+    // 只有一张网卡时，窄窗口的降级规则会把卡片拉成整行宽，卡片内容很少却
+    // 占满横向空间（用户批注）。加 `single` 只约束「单卡」这一种情形，
+    // 两张及以上仍沿用原来的两等列布局。
+    const shown = [l0, l1, l2].filter(Boolean).length
+    cards.className = shown === 1 ? 'link-cards single' : 'link-cards'
     // 本轮：卡片宽度由 CSS 固定为两等列；此处不再按链路数动态改列，
     // 否则第三张网卡出现时 LAN/WLAN 会被压成三等分。
     cardMeta.textContent = `${s.links.length} 张网卡 · ${active.length} 张已启用 · 自动权重（SWRR）`

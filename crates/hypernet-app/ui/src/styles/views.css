@@ -158,6 +158,55 @@
   margin-left: auto;
   text-align: right;
 }
+
+/* ---------- 下载接管：任务条（切换历史任务） ---------- */
+.task-strip {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 10px var(--gutter);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.task-chip {
+  flex: none;
+  max-width: 210px;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-card);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: max(10.5px, calc(10.5px * var(--ui-font-scale)));
+  cursor: pointer;
+  text-align: left;
+}
+.task-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.task-chip.on {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.task-chip .n {
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-chip .s {
+  flex: none;
+  font-size: max(9.5px, calc(9.5px * var(--ui-font-scale)));
+  color: var(--text-tertiary);
+}
+.task-chip.on .s {
+  color: var(--accent);
+}
 .file-head .big {
   font-family: var(--font-mono);
   font-size: calc(22px * var(--ui-font-scale));
@@ -572,6 +621,11 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
+/* 单网卡：保持与双列时相同的卡片宽度，不把一张卡拉满整行（窄窗口降级
+   会把 .link-cards 变成单列，此时靠 max-width 把卡片收回到半行）。 */
+.link-cards.single > .lcard {
+  max-width: calc(50% - 6px);
+}
 .lcard {
   min-width: 0;
   border: 1px solid var(--border-card);
@@ -837,5 +891,12 @@
   .stats {
     grid-template-columns: repeat(3, 1fr);
     gap: 12px 0;
+  }
+}
+
+/* 更窄的窗口：单卡半宽会挤压内容，此时恢复整行。 */
+@media (max-width: 720px) {
+  .link-cards.single > .lcard {
+    max-width: none;
   }
 }
