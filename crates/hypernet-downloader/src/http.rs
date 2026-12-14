@@ -17,6 +17,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chunks::Chunk;
 
+/// 是否需要在后续 curl 调用中追加 `--ssl-no-revoke`。
+///
+/// 默认不加：实测部分 CDN（JetBrains 中国 CDN / Cloudflare）看到该参数会
+/// 直接返回 404；而它原本只是为「离线 CRL」兜底。这里改为**遇到证书吊销
+/// 检查失败时自动置位**，后续调用（含重试）自动带上，兼顾兼容性与离线。
+static SSL_NO_REVOKE: AtomicBool = AtomicBool::new(false);
+
+fn ssl_no_revoke_enabled() -> bool {
+    SSL_NO_REVOKE.load(Ordering::Acquire)
+        || std::env::var("HYPERNET_SSL_NO_REVOKE")
+            .map(|v| !v.trim().eq_ignore_ascii_case("0"))
+            .unwrap_or(false)
+}
+
+fn note_curl_stderr(stderr: &str) {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("revocation")
+        || lower.contains("revoked")
+        || lower.contains("crl")
+        || (lower.contains("schannel") && lower.contains("revok"))
+    {
+        SSL_NO_REVOKE.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
     Spawn(String),
@@ -282,7 +307,7 @@ pub fn host_of(url: &str) -> Option<&str> {
 }
 
 /// 这些头由 curl 自己管理或属于 hop-by-hop，扩展传入时一律忽略。
-fn is_hop_by_header(name: &str) -> bool {
+pub(crate) fn is_hop_by_header(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "host"
@@ -316,7 +341,6 @@ fn base_args(cmd: &mut Command, ctx: &RequestContext) -> CookieJarFile {
         "-S",
         "--noproxy",
         "*",
-        "--ssl-no-revoke",
         "--connect-timeout",
         "10",
         "-A",
@@ -326,6 +350,9 @@ fn base_args(cmd: &mut Command, ctx: &RequestContext) -> CookieJarFile {
         "-H",
         "Accept-Encoding: identity",
     ]);
+    if ssl_no_revoke_enabled() {
+        cmd.arg("--ssl-no-revoke");
+    }
     if let Some(r) = ctx.referrer.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.arg("-e").arg(r);
     }
@@ -362,7 +389,7 @@ const SEP: &str = "\x1f";
 /// 通用浏览器 UA：部分 CDN（实测 NVIDIA cn.download）拒绝 `curl/x` UA 的
 /// GET（HEAD 反而放行），伪装主流浏览器 UA 是下载器的行业惯例。
 /// 站点特定的 Referer 由调用方按 `referrer` 参数另行附加。
-const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// HEAD 探测：`curl -I -L`，解析最后一跳响应头。
 ///
@@ -725,6 +752,7 @@ fn run_curl(
                 let err = reader
                     .map(|r| r.join().unwrap_or_default())
                     .unwrap_or_default();
+                note_curl_stderr(&String::from_utf8_lossy(&err));
                 return Ok((status, err));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -776,6 +804,7 @@ fn run_curl_capture(
                 let err = err_reader
                     .map(|r| r.join().unwrap_or_default())
                     .unwrap_or_default();
+                note_curl_stderr(&String::from_utf8_lossy(&err));
                 return Ok((status, out, err));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),

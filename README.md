@@ -2,7 +2,7 @@
 
 **Windows 多网卡带宽聚合加速工具** —— 把有线 LAN、Wi-Fi、手机热点等多条物理链路的带宽叠加起来，为浏览器大文件下载与 Steam / WeGame 游戏更新提速。
 
-> 平台：Windows 10 / 11 · 当前版本：v4.67 · 许可：Apache-2.0
+> 平台：Windows 10 / 11 · 当前版本：v4.78 · 许可：Apache-2.0
 >
 > 一句话理解：当你的电脑同时连着网线和 Wi-Fi 时，HyperNet 让这两条链路**一起**为同一个下载/更新干活，而不是只走其中一条。
 
@@ -93,7 +93,7 @@ HyperNet 由四个可执行体协作完成，核心是运行在系统服务中�
    │  Core 服务 (hypernet-core.exe, Windows Service / 提权控制台)            │
    │  · 命名管道 RPC  \\.\pipe\hypernet-core  (两阶段认证 + DACL)            │
    │  · 内置出口分流代理 (SOCKS5 + HTTP 同端口, SWRR 调度)                   │
-   │  · 下载引擎 (Range 分块, curl --interface 按出口绑定)                   │
+   │  · 下载引擎 (Range 分块; 单出口 reqwest 连接池, 多出口 curl 绑定)        │
    │  · 数据面入口: E1 系统代理 / E2 TUN(tun2socks + Wintun + /1 路由)       │
    └────▲───────────────────────────▲────────────────────────────────────────┘
         │ 命名管道 (download.* RPC) │ 命名管道 (任务/状态查询)
@@ -135,6 +135,7 @@ HyperNet 由四个可执行体协作完成，核心是运行在系统服务中�
 - **链路健康冷却 + 主动探测**：只有链路级失败（超时、网络不可达等）才计入，连续失败后临时冷却并用轻量探测探活，恢复后自动回归。
 - **自动权重**：根据滑动窗口吞吐估算每条链路容量，动态调整权重；吞吐异常时回退到均分。
 - **Range 分块下载**：把大文件切成多个块并行下载，支持工作窃取与尾块竞速，按出口绑定，失败自动换链路重试。
+- **单链路连接复用**：单出口走 reqwest 连接池（keep-alive 复用 TCP/TLS），从 4 条连接起步、按实测增益爬升到 8，吞吐塌陷或 CDN 惩罚多连接时自动回退；带完整 Referer / Cookie / UA 上下文。
 - **两阶段接管**：扩展先探测确认 Core 能接住下载，才取消浏览器原生副本；任一步失败都会交回浏览器原生下载，**文件不会丢**。
 - **进程级权限隔离**：下载 RPC 以调用者身份解析其下载目录，保证只能写入用户自己的目录，防止任意目录写入。
 
@@ -160,14 +161,14 @@ HyperNet 由四个可执行体协作完成，核心是运行在系统服务中�
 | IPC | Windows 命名管道，JSONL 一帧一行，两阶段认证 + DACL |
 | 协议 | Rust serde 定义的唯一真源（SSOT） |
 | 网络数据面 | 自研 SOCKS5（RFC 1928）+ HTTP CONNECT 代理，同端口 |
-| 下载 | 系统自带 `curl.exe` + Range 分块 + 工作窃取 + 尾块竞速 |
+| 下载 | 单出口 reqwest 连接池 + 多出口 curl，Range 分块 + 工作窃取 + 尾块竞速 |
 | 浏览器扩展 | MV3 Service Worker（TS 编译为 JS） |
 | 扩展 ↔ 本地 | Chrome Native Messaging（4 字节小端长度前缀 + JSON） |
 | 安装 / 运维 | Inno Setup 6 + PowerShell 5.1 脚本 |
 
 ### 工作台（Workspace）各 crate 职责
 
-仓库是一个包含 11 个成员的 Rust workspace：
+仓库是一个包含 12 个成员的 Rust workspace：
 
 | crate | 职责 |
 |---|---|
@@ -178,6 +179,7 @@ HyperNet 由四个可执行体协作完成，核心是运行在系统服务中�
 | `hypernet-downloader` | Range 分块、curl 传输、完整性校验、窗口、尾块竞速 |
 | `hypernet-core` | 服务主体：IPC server、数据面、下载编排、应用统计、策略 |
 | `hypernet-bridge` | Native Messaging host：扩展消息 ↔ Core RPC 映射 |
+| `hypernet-ipc-auth` | 客户端侧服务端身份认证（管道服务端 PID/映像/哈希校验） |
 | `hypernet-app` | Tauri 桌面桥 + WebView UI |
 | `hypernet-probe-*` / `hypernet-proxy-probe` | 早期验证用独立探针进程（保留） |
 
@@ -277,7 +279,7 @@ iscc installer/hypernet.iss /DAppVersion=0.1.0 /DSourceDir=<release 目录>
 cargo test --workspace
 ```
 
-当前 175 个测试用例通过。前端校验类型与打包时请 `cd crates/hypernet-app/ui && npm run build`（不要从仓库根用 `npm --prefix`，原因见上方构建步骤）。
+当前 220 个测试用例通过。前端校验类型与打包时请 `cd crates/hypernet-app/ui && npm run build`（不要从仓库根用 `npm --prefix`，原因见上方构建步骤）。
 
 > 注意：UI 以内嵌 `dist` 发布。修改 TypeScript 源码后必须重新构建前端再重新编译 exe，否则会出现「功能已更新、界面仍是旧数据」的情况。
 
@@ -287,7 +289,7 @@ cargo test --workspace
 
 ```
 HyperNet/
-├── crates/                    # Rust workspace（11 个成员）
+├── crates/                    # Rust workspace（12 个成员）
 │   ├── hypernet-protocol/     # 协议唯一真源
 │   ├── hypernet-config/       # 配置加载
 │   ├── hypernet-nics/         # 网卡/路由/Wintun

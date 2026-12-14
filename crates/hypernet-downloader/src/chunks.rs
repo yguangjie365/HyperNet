@@ -60,6 +60,47 @@ fn divide_ceil(value: u64, divisor: u64) -> u64 {
     value / divisor + u64::from(value % divisor != 0)
 }
 
+/// 分块参数（供环境变量实验覆盖；默认值即设计值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkTuning {
+    pub chunks_per_connection: usize,
+    pub max_chunk_bytes: u64,
+}
+
+impl Default for ChunkTuning {
+    fn default() -> Self {
+        Self {
+            chunks_per_connection: CHUNKS_PER_CONNECTION,
+            max_chunk_bytes: MAX_CHUNK_BYTES,
+        }
+    }
+}
+
+impl ChunkTuning {
+    /// 读取实验覆盖：`HYPERNET_DL_CHUNKS_PER_CONNECTION`（1..=8）、
+    /// `HYPERNET_DL_MAX_CHUNK_MB`（1..=256）。默认值保持不变。
+    pub fn from_env() -> Self {
+        let per = std::env::var("HYPERNET_DL_CHUNKS_PER_CONNECTION")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(CHUNKS_PER_CONNECTION)
+            .clamp(1, 8);
+        let max_mb = std::env::var("HYPERNET_DL_MAX_CHUNK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(MAX_CHUNK_BYTES / (1024 * 1024))
+            .clamp(1, 256);
+        Self {
+            chunks_per_connection: per,
+            max_chunk_bytes: max_mb * 1024 * 1024,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// 生成分块计划。
 ///
 /// 降级条件（v1.5 稳健性兜底）：无 Content-Length、服务器不支持 Range、
@@ -69,20 +110,31 @@ pub fn plan_chunks(
     supports_range: bool,
     concurrency_cap: usize,
 ) -> ChunkPlan {
+    plan_chunks_tuned(
+        total_bytes,
+        supports_range,
+        concurrency_cap,
+        ChunkTuning::default(),
+    )
+}
+
+/// 与 [`plan_chunks`] 相同，但允许实验覆盖分块参数。
+pub fn plan_chunks_tuned(
+    total_bytes: Option<u64>,
+    supports_range: bool,
+    concurrency_cap: usize,
+    tuning: ChunkTuning,
+) -> ChunkPlan {
     let Some(total) = total_bytes else {
         return ChunkPlan::SingleStream { total: None };
     };
-    if total == 0
-        || !supports_range
-        || total < MIN_CHUNK_BYTES
-        || concurrency_cap == 0
-    {
+    if total == 0 || !supports_range || total < MIN_CHUNK_BYTES || concurrency_cap == 0 {
         return ChunkPlan::SingleStream { total: Some(total) };
     }
 
-    let target_count = concurrency_cap.saturating_mul(CHUNKS_PER_CONNECTION) as u64;
+    let target_count = concurrency_cap.saturating_mul(tuning.chunks_per_connection) as u64;
     let raw = total / target_count;
-    let chunk_size = raw.clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+    let chunk_size = raw.clamp(MIN_CHUNK_BYTES, tuning.max_chunk_bytes.max(MIN_CHUNK_BYTES));
     let count = divide_ceil(total, chunk_size);
 
     // 只得到一块时，分块不带来收益，如实降级为单流。
@@ -176,12 +228,36 @@ mod tests {
     #[test]
     fn large_file_clamps_chunk_size_to_cap() {
         let plan = plan_chunks(Some(1024 * MIB), true, 8); // 1 GiB, cap=8 → target 16
-        let ChunkPlan::Ranged { chunk_size, chunks, .. } = plan else {
+        let ChunkPlan::Ranged {
+            chunk_size, chunks, ..
+        } = plan
+        else {
             panic!("expected ranged plan");
         };
         // 上限已提到 16 MiB：大文件用更少的块换更少的 TLS 握手。
         assert_eq!(chunk_size, MAX_CHUNK_BYTES);
         assert_eq!(chunks.len(), 64);
+    }
+
+    #[test]
+    fn tuning_can_reduce_chunk_count_and_raise_cap() {
+        let plan = plan_chunks_tuned(
+            Some(1024 * MIB),
+            true,
+            8,
+            ChunkTuning {
+                chunks_per_connection: 1,
+                max_chunk_bytes: 64 * MIB,
+            },
+        );
+        let ChunkPlan::Ranged {
+            chunk_size, chunks, ..
+        } = plan
+        else {
+            panic!("expected ranged plan");
+        };
+        assert_eq!(chunk_size, 64 * MIB);
+        assert_eq!(chunks.len(), 16);
     }
 
     #[test]

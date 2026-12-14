@@ -32,7 +32,7 @@ socket2 = { version = "0.5", features = ["all"] }
 # host 的多个 Range 请求会复用长连接，避免每次分块重建 TCP+TLS。
 # 只启用 HTTP/1.1（不启用 http2）：HTTP/2 多路复用会把多个分块挤进同一条 TCP，
 # 既吃不到多网卡带宽、也绕不开单连接限速（见 Doc/调研_下载引擎连接复用_20261213.md）。
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "cookies"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 

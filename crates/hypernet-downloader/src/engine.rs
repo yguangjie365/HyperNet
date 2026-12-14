@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::chunks::{plan_chunks, Chunk, ChunkPlan};
+use crate::chunks::{plan_chunks_tuned, Chunk, ChunkPlan, ChunkTuning};
 use crate::http::{self, HeadInfo, HttpError, RequestContext};
 use crate::integrity::{Validator, PartMetadata};
 use crate::scheduler::{
@@ -752,7 +752,15 @@ fn run_download(
     //    双出口 16 连接，各链路独立打满（单链路单连接实测仅 ~3MB/s）。
     let egress_count = egress.len().max(1);
     let total_connections = DEFAULT_CONCURRENCY * egress_count;
-    let plan = plan_chunks(Some(total), head.supports_range, total_connections);
+    let tuning = ChunkTuning::from_env();
+    if !tuning.is_default() {
+        crate::log(format!(
+            "分块参数被环境变量覆盖：每连接 {} 块，单块上限 {} MB",
+            tuning.chunks_per_connection,
+            tuning.max_chunk_bytes / (1024 * 1024)
+        ));
+    }
+    let plan = plan_chunks_tuned(Some(total), head.supports_range, total_connections, tuning);
     let safe_name = sanitize_filename(&request.filename);
     let part_path = request.target_dir.join(format!("{safe_name}.hypernet.part"));
     let meta_path = sidecar_path(&part_path, ".hypernet.meta.json");
@@ -868,6 +876,7 @@ fn run_download(
                     progress,
                     &resume_set,
                     if_range.as_deref(),
+                    &dl_ctx,
                 ));
             }
 
@@ -875,6 +884,41 @@ fn run_download(
                 Some(Ok(crate::fastpath::FastOutcome::Done)) => {
                     crate::log("分块下载完成（连接复用路径，单出口）");
                     Ok(true)
+                }
+                Some(Ok(crate::fastpath::FastOutcome::Partial { completed, reason })) => {
+                    // 部分成功：已完成块保留，只让 curl 补剩余块。旧实现一块
+                    // 失败就整体 reset，已完成字节全部作废，遇到慢 CDN 时表
+                    // 现为「下载很久后突然从 0 开始」。
+                    crate::log(format!(
+                        "连接复用路径部分完成（{reason}），已保留 {} 块，剩余块回退 curl",
+                        completed.len()
+                    ));
+                    for idx in &completed {
+                        resume_set.insert(*idx);
+                    }
+                    let done_bytes: u64 = chunks
+                        .iter()
+                        .filter(|c| resume_set.contains(&c.index))
+                        .map(|c| c.len())
+                        .sum();
+                    downloaded.store(done_bytes, Ordering::Release);
+                    reset_speed_sample(speed_sample, done_bytes);
+                    run_ranged(
+                        &head.final_url,
+                        curl,
+                        &chunks,
+                        &part_path,
+                        cancel,
+                        downloaded,
+                        total,
+                        &egress,
+                        total_connections,
+                        &dl_ctx,
+                        progress,
+                        &resume_set,
+                        if_range.as_deref(),
+                        &validator_changed,
+                    )
                 }
                 other => {
                     if let Some(res) = other {
