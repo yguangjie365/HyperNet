@@ -1277,13 +1277,18 @@ fn dispatch(
                 rates
             };
             // T-06：只有 TUN 真正在运行且适配器已建立，才用 tun_ip 判定 proxied；
-            // 同时排除 tun2socks 自身连接，避免把它的 TUN 连接算到应用名下。
+            // 运行值取自隧道状态快照而非配置文件（审查②）。tun2socks_pid 用于
+            // 排除 tun2socks 自身连接，避免把它的 TUN 连接算到应用名下。
             let tunnel = state.tunnel.status();
-            let tunnel_active = tunnel.running && tunnel.if_index.is_some();
+            let tun_ip = if tunnel.running && tunnel.if_index.is_some() {
+                tunnel.tun_ip
+            } else {
+                None
+            };
             let result = crate::appstats::build_result(
                 proxy_port,
                 proxy_running,
-                tunnel_active,
+                tun_ip,
                 tunnel.tun2socks_pid,
                 &totals,
                 &rates,

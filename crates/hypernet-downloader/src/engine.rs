@@ -1365,6 +1365,10 @@ fn run_ranged(
         Arc::new(std::sync::Mutex::new(vec![0; egress.len().max(1)]));
     let disk: Arc<std::sync::Mutex<DiskWatch>> =
         Arc::new(std::sync::Mutex::new(DiskWatch::new()));
+    // 审查⑤：任一块发现服务端忽略 Range（回 200 整文件）即置位，其余
+    // worker 在下一轮循环边界退出。不能按块重试——每次重试都会传输
+    // 整个文件，块数 × 重试上限的全量传输不可接受。
+    let range_ignored: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let policy = TailPolicy::default();
     let mut handles = Vec::new();
 
@@ -1422,6 +1426,7 @@ fn run_ranged(
         let disk = Arc::clone(&disk);
         let progress = Arc::clone(progress);
         let validator_changed = Arc::clone(validator_changed);
+        let range_ignored = Arc::clone(&range_ignored);
         let if_range = if_range.map(str::to_string);
         // 关键：每个工作线程必须用【独立文件句柄】——try_clone/DuplicateHandle
         // 会共享文件偏移，多线程 seek 相互覆盖导致写错位置。
@@ -1444,6 +1449,11 @@ fn run_ranged(
                 // .part 并从头重下，避免把"完整文件写进块偏移"的脏字节落盘。
                 if validator_changed.load(Ordering::Acquire) {
                     return Err(HttpError::ValidatorChanged);
+                }
+                // 审查⑤：其它 worker 已确认服务端忽略 Range（回 200 整文件）：
+                // 单独重试只会再传一遍整个文件，退出交由主线程统一降级单流。
+                if range_ignored.load(Ordering::Acquire) {
+                    return Ok(());
                 }
 
                 // 1) 取工作：优先队列中的未开始块；队列空则尝试尾块竞速。
@@ -1600,6 +1610,10 @@ fn run_ranged(
                 if matches!(result, Err(HttpError::ValidatorChanged)) {
                     validator_changed.store(true, Ordering::Release);
                 }
+                // 审查⑤：同理，任一块发现服务端忽略 Range 即置全局标记。
+                if matches!(result, Err(HttpError::RangeIgnored(_))) {
+                    range_ignored.store(true, Ordering::Release);
+                }
                 // 窗口反馈：206 积累提升证据；429/503/403 回退并冷却。
                 let signal = match &result {
                     Ok(()) => FlowSignal::PartialContent,
@@ -1663,7 +1677,14 @@ fn run_ranged(
                         // 校验器变更不属于可重试的块级失败：不换出口、不重试，
                         // 立即退出交给主线程作废整个 .part。
                         // 取消同理：curl 已被 kill，重试无意义（N-06）。
-                        if matches!(e, HttpError::ValidatorChanged | HttpError::Cancelled) {
+                        // 审查⑤：服务端忽略 Range 同理——重试只会再传整个文件，
+                        // 立即退出交给主线程降级单流。
+                        if matches!(
+                            e,
+                            HttpError::ValidatorChanged
+                                | HttpError::Cancelled
+                                | HttpError::RangeIgnored(_)
+                        ) {
                             return Err(e);
                         }
                         // 竞速副本失败不影响原始持有者；原始块已被竞速成功则视为完成。

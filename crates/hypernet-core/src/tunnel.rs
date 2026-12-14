@@ -50,6 +50,8 @@ pub struct TunnelConfig {
 pub struct TunnelStatus {
     pub running: bool,
     pub tun_name: String,
+    /// 运行中的 TUN 适配器地址（来自状态快照而非配置；未运行为 None）。
+    pub tun_ip: Option<Ipv4Addr>,
     pub if_index: Option<u32>,
     pub tun2socks_pid: Option<u32>,
     pub proxy_port: Option<u16>,
@@ -486,6 +488,7 @@ impl TunnelManager {
         TunnelStatus {
             running: g.phase == Phase::Running,
             tun_name: g.tun_name.clone(),
+            tun_ip: g.tun_ip,
             if_index: g.if_index,
             tun2socks_pid: g.tun2socks_pid,
             proxy_port: g.proxy.as_ref().map(|p| p.port),
@@ -748,10 +751,27 @@ impl TunnelManager {
         }
 
         // 4. 创建新代理监听（pool 已就绪；同端口必须先停旧代理才能重新 bind）
-        let listener = Arc::new(
-            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
-                .with_context(|| format!("代理监听 127.0.0.1:{port} 失败"))?,
-        );
+        let listener = match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)) {
+            Ok(l) => Arc::new(l),
+            Err(e) => {
+                // 审查①：数据面运行中在线重建代理时，第 3 步已停掉旧监听；
+                // bind 再失败，`/1` 路由仍指向已消失的代理端口 = 全机流量黑洞。
+                // 立即走断网保险回滚（与 watcher 同路径），而不是把错误抛给
+                // 上层后停留在 Running+无代理状态。
+                let running = self.inner.state.lock().unwrap().phase == Phase::Running;
+                if running {
+                    fail_and_rollback(
+                        &self.inner,
+                        format!(
+                            "运行中重建代理失败（127.0.0.1:{port} bind: {e}），已自动回滚退回直连"
+                        ),
+                    );
+                }
+                return Err(
+                    anyhow::Error::new(e).context(format!("代理监听 127.0.0.1:{port} 失败"))
+                );
+            }
+        };
         // 非阻塞轮询 accept：stop 置位后线程能在 20ms 内退出（阻塞式
         // accept 会让旧监听器在线程里卡到下一个连接进来才关）。
         listener
@@ -1252,15 +1272,23 @@ fn watcher(inner: Arc<Inner>, my_gen: u64) {
         }
 
         if failure.is_none() {
-            if let Some(port) = snapshot.5 {
-                match proxy_health_with_targets(port, &probe_targets(), Duration::from_secs(5)) {
-                    ProxyHealth::Healthy => {}
-                    // T-02：目标不可达不等于代理损坏，不累计健康失败、不回滚路由。
-                    ProxyHealth::TargetUnreachable(e) => {
-                        logging::warn(format!("探测目标不可达（忽略）: {e}"));
-                    }
-                    ProxyHealth::ProxyBroken(e) => {
-                        failure = Some(format!("本地代理健康检查失败: {e}"));
+            match snapshot.5 {
+                // 审查①：Running 数据面必有内置代理——/1 路由把全机流量送进
+                // 它，缺失即黑洞。ensure_proxy 在线重建的瞬态窗口（约百毫秒）
+                // 由下方 2 次累计机制容忍；持续缺失则回滚退回直连。
+                None => {
+                    failure = Some("数据面运行中但内置代理缺失".to_string());
+                }
+                Some(port) => {
+                    match proxy_health_with_targets(port, &probe_targets(), Duration::from_secs(5)) {
+                        ProxyHealth::Healthy => {}
+                        // T-02：目标不可达不等于代理损坏，不累计健康失败、不回滚路由。
+                        ProxyHealth::TargetUnreachable(e) => {
+                            logging::warn(format!("探测目标不可达（忽略）: {e}"));
+                        }
+                        ProxyHealth::ProxyBroken(e) => {
+                            failure = Some(format!("本地代理健康检查失败: {e}"));
+                        }
                     }
                 }
             }

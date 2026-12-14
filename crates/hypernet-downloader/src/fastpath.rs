@@ -470,10 +470,20 @@ fn flush(
     if buf.is_empty() {
         return Ok(());
     }
-    write_at(file, buf, chunk.start + *written)?;
-    *written += buf.len() as u64;
-    downloaded.fetch_add(buf.len() as u64, Ordering::AcqRel);
-    slot_bytes.fetch_add(buf.len() as u64, Ordering::AcqRel);
+    // 审查④：个别服务器对 Range 请求回 206，实际 body 却超出块边界
+    //（Content-Range 与 body 长度不符）。写盘与计数必须 clamp 到本块
+    // 尾部——多写的字节会覆盖**下一块**的盘上区域（邻块已完成时无人
+    // 重写，静默损坏），也会让 downloaded 虚增。多余字节直接丢弃；
+    // 短读仍由 fetch_chunk 末尾的 written != chunk.len() 检查兜底重试。
+    let n = buf.len().min(chunk.len().saturating_sub(*written) as usize);
+    if n == 0 {
+        buf.clear();
+        return Ok(());
+    }
+    write_at(file, &buf[..n], chunk.start + *written)?;
+    *written += n as u64;
+    downloaded.fetch_add(n as u64, Ordering::AcqRel);
+    slot_bytes.fetch_add(n as u64, Ordering::AcqRel);
     if let Ok(mut pg) = progress.lock() {
         let col = pg
             .entry(ip_key.to_string())
@@ -1410,5 +1420,81 @@ mod tests {
         requeue_seed(&slot, &queue);
         assert_eq!(*queue.lock().unwrap(), vec![7]);
         assert!(slot.seed.lock().unwrap().is_none());
+    }
+
+    /// 审查④：服务器 206 但 body 超过块长时，flush 不得把字节写出块边界。
+    #[test]
+    fn flush_clamps_to_chunk_end() {
+        let dir = std::env::temp_dir().join(format!("hn-fastpath-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let part = dir.join("t.part");
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .truncate(true)
+            .open(&part)
+            .expect("open");
+
+        // 块 [0,3] 共 4 字节；flush 收到 8 字节缓冲（模拟超长 body）。
+        let chunk = Chunk {
+            index: 0,
+            start: 0,
+            end: 3,
+        };
+        let downloaded = AtomicU64::new(0);
+        let slot_bytes = AtomicU64::new(0);
+        let progress = Mutex::new(BTreeMap::new());
+        let mut written: u64 = 0;
+        let mut buf: Vec<u8> = vec![9, 8, 7, 6, 5, 4, 3, 2];
+
+        flush(
+            &f,
+            &mut buf,
+            &mut written,
+            &chunk,
+            &downloaded,
+            &slot_bytes,
+            &progress,
+            "",
+            1,
+        )
+        .expect("flush");
+
+        assert_eq!(written, chunk.len(), "只应计入块内字节");
+        assert_eq!(downloaded.load(Ordering::SeqCst), chunk.len());
+        assert!(buf.is_empty(), "多余字节应被丢弃");
+
+        let mut f = f;
+        use std::io::Seek;
+        f.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let mut got = vec![0u8; chunk.len() as usize];
+        f.read_exact(&mut got).expect("read");
+        assert_eq!(&got[..], &[9, 8, 7, 6], "块内字节按序写入");
+        assert_eq!(f.metadata().unwrap().len(), chunk.len(), "块外区域不得被触碰");
+
+        // 块已写满后再 flush：全部丢弃，不得 panic 或写出边界。
+        let mut extra = vec![1u8, 1, 1];
+        flush(
+            &f,
+            &mut extra,
+            &mut written,
+            &chunk,
+            &downloaded,
+            &slot_bytes,
+            &progress,
+            "",
+            1,
+        )
+        .expect("flush 溢出部分");
+        assert_eq!(written, chunk.len());
+        assert_eq!(downloaded.load(Ordering::SeqCst), chunk.len());
+        assert_eq!(
+            f.metadata().unwrap().len(),
+            chunk.len(),
+            "溢出 flush 不得扩出块边界"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

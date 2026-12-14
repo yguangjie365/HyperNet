@@ -5,7 +5,7 @@
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
-Write-Host "=== 停止测试用 console Core (PID 28556) ===" -ForegroundColor Cyan
+Write-Host "=== 停止测试用 console Core ===" -ForegroundColor Cyan
 $core = Get-CimInstance Win32_Process -Filter "Name='hypernet-core.exe'" -ErrorAction SilentlyContinue
 foreach ($p in $core) {
     Write-Host "  Stop-Process PID=$($p.ProcessId)"

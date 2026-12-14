@@ -16,7 +16,7 @@
 # ASCII-only on purpose: Windows PowerShell 5.1 mis-decodes UTF-8 without BOM.
 
 param(
-    [string]$Root      = "D:\MyProject\Rust\HyperNet",
+    [string]$Root      = "",
     [string]$Tun2socks = "",
     [int]$ProxyPort    = 8080,
     [string]$IfIndexes = "11,14",
@@ -32,6 +32,8 @@ function Ok($msg)  { Write-Host $msg -ForegroundColor Green }
 function Warn($msg){ Write-Host $msg -ForegroundColor Yellow }
 function Bad($msg) { Write-Host $msg -ForegroundColor Red }
 
+# Default to repo root derived from this script's location (review Trivial: hardcoded path breaks other checkouts).
+if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $exe      = Join-Path $Root "target\release\hypernet-probe-tun.exe"
 $proxyExe = Join-Path $Root "target\release\hypernet-proxy-probe.exe"
 if (-not $Tun2socks) { $Tun2socks = Join-Path $env:USERPROFILE "go\bin\tun2socks.exe" }

@@ -230,27 +230,18 @@ pub fn exe_of(pid: u32) -> String {
 /// `totals` 是代理侧按 PID 的累计字节；`rates` 是调用方算好的瞬时速率。
 /// 只在连接表里出现的进程（直连、未加速）也会返回，`proxied_bytes=0`，
 /// 这样 UI 能明确区分「在跑但没被加速」与「没在跑」。
-/// T-06：只有 TUN 数据面确实 Running 时才启用 `tun_ip` 判据。
-/// TUN 已停止却仍用配置地址判定，会把碰巧绑定同地址的直连连接误报为加速。
-fn effective_tun_ip(tunnel_active: bool) -> Option<Ipv4Addr> {
-    if !tunnel_active {
-        return None;
-    }
-    hypernet_config::EngineConfig::load()
-        .tun_ip
-        .parse::<Ipv4Addr>()
-        .ok()
-}
-
+/// T-06：`tun_ip` 是隧道状态快照里的**运行时**地址，只有 TUN 数据面确实
+/// Running 且适配器已建立时才由调用方传入（未运行传 None）。审查②：
+/// 运行时值取代配置读取——TUN 已停止却仍按配置地址判定，会把碰巧绑定
+/// 同地址的直连连接误报为加速。
 pub fn build_result(
     proxy_port: u16,
     proxy_running: bool,
-    tunnel_active: bool,
+    tun_ip: Option<Ipv4Addr>,
     tun2socks_pid: Option<u32>,
     totals: &HashMap<u32, u64>,
     rates: &HashMap<u32, u64>,
 ) -> proto::AppStatsResult {
-    let tun_ip = effective_tun_ip(tunnel_active);
     let mut aggs = aggregate(proxy_port, proxy_running, tun_ip, tun2socks_pid);
     let mut seen: std::collections::HashSet<u32> = aggs.iter().map(|a| a.pid).collect();
 
@@ -343,7 +334,7 @@ mod tests {
     fn build_result_filters_idle_processes() {
         let totals = HashMap::new();
         let rates = HashMap::new();
-        let r = build_result(8080, false, false, None, &totals, &rates);
+        let r = build_result(8080, false, None, None, &totals, &rates);
         assert_eq!(r.proxy_port, 8080);
         assert!(!r.proxy_running);
         // 没有任何连接与字节时不应返回空 exe 的行。
@@ -354,8 +345,8 @@ mod tests {
 
     #[test]
     fn tun_ip_judgement_requires_running_tunnel() {
-        assert_eq!(effective_tun_ip(false), None);
-        // TUN 未启动时即便配置里有地址，也不能据本地地址判定 proxied。
+        // TUN 未启动时调用方传 None（T-06 门控在 server 侧，审查②）：
+        // 此时即便应用本地地址恰好等于配置的 TUN 地址，也不能判定为被加速。
         assert!(!connection_is_proxied(
             &Conn {
                 pid: 9,
@@ -365,7 +356,7 @@ mod tests {
             },
             8080,
             false,
-            effective_tun_ip(false),
+            None,
         ));
     }
 }

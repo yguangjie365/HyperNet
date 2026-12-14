@@ -7,7 +7,7 @@
 //! 普通 HTTP 转发强制 `Connection: close`，即一条代理连接只承载一个请求；
 //! 这样无需实现多请求的 proxy keep-alive 重写，客户端会为下一个请求新建连接。
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddrV4, TcpStream};
 use std::sync::Arc;
 
@@ -19,6 +19,9 @@ use crate::scheduler::BusyGuard;
 
 /// 请求头上限，防止恶意客户端用超长头部耗尽内存。
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// 请求行上限：合法请求行（方法 + 绝对 URL + 版本）远小于此。
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
 
 /// 解析 CONNECT 请求行，返回 host:port。
 fn parse_connect(line: &str) -> Result<(String, u16)> {
@@ -135,19 +138,40 @@ pub fn handle(mut client: TcpStream, pool: Arc<EgressPool>) {
     }
 }
 
+/// 读取带字节上限的一行（审查③）：`read_line` 无上限，恶意客户端发送
+/// 不含换行符的字节流会把整条连接当一行吞进内存。
+/// - `Ok(Some(line))`：完整行（含换行，长度 ≤ cap）。
+/// - `Ok(None)`：EOF 或读取失败——按对端静默关闭处理。
+/// - `Err(())`：超过 cap 字节仍未遇到换行，调用方应回 431 并断开。
+fn read_capped_line<R: BufRead>(reader: &mut R, cap: usize) -> Result<Option<String>, ()> {
+    let mut line = String::new();
+    // +1 用于区分「恰好 cap 字节的合法行」与「被截断的超长行」。
+    let mut capped = reader.by_ref().take(cap as u64 + 1);
+    if capped.read_line(&mut line).is_err() {
+        return Ok(None);
+    }
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if line.len() > cap {
+        return Err(());
+    }
+    Ok(Some(line))
+}
+
 fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
     // 应用加速记账：由客户端地址反查 PID（与 SOCKS5 路径一致）。
     let client_pid = client.peer_addr().ok().and_then(crate::clientid::pid_of_peer);
     let raw = client.try_clone().context("clone 连接失败")?;
     let mut reader = BufReader::new(raw);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.is_empty() {
-        return Ok(());
-    }
-    if line.len() > MAX_HEADER_BYTES {
-        let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
-        bail!("请求行过长");
-    }
+    let line = match read_capped_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(()),
+        Err(()) => {
+            let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+            bail!("请求行超过 {MAX_REQUEST_LINE_BYTES} 字节");
+        }
+    };
 
     // 读完请求头剩余行（直到空行），保留原始行以便正向代理转发。
     let mut headers: Vec<String> = Vec::new();
@@ -318,5 +342,30 @@ mod tests {
         assert!(parse_forward("GET /relative HTTP/1.1").is_err());
         assert!(parse_forward("GET https://example.com/ HTTP/1.1").is_err());
         assert!(parse_forward("CONNECT example.com:443 HTTP/1.1").is_err());
+    }
+
+    #[test]
+    fn read_capped_line_accepts_normal_request_line() {
+        let mut c = std::io::Cursor::new(b"CONNECT example.com:443 HTTP/1.1\r\n".to_vec());
+        let l = read_capped_line(&mut c, MAX_REQUEST_LINE_BYTES)
+            .unwrap()
+            .expect("合法行不应被拒");
+        assert!(l.starts_with("CONNECT"));
+    }
+
+    #[test]
+    fn read_capped_line_rejects_unterminated_flood() {
+        // 不含换行的超长请求行：不得把全部字节读进内存（审查③）。
+        let flood = vec![b'A'; MAX_REQUEST_LINE_BYTES + 4096];
+        let mut c = std::io::Cursor::new(flood);
+        assert!(read_capped_line(&mut c, MAX_REQUEST_LINE_BYTES).is_err());
+    }
+
+    #[test]
+    fn read_capped_line_eof_is_silent_close() {
+        let mut c = std::io::Cursor::new(Vec::new());
+        assert!(read_capped_line(&mut c, MAX_REQUEST_LINE_BYTES)
+            .unwrap()
+            .is_none());
     }
 }

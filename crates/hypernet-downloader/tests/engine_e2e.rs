@@ -618,6 +618,119 @@ fn failed_chunk_is_requeued_instead_of_degrading() {
     let _ = server.join();
 }
 
+/// 审查⑤回归：探测阶段 Range 正常（206），正式分块下载时服务端却对
+/// Range 请求回 200 整文件（会话过期 / CDN 后端切换的实测形态）。
+///
+/// 旧实现 `download_chunk_ctx` 只看 curl 退出码，对「200 整文件」同样
+/// 判成功：整文件被写进每个块偏移，轻则静默交付损坏文件，重则文件被
+/// 撑爆触发大小校验失败。修复后必须识别非 206、放弃分块计划并降级
+/// 单流，最终交付与源逐字节一致的内容。
+#[test]
+fn midflight_range_ignored_falls_back_to_single_stream() {
+    let data = Arc::new(payload());
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/file.bin");
+
+    let d = Arc::clone(&data);
+    let s = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        // 第一个 Range 请求（探测 0-1023）正常回 206；其后所有请求
+        // 一律回 200 + 完整文件体（Range 被服务端忽略）。
+        let mut range_served = false;
+        for stream in listener.incoming() {
+            if s.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let is_head = req.lines().next().unwrap_or("").starts_with("HEAD");
+            let has_range = req
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+
+            if is_head {
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n",
+                    d.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            if has_range && !range_served {
+                // 探测请求：回 206，让引擎制定分块计划。
+                range_served = true;
+                let resp = format!(
+                    "HTTP/1.0 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n",
+                    d.len(),
+                    d.len() - 1,
+                    d.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&d);
+                let _ = stream.flush();
+                continue;
+            }
+            // 其后：无论是否带 Range，一律回 200 全量。
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n",
+                d.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&d);
+            let _ = stream.flush();
+        }
+    });
+
+    let curl = http::find_curl().expect("curl.exe required");
+    let mgr = DownloadManager::new();
+    let dir = temp_dir("range-ignored");
+    let task = mgr
+        .start(
+            DownloadRequest {
+                url,
+                filename: "range-ignored.bin".into(),
+                target_dir: dir.clone(),
+                ..Default::default()
+            },
+            curl,
+        )
+        .expect("start");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let st = task.status();
+        match st.state {
+            TaskState::Completed => break,
+            TaskState::Failed | TaskState::Canceled => panic!("任务失败: {:?}", st.error),
+            _ => {}
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("任务超时");
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let expected = dir.join("range-ignored.bin");
+    let out = std::fs::read(&expected).expect("read final file");
+    assert_eq!(out.len(), data.len(), "最终文件长度应与源一致");
+    assert_eq!(
+        out, *data,
+        "降级单流后内容必须与源逐字节一致（审查⑤：不得交付被 200 整文件覆盖出的损坏内容）"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server.join();
+}
+
 /// 单流降级期间必须上报中间进度。
 ///
 /// 旧实现把 `.part` 预分配为 total，文件大小恒等于总量，`downloaded` 在

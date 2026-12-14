@@ -132,33 +132,65 @@ function queryBridge(message: Record<string, unknown>): Promise<StatusReply> {
   });
 }
 
+// ---------------------------------------------------------------------------
+// 下载进度：轮询 queryStatus（经 Native Messaging 短连接 → Bridge → Core）。
+// ---------------------------------------------------------------------------
+
+/** HN-NEW-04：多任务表键（taskId → 任务记录）。 */
+const ACTIVE_TASKS_KEY = "activeTasks";
+/** 旧版单任务键；仅并入展示，迁移清理由 SW 在其串行锁内完成。 */
+const LEGACY_ACTIVE_TASK_KEY = "activeTask";
+
+/**
+ * 审查⑥：读取当前活动任务列表。
+ *
+ * HN-NEW-04 之后任务表在 `activeTasks`（多任务并发，taskId 分账）；
+ * 旧实现仍读单任务键 `activeTask`，新接管的任务在选项页永远不可见。
+ * 选项页**只读**：终态移除是 SW 周期监控（taskWriteChain 串行）的职责，
+ * 跨上下文读改写会与它竞态（HN-NEW-04R1/HN-NEW-08）。
+ */
+async function loadActiveTasksForDisplay(): Promise<ActiveTask[]> {
+  const values = await chrome.storage.local.get([ACTIVE_TASKS_KEY, LEGACY_ACTIVE_TASK_KEY]);
+  const map = (values[ACTIVE_TASKS_KEY] ?? {}) as Record<string, ActiveTask>;
+  const tasks = Object.values(map);
+  const legacy = values[LEGACY_ACTIVE_TASK_KEY] as ActiveTask | undefined;
+  if (legacy?.taskId && !map[legacy.taskId]) {
+    tasks.push(legacy);
+  }
+  return tasks;
+}
+
 async function pollTask(): Promise<void> {
-  const values = await chrome.storage.local.get(["activeTask"]);
-  const task = values["activeTask"] as ActiveTask | undefined;
-  if (!task) {
+  const tasks = await loadActiveTasksForDisplay();
+  if (tasks.length === 0) {
     taskView.textContent = "（无活动任务）";
     return;
   }
+  // 展示最近接管的任务；并发多任务时附总数提示（完整列表以 Core 下载页为准）。
+  const latest = tasks.reduce((a, b) =>
+    Date.parse(a.startedAt ?? "") >= Date.parse(b.startedAt ?? "") ? a : b,
+  );
+  const extra =
+    tasks.length > 1 ? `\n（共 ${tasks.length} 个活动任务，完整列表见 Core 下载页）` : "";
 
   try {
-    const reply = await queryBridge({ type: Msg.QueryStatus, taskId: task.taskId });
+    const reply = await queryBridge({ type: Msg.QueryStatus, taskId: latest.taskId });
     if (reply.type === Msg.Progress) {
       const done = reply.downloaded ?? 0;
       const total = reply.total ?? 0;
       const pct = total > 0 ? Math.round((done / total) * 100) : 0;
       const speed = reply.speed ?? 0;
       taskView.textContent =
-        `${task.filename}\n` +
+        `${latest.filename}\n` +
         `${fmtBytes(done)} / ${fmtBytes(total)}（${pct}%）  ${fmtBytes(speed)}/s\n` +
-        `task=${task.taskId}`;
+        `task=${latest.taskId}` + extra;
     } else if (reply.type === Msg.Completed) {
-      taskView.textContent = `已完成：${reply.path ?? task.filename}`;
-      await chrome.storage.local.remove(["activeTask"]);
+      // 终态记录由 SW 的 watchTick 在串行锁内移除，这里只如实展示。
+      taskView.textContent = `已完成：${reply.path ?? latest.filename}` + extra;
     } else if (reply.type === Msg.Failed) {
-      taskView.textContent = `失败：${reply.reason ?? "未知原因"}`;
-      await chrome.storage.local.remove(["activeTask"]);
+      taskView.textContent = `失败：${reply.reason ?? "未知原因"}` + extra;
     } else {
-      taskView.textContent = `任务 ${task.taskId} 状态未知（${reply.type ?? "?"}）`;
+      taskView.textContent = `任务 ${latest.taskId} 状态未知（${reply.type ?? "?"}）` + extra;
     }
   } catch (error) {
     taskView.textContent = `查询失败（Core 未运行？）：${String(error)}`;

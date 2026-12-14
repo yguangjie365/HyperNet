@@ -52,6 +52,10 @@ pub enum HttpError {
     /// P2-03：`If-Range` 校验器不匹配（服务端回 200 而非 206，
     /// 响应体是完整文件），必须作废续传字节并从头重下。
     ValidatorChanged,
+    /// 审查⑤：服务端对 `Range` 请求回 200（忽略分块），curl 已把整个
+    /// 文件写进当前块偏移。分块计划必须立即放弃并降级单流，否则相邻
+    /// 块的盘上数据被静默覆盖。携带实际收到的状态码。
+    RangeIgnored(u16),
     /// N-06：用户取消，curl 子进程已被终止。
     Cancelled,
 }
@@ -70,6 +74,7 @@ impl std::fmt::Display for HttpError {
             Self::Io(s) => write!(f, "IO 错误: {s}"),
             Self::Parse(s) => write!(f, "解析失败: {s}"),
             Self::ValidatorChanged => write!(f, "If-Range 校验器不匹配（服务端返回 200）"),
+            Self::RangeIgnored(code) => write!(f, "服务端忽略 Range 请求（HTTP {code}）"),
             Self::Cancelled => write!(f, "下载已取消"),
         }
     }
@@ -824,7 +829,10 @@ pub fn download_chunk_ctx(
     cancel: Option<&AtomicBool>,
 ) -> Result<(), HttpError> {
     let range = format!("{}-{}", chunk.start, chunk.end);
-    let header_path = if_range.map(|_| temp_probe_paths().0);
+    // 审查⑤：无条件捕获响应头。只看 curl 退出码无法区分「206 正确分片」
+    // 与「服务端忽略 Range 回 200 整文件」——两者 curl 都成功退出，
+    // 而后者会把整个文件写进当前块偏移，静默覆盖相邻块。
+    let header_path = temp_probe_paths().0;
     let mut cmd = Command::new(exe);
     cmd.args(["--fail", "-L"]);
     let _jar = base_args(&mut cmd, ctx);
@@ -834,9 +842,7 @@ pub fn download_chunk_ctx(
     // 单块 30s 超时：服务器对 Range 限速时可快速判定并降级单流，
     // 避免 300s 长等待拖死整个任务（voidtools 实测 14KB/s）。
     cmd.args(["--max-time", "30", "-r", &range]);
-    if let Some(path) = &header_path {
-        cmd.args(["-D"]).arg(path);
-    }
+    cmd.args(["-D"]).arg(&header_path);
     if let Some(ip) = interface_ip {
         cmd.arg("--interface").arg(ip);
     }
@@ -845,19 +851,28 @@ pub fn download_chunk_ctx(
     cmd.stdout(Stdio::from(
         out.try_clone().map_err(|e| HttpError::Io(e.to_string()))?,
     ));
-    let (status_exit, stderr_bytes) = run_curl(&mut cmd, cancel)?;
-
-    let status = header_path.as_ref().and_then(|path| {
-        let raw = std::fs::read_to_string(path).unwrap_or_default();
-        let _ = std::fs::remove_file(path);
-        last_http_status(&raw)
-    });
+    let curl_result = run_curl(&mut cmd, cancel);
+    // 无论成败都先读走并清理响应头临时文件（旧实现仅在成功路径清理，
+    // 取消/IO 失败会在 %TEMP% 留下残留）。
+    let raw_headers = std::fs::read_to_string(&header_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&header_path);
+    let (status_exit, stderr_bytes) = curl_result?;
+    let status = last_http_status(&raw_headers);
 
     if status_exit.success() {
         // 200 表示 If-Range 不匹配：curl 已把完整文件写进当前块偏移，
         // 这些字节必须作废（引擎收到此错误后重置 .part 重下）。
         if if_range.is_some() && status == Some(200) {
             return Err(HttpError::ValidatorChanged);
+        }
+        // 审查⑤：成功退出却非 206 = 服务端忽略了 Range（无 If-Range，
+        // 或 If-Range 匹配但服务器仍回 200），curl 已把整个文件写进本块
+        // 偏移。拒收并让引擎放弃分块计划、降级单流。未捕获到状态码
+        // （None，HTTP/0.9 等）时维持历史行为照常接受。
+        if let Some(code) = status {
+            if code != 206 {
+                return Err(HttpError::RangeIgnored(code));
+            }
         }
         Ok(())
     } else {
