@@ -178,20 +178,50 @@ pub fn current_path() -> Option<PathBuf> {
 /// 运行期轮转：关闭句柄 → 改名为 core.log.1（覆盖旧备份）→ 新建并写 BOM。
 ///
 /// HN-08：旧实现只在 `init()` 检查大小，服务连续运行数周时日志会无限增长。
+///
+/// v4.81（V-06）：rename 失败（备份被日志查看器/杀毒软件占用、权限异常）
+/// 旧实现是 `let _ =` 忽略 + `written` 归零。结果是**上限失效但计数器清零**：
+/// 每再写满 5 MiB 就重试一次 rename，文件持续增长且没有告警。现在：
+/// 1. rename 失败显式告警（走 stderr，不进 LOGGER 以免自锁）；
+/// 2. 退化为原地截断，确保「有界」这一安全属性不依赖 rename 成功；
+/// 3. `written` 一律取真实文件长度，而不是假定为 BOM 长度，避免计数漂移。
 fn rotate(l: &mut Logger) {
+    fn open_fresh(path: &std::path::Path) -> Option<File> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()?;
+        let _ = f.write_all(&UTF8_BOM);
+        Some(f)
+    }
+
     l.file = None; // 先关闭，Windows 才允许 rename 打开中的文件
     let backup = l.path.with_file_name("core.log.1");
-    let _ = fs::rename(&l.path, &backup);
-    l.file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&l.path)
-        .ok()
-        .map(|mut f| {
-            let _ = f.write_all(&UTF8_BOM);
-            f
-        });
-    l.written = UTF8_BOM.len() as u64;
+    if let Err(e) = fs::rename(&l.path, &backup) {
+        // `core.log.1` 可能正被日志查看器/杀毒软件打开：改用带时间戳的唯一名，
+        // 既保留历史又绕开占用；两条路都失败才截断。
+        let alt = l.path.with_file_name(format!(
+            "core.log.{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        ));
+        if let Err(e2) = fs::rename(&l.path, &alt) {
+            eprintln!(
+                "日志轮转失败（core.log.1: {e}；备用名: {e2}），退化为原地截断以保证日志上限"
+            );
+        }
+    }
+    l.file = open_fresh(&l.path);
+    l.written = l
+        .file
+        .as_ref()
+        .and_then(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
 }
 
 fn write(level: &str, msg: &str) {
@@ -221,4 +251,91 @@ pub fn warn(msg: impl AsRef<str>) {
 
 pub fn error(msg: impl AsRef<str>) {
     write("ERROR", msg.as_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hypernet-log-{tag}-{}-{uniq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    // v4.81（V-06）：轮转后计数器必须等于真实文件长度（BOM），
+    // 且旧内容完整落到 core.log.1，不因 rename 成功与否丢失边界。
+    #[test]
+    fn rotate_moves_content_and_resyncs_written() {
+        let dir = temp_dir("rotate");
+        let path = dir.join("core.log");
+        let payload = vec![b'x'; 64 * 1024];
+        fs::write(&path, &payload).expect("写入初始日志");
+        let file = OpenOptions::new().append(true).open(&path).expect("打开日志");
+        let mut logger = Logger {
+            path: path.clone(),
+            file: Some(file),
+            written: MAX_LOG_BYTES + 1,
+        };
+
+        rotate(&mut logger);
+
+        let backup = dir.join("core.log.1");
+        assert_eq!(
+            fs::metadata(&backup).expect("备份应存在").len(),
+            payload.len() as u64,
+            "旧内容应完整保留在 core.log.1"
+        );
+        let fresh = fs::metadata(&path).expect("新文件应存在").len();
+        assert_eq!(fresh, UTF8_BOM.len() as u64, "新文件只应含 BOM");
+        assert_eq!(logger.written, UTF8_BOM.len() as u64, "计数器应取真实长度");
+        assert!(logger.file.is_some(), "轮转后必须重新打开句柄");
+    }
+
+    // v4.81（V-06）：core.log.1 不可覆盖（模拟被日志查看器/杀毒占用）时，
+    // 轮转仍要成功——退到带时间戳的备用名，日志上限不被破坏、历史不丢。
+    #[test]
+    fn rotate_falls_back_to_timestamped_backup_when_primary_busy() {
+        let dir = temp_dir("rotate-busy");
+        let path = dir.join("core.log");
+        fs::write(&path, b"old").expect("写入初始日志");
+        // 用同名**目录**占住 core.log.1：rename 到已存在的目录必然失败，
+        // 这是比"文件被打开"更确定的可复现占用（Windows 共享模式允许 rename）。
+        let busy_path = dir.join("core.log.1");
+        fs::create_dir_all(&busy_path).expect("创建占用目录");
+
+        let file = OpenOptions::new().append(true).open(&path).expect("打开日志");
+        let mut logger = Logger {
+            path: path.clone(),
+            file: Some(file),
+            written: MAX_LOG_BYTES + 1,
+        };
+        rotate(&mut logger);
+
+        let alt: Vec<String> = fs::read_dir(&dir)
+            .expect("列目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("core.log.") && n != "core.log.1")
+            .collect();
+        assert_eq!(alt.len(), 1, "主备份不可用时必须退到唯一的时间戳名: {alt:?}");
+        assert_eq!(
+            fs::read(dir.join(&alt[0])).expect("读备用备份").len(),
+            3,
+            "历史内容应完整落到备用备份"
+        );
+        assert_eq!(
+            fs::metadata(&path).expect("新文件应存在").len(),
+            UTF8_BOM.len() as u64,
+            "无论走哪条路径，新日志文件都必须重新开始"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1048,16 +1048,29 @@ fn dispatch(
             // 出口绑定：代理池在运行时取健康出口源 IP（多网卡聚合），
             // 未运行返回 None → 引擎回退直连。
             let egress = state.tunnel.egress_source_ips();
-            if let Some(ips) = &egress {
-                logging::info(format!("下载任务出口绑定: {ips:?}"));
-            } else {
-                // v4.52：数据面正在运行、但出口池里没有一条健康链路时，
-                // 绝不静默回落系统默认路由——那会让"用户限定 WLAN"变成偷偷走 LAN。
-                // 直接拒绝接管，扩展侧收到错误后回退浏览器原生下载，文件不丢；
-                // 用户可在设置页看到冷却原因并重新选择。数据面从未启动时（未勾
-                // 任何链路、纯 console 模式）仍走兼容直连，由 UI 标记为"直连未加速"。
-                let ps = state.tunnel.proxy_status();
-                if ps.running {
+            let ps = state.tunnel.proxy_status();
+            // v4.81（V-01）：`proxy_status().running` 只表示「代理句柄存在」。
+            // 链路切换时 ensure_proxy 会先 take 旧句柄再 bind 新端口，这百毫秒
+            // 窗口内 running==false 但数据面仍在接管全机流量；旧逻辑据此走
+            // 「数据面未启动，兼容直连」，等于让任务绕过用户限定的出口走默认
+            // 路由。改为按 phase 判定，重建窗口返回可重试错误。
+            match plan_egress(&egress, ps.running, state.tunnel.data_plane_running()) {
+                EgressPlan::Bound => {
+                    if let Some(ips) = &egress {
+                        logging::info(format!("下载任务出口绑定: {ips:?}"));
+                    }
+                }
+                EgressPlan::RejectReconfiguring => {
+                    logging::warn(
+                        "download.start 拒绝: 出口池正在重建（链路切换中），请稍后重试",
+                    );
+                    return proto::Response::err(
+                        req.id.clone(),
+                        proto::errors::EGRESS_RECONFIGURING,
+                        "出口池正在按新的链路配置重建，请稍后重试（不会回落默认路由）",
+                    );
+                }
+                EgressPlan::RejectNoHealthy => {
                     let cooling: Vec<String> = ps
                         .egress
                         .clone()
@@ -1080,7 +1093,9 @@ fn dispatch(
                         format!("所选链路不可用：{detail}。请在设置页恢复链路或勾选其他网卡后重试。"),
                     );
                 }
-                logging::info("下载任务出口绑定: 数据面未启动，兼容直连（不计入聚合加速）");
+                EgressPlan::Direct => {
+                    logging::info("下载任务出口绑定: 数据面未启动，兼容直连（不计入聚合加速）");
+                }
             }
             let request = hypernet_downloader::engine::DownloadRequest {
                 url: params.url.clone(),
@@ -1475,9 +1490,62 @@ fn validate_tun_ip(ip: std::net::Ipv4Addr, tun_name: &str) -> Result<(), String>
     Ok(())
 }
 
+/// `download.start` 的出口绑定决策（纯函数，便于单测）。
+#[derive(Debug, PartialEq, Eq)]
+enum EgressPlan {
+    /// 有健康出口：绑定这些源 IP。
+    Bound,
+    /// 数据面运行中但出口全部不健康（冷却/故障）：拒绝，不回落默认路由。
+    RejectNoHealthy,
+    /// 出口池正在重建（链路切换窗口）：拒绝并可重试，不回落默认路由。
+    RejectReconfiguring,
+    /// 数据面从未启动：兼容直连（不计入聚合加速）。
+    Direct,
+}
+
+/// 判定顺序即安全性优先级：先看有无出口，再看「运行中但不可用」，
+/// 最后才允许直连。`proxy_running` 只表示代理句柄存在，`data_plane_running`
+/// 表示 TUN 接管仍在运行——重建窗口两者的组合是 `(false, true)`。
+fn plan_egress(
+    egress: &Option<Vec<String>>,
+    proxy_running: bool,
+    data_plane_running: bool,
+) -> EgressPlan {
+    if egress.is_some() {
+        return EgressPlan::Bound;
+    }
+    if proxy_running {
+        return EgressPlan::RejectNoHealthy;
+    }
+    if data_plane_running {
+        return EgressPlan::RejectReconfiguring;
+    }
+    EgressPlan::Direct
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // v4.81（V-01）：出口池重建窗口不得被误判为「数据面未启动」而直连。
+    #[test]
+    fn egress_plan_rejects_rebuild_window_instead_of_direct() {
+        // 重建窗口：代理句柄已 take（false），但 TUN 仍在接管（true）。
+        assert_eq!(
+            plan_egress(&None, false, true),
+            EgressPlan::RejectReconfiguring
+        );
+        // 从未启动：两者皆 false，才允许兼容直连。
+        assert_eq!(plan_egress(&None, false, false), EgressPlan::Direct);
+    }
+
+    #[test]
+    fn egress_plan_priority_and_bound_passthrough() {
+        let ips = Some(vec!["192.168.1.2".to_string()]);
+        assert_eq!(plan_egress(&ips, true, true), EgressPlan::Bound);
+        // 运行中但出口全不健康：拒绝，且优先级高于重建判定。
+        assert_eq!(plan_egress(&None, true, true), EgressPlan::RejectNoHealthy);
+    }
 
     #[test]
     fn r04_compact_download_status_keeps_attribution_drops_long_text() {

@@ -9,8 +9,26 @@
  *   T4 不同 taskId（含跨 Core 重启的同序号 ID）互不覆盖（R2 键隔离）
  *
  * 用法：node scripts/verify-multitask.mjs
- * 前置：extension/js/ 为最新编译产物。
+ * 前置：extension/js/ 为最新编译产物（已由 R-01 强制校验，陈旧直接中止）。
  */
+
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+// R-01：fail-closed 校验扩展产物新鲜度。旧实现只在注释里约定，实际上
+// 改了 TS 却没编译时回归会拿旧 bundle 跑出"假通过"。
+const freshness = spawnSync(
+  process.execPath,
+  [
+    fileURLToPath(new URL("./check-build-freshness.mjs", import.meta.url)),
+    "extension",
+  ],
+  { stdio: "inherit" },
+);
+if (freshness.status !== 0) {
+  console.error("[verify-multitask] 扩展构建产物过期，已中止回归（先构建再重跑）。");
+  process.exit(1);
+}
 
 const BASE = "https://example.com/files/";
 const alarmCbs = [];

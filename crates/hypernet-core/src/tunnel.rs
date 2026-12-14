@@ -607,6 +607,17 @@ impl TunnelManager {
         Ok(self.proxy_status())
     }
 
+    /// 数据面（TUN/路由接管）是否处于运行态。
+    ///
+    /// 与 `proxy_status().running` 的区别：后者等价于「内置代理句柄存在」。
+    /// `ensure_proxy` 在线重建出口池时会先 `take()` 旧句柄、bind 成功后
+    /// 再发布新句柄，这段百毫秒窗口里 `proxy_status().running == false`
+    /// 而本函数仍返回 `true`。download.start 必须用本函数区分
+    /// 「重建中（可重试）」与「从未启动（兼容直连）」。
+    pub fn data_plane_running(&self) -> bool {
+        self.inner.state.lock().unwrap().phase == Phase::Running
+    }
+
     /// 下载引擎可用的出口源 IP 列表（curl `--interface` 绑定用）。
     ///
     /// 仅在代理/数据面运行且有健康出口时返回 Some；排除处于冷却退避
