@@ -56,7 +56,7 @@ const MAX_WORKERS: usize = 8;
 /// 不对 1→2→4 做逐级爬升——那会让 661 MB 级文件损失 3~4 MB/s 平均速度。
 const INITIAL_WORKERS: usize = 4;
 /// 并发爬升评估窗口。1 秒窗口在 30 MB/s 下已有 ~30 MB 样本，
-/// 足以判断增益，同时把 1→2→4→8 的爬升压缩到约 3 秒。
+/// 足以判断增益，同时让 4→8 的翻倍最多等 1 秒。
 const RAMP_WINDOW: Duration = Duration::from_secs(1);
 /// 单块最多尝试次数（含首次）。
 const MAX_ATTEMPTS: u32 = 3;
