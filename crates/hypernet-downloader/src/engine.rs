@@ -149,20 +149,80 @@ pub struct DownloadTask {
     perf: Arc<std::sync::Mutex<TaskPerf>>,
 }
 
+/// 峰值统计窗口（秒）。与「当前速率」的 500ms 采样窗口**刻意分开**。
+///
+/// curl 回退路径是**整块记账**：每块下载完才 `downloaded += chunk.len()`，
+/// 字节曲线是阶梯而不是斜线。若用 500ms 窗口取峰值，一个 1s 内连续落地的
+/// 两块会被记成「27MB / 0.5s = 54MB/s」——实测 300 Mbps（37.5 MB/s 上限）
+/// 链路上界面报出 55.1 MB/s 就是这么来的。峰值改用 1 秒窗口后，同样的
+/// 阶梯最多记成 27MB/s，单窗口误差上限降到一个块。
+const PEAK_WINDOW_SECS: f64 = 1.0;
+
 /// 任务级性能证据：整体与每出口的峰值速率。
 #[derive(Debug, Default)]
 struct TaskPerf {
-    /// 上次采样时刻（None = 尚未采样，首次用"开始至今"作为窗口）。
-    last_at: Option<Instant>,
-    /// 上次各出口累计字节，用于两点差分。
-    last_per_egress: std::collections::HashMap<String, u64>,
     /// 整体峰值（字节/秒）。
     peak_bps: u64,
     /// 每出口峰值（字节/秒）。
     egress_peak: std::collections::HashMap<String, u64>,
+    /// 当前峰值窗口的起点时刻（None = 尚未取样，先建基线）。
+    win_at: Option<Instant>,
+    /// 窗口起点时的整体累计字节。
+    win_bytes: u64,
+    /// 窗口起点时的各出口累计字节。
+    win_egress: std::collections::HashMap<String, u64>,
     /// 任务进入终态的时刻。平均速度必须用它冻结分母——否则任务完成后
     /// `started.elapsed()` 继续增长，平均值会一直往下掉。
     done_at: Option<Instant>,
+}
+
+impl TaskPerf {
+    /// 每满 [`PEAK_WINDOW_SECS`] 闭一个窗口并更新峰值（整体 + 每出口）。
+    ///
+    /// 入参用显式 `now` 而非内部取时，便于单测直接构造阶梯样本。
+    fn observe(
+        &mut self,
+        now: Instant,
+        elapsed_s: f64,
+        downloaded: u64,
+        per_egress: &[(String, u64)],
+    ) {
+        let Some(t0) = self.win_at else {
+            self.win_at = Some(now);
+            self.win_bytes = downloaded;
+            self.win_egress = per_egress.iter().cloned().collect();
+            // 首帧没有区间：用「开始至今」的均值给峰值一个**不超过真实值**的
+            // 下界，避免短任务（<1 个窗口）峰值恒为 0。均值天然 ≤ 峰值。
+            if downloaded > 0 && elapsed_s > 0.0 {
+                self.peak_bps = self.peak_bps.max((downloaded as f64 / elapsed_s) as u64);
+                // 每出口同理：否则链路表格的「峰值」列首帧会是 —。
+                for (ip, bytes) in per_egress {
+                    if *bytes > 0 {
+                        let slot = self.egress_peak.entry(ip.clone()).or_insert(0);
+                        *slot = (*slot).max((*bytes as f64 / elapsed_s) as u64);
+                    }
+                }
+            }
+            return;
+        };
+        let dt = now.duration_since(t0).as_secs_f64();
+        if dt < PEAK_WINDOW_SECS {
+            return;
+        }
+        let rate = |cur: u64, prev: u64| -> u64 {
+            ((cur.saturating_sub(prev)) as f64 / dt) as u64
+        };
+        self.peak_bps = self.peak_bps.max(rate(downloaded, self.win_bytes));
+        for (ip, bytes) in per_egress {
+            let prev = self.win_egress.get(ip).copied().unwrap_or(0);
+            let inst = rate(*bytes, prev);
+            let slot = self.egress_peak.entry(ip.clone()).or_insert(0);
+            *slot = (*slot).max(inst);
+        }
+        self.win_at = Some(now);
+        self.win_bytes = downloaded;
+        self.win_egress = per_egress.iter().cloned().collect();
+    }
 }
 
 /// M-09：滑动窗口瞬时速率。停滞后字节不增 → 速率归零，不再用
@@ -240,24 +300,9 @@ impl DownloadTask {
             let end = perf.done_at.unwrap_or(now);
             let elapsed = end.duration_since(self.started).as_secs_f64().max(0.001);
 
-            // 首次采样没有 last_at：若直接跳过，dt 永远是 0，峰值就永远记不上
-            //（初始 None + `dt >= 0.5` 的分支条件曾构成死锁）。这里退化为
-            //「开始至今」窗口，用全程平均给峰值一个不虚高的下界。
-            let dt = perf
-                .last_at
-                .map(|t| now.duration_since(t).as_secs_f64())
-                .unwrap_or(elapsed);
-            if dt >= 0.5 {
-                for (ip, bytes) in &per_egress_bytes {
-                    let prev = perf.last_per_egress.get(ip).copied().unwrap_or(0);
-                    let inst = window_speed_bps(prev, *bytes, dt);
-                    let slot = perf.egress_peak.entry(ip.clone()).or_insert(0);
-                    *slot = (*slot).max(inst);
-                    perf.last_per_egress.insert(ip.clone(), *bytes);
-                }
-                perf.peak_bps = perf.peak_bps.max(speed);
-                perf.last_at = Some(now);
-            }
+            // 峰值走独立的 1 秒窗口（见 PEAK_WINDOW_SECS）：整块记账的阶梯
+            // 曲线用 500ms 窗口会叠出超过物理带宽的假峰值。
+            perf.observe(now, elapsed, downloaded, &per_egress_bytes);
             (perf.peak_bps, perf.egress_peak.clone(), elapsed)
         };
         let avg_speed_bps = (downloaded as f64 / elapsed_s) as u64;
@@ -2147,18 +2192,18 @@ mod tests {
             perf: Arc::new(std::sync::Mutex::new(TaskPerf::default())),
         });
 
-        // 模拟已下载 2 MB（分布在一个出口），并让窗口跨过 500ms。
+        // 模拟已下载 2 MB（分布在一个出口），并让窗口跨过 1 秒峰值窗口。
         downloaded.store(2_000_000, Ordering::Release);
         progress
             .lock()
             .unwrap()
             .insert("10.0.0.2".into(), vec![2_000_000, 0, 0, 0]);
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
 
         let s1 = task.status();
         assert!(
             s1.peak_speed_bps > 0,
-            "首次采样应给出峰值（旧实现的 None+dt>=0.5 死锁会得到 0）"
+            "跨过一个峰值窗口后应给出峰值（旧实现的 None+dt>=0.5 死锁会得到 0）"
         );
         assert!(
             s1.per_egress_perf[0].2 > 0,
@@ -2182,6 +2227,51 @@ mod tests {
             "平均值不能因界面停留而反向增长"
         );
         assert!(s3.peak_speed_bps >= s3.avg_speed_bps, "峰值不应低于平均");
+    }
+
+    #[test]
+    fn peak_window_is_one_second_not_chunk_staircase() {
+        // v4.81：curl 回退整块记账 → 字节阶梯。旧实现用 500ms 窗口取峰值，
+        // 1 秒内落地的 27MB 会被记成 27MB/0.5s = 54MB/s，超过 300Mbps 链路
+        // 的物理上限（37.5 MB/s），界面因此显示过 55 MB/s 的假峰值。
+        use std::time::{Duration, Instant};
+        const MB: u64 = 1024 * 1024;
+        let t0 = Instant::now();
+        let mut perf = TaskPerf::default();
+
+        // 首次只是建基线
+        perf.observe(t0, 0.001, 0, &[]);
+        assert_eq!(perf.peak_bps, 0, "没有区间就不该有峰值");
+
+        // 前 0.5s 无字节落地（块还在下），0.5s 时仍为 0
+        perf.observe(t0 + Duration::from_millis(500), 0.5, 0, &[]);
+        // 1.0s 时两块连续落地共 27MB（阶梯跳变）
+        perf.observe(
+            t0 + Duration::from_millis(1000),
+            1.0,
+            27 * MB,
+            &[("10.0.0.2".to_string(), 27 * MB)],
+        );
+
+        assert_eq!(
+            perf.peak_bps,
+            27 * MB,
+            "1 秒窗口应记 27MB/s；若记成 54MB/s 说明又退回了 0.5s 窗口"
+        );
+        assert_eq!(
+            perf.egress_peak.get("10.0.0.2").copied(),
+            Some(27 * MB),
+            "每出口峰值同口径"
+        );
+
+        // 下一窗口静默：峰值保持，不因停滞而回落
+        perf.observe(
+            t0 + Duration::from_millis(2000),
+            2.0,
+            27 * MB,
+            &[("10.0.0.2".to_string(), 27 * MB)],
+        );
+        assert_eq!(perf.peak_bps, 27 * MB, "峰值是历史最大，不能回落");
     }
 
     #[test]

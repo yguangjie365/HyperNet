@@ -46,7 +46,10 @@ export function createDownloads(): View {
   const bigSpeed = h('div', { class: 'big' })
   // 峰值/平均作为速率区副行：完成后「当前速率」恒为 0，这两项才是
   // 用户判断加速效果的依据。放副行也不会把文件名的元信息挤成两行。
-  const rateExtra = h('div', { class: 'rate-extra' })
+  const rateExtra = h('div', {
+    class: 'rate-extra',
+    title: '峰值按 1 秒窗口统计；平均为「已下载字节 / 任务耗时」',
+  })
 
   const legend = h('div', { class: 'legend' })
   const chunkMeta = h('div', { class: 'meta' })
@@ -183,7 +186,14 @@ export function createDownloads(): View {
         h('div', null, '链路'),
         h('div', null, '进度'),
         h('div', null, '占比'),
-        h('div', null, '峰值'),
+        h(
+          'div',
+          {
+            title:
+              '峰值按 1 秒窗口统计。分块下载是整块记账，窗口再短会把连续落地的几块叠加成超过物理带宽的假尖峰。',
+          },
+          '峰值',
+        ),
         h('div', null, '平均'),
         h('div', null, '已下载'),
       ),
