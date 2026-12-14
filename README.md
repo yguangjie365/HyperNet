@@ -2,7 +2,7 @@
 
 **Windows 多网卡带宽聚合加速工具** —— 把有线 LAN、Wi-Fi、手机热点等多条物理链路的带宽叠加起来，为浏览器大文件下载与 Steam / WeGame 游戏更新提速。
 
-> 平台：Windows 10 / 11 · 当前版本：v4.79 · 许可：Apache-2.0
+> 平台：Windows 10 / 11 · 当前版本：v4.80 · 许可：Apache-2.0
 >
 > 一句话理解：当你的电脑同时连着网线和 Wi-Fi 时，HyperNet 让这两条链路**一起**为同一个下载/更新干活，而不是只走其中一条。
 
@@ -49,7 +49,7 @@
 
 ### 1. 安装
 
-运行安装包 `HyperNet-0.1.0-setup.exe`（Inno Setup 制作）。安装过程会依次：
+运行安装包 `HyperNet-0.1.0-v4.80-setup.exe`（Inno Setup 制作）。安装过程会依次：
 
 1. 注册并启动 `HyperNetCore` Windows 服务；
 2. 注册浏览器原生消息主机（Native Messaging host），并自动发现 Chrome / Edge 中已加载扩展的 ID；
@@ -176,7 +176,7 @@ HyperNet 由四个可执行体协作完成，核心是运行在系统服务中�
 | `hypernet-config` | 配置加载（文件 + 环境变量覆盖） |
 | `hypernet-nics` | 网卡枚举、IPv4 路由表、`IP_UNICAST_IF`、Wintun、GUID |
 | `hypernet-proxy` | 出口池 + SOCKS5/HTTP 代理 + 调度器 + 记账 |
-| `hypernet-downloader` | Range 分块、curl 传输、完整性校验、窗口、尾块竞速 |
+| `hypernet-downloader` | Range 分块、连接复用 fastpath、curl 回退、完整性校验、窗口、尾块竞速 |
 | `hypernet-core` | 服务主体：IPC server、数据面、下载编排、应用统计、策略 |
 | `hypernet-bridge` | Native Messaging host：扩展消息 ↔ Core RPC 映射 |
 | `hypernet-ipc-auth` | 客户端侧服务端身份认证（管道服务端 PID/映像/哈希校验） |
@@ -270,7 +270,7 @@ powershell -File scripts/fetch-tun2socks.ps1
 
 # 4.（可选）用 Inno Setup 打包安装包
 #    SourceDir 指向上一步的 release 输出目录
-iscc installer/hypernet.iss /DAppVersion=0.1.0 /DSourceDir=<release 目录>
+iscc installer/hypernet.iss /DAppVersion=0.1.0-v4.80 /DSourceDir=<release 目录>
 ```
 
 ### 测试
@@ -279,7 +279,7 @@ iscc installer/hypernet.iss /DAppVersion=0.1.0 /DSourceDir=<release 目录>
 cargo test --workspace
 ```
 
-当前 223 个测试用例通过。前端校验类型与打包时请 `cd crates/hypernet-app/ui && npm run build`（不要从仓库根用 `npm --prefix`，原因见上方构建步骤）。
+当前 228 个测试用例通过。前端校验类型与打包时请 `cd crates/hypernet-app/ui && npm run build`（不要从仓库根用 `npm --prefix`，原因见上方构建步骤）。
 
 > 注意：UI 以内嵌 `dist` 发布。修改 TypeScript 源码后必须重新构建前端再重新编译 exe，否则会出现「功能已更新、界面仍是旧数据」的情况。
 
