@@ -249,6 +249,77 @@ fn download_with_egress_binding_writes_exact_bytes() {
     let _ = server.join();
 }
 
+/// v4.79：多出口连接复用路径的引擎级验证。
+///
+/// Windows 上整个 127.0.0.0/8 都是回环地址，用两个源地址模拟两条链路。
+/// 断言两条出口都真实贡献了字节（fastpath 的预分配首块保证弱链路参与），
+/// 且最终文件与源逐字节一致。
+#[test]
+fn multi_egress_download_uses_both_links() {
+    let data = Arc::new(payload());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (url, host, server) = spawn_fixture(Arc::clone(&data), Arc::clone(&stop));
+    let curl = http::find_curl().expect("curl.exe required");
+    let dir = temp_dir("multi-egress");
+    let expected = dir.join("fixture.bin");
+
+    let mgr = DownloadManager::new();
+    let task = mgr
+        .start(
+            DownloadRequest {
+                url,
+                filename: "fixture.bin".into(),
+                target_dir: dir.clone(),
+                total_bytes: None,
+                egress: Some(vec!["127.0.0.1".into(), "127.0.0.2".into()]),
+                referrer: None,
+                ..Default::default()
+            },
+            curl,
+        )
+        .expect("start");
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        let st = task.status();
+        if matches!(
+            st.state,
+            TaskState::Completed | TaskState::Failed | TaskState::Canceled
+        ) {
+            break st;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            panic!("multi-egress download timeout: {:?}", st);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    assert_eq!(
+        status.state,
+        TaskState::Completed,
+        "multi-egress download failed: {:?}",
+        status.error
+    );
+    let written = std::fs::read(&expected).expect("read downloaded file");
+    assert_eq!(written.as_slice(), data.as_slice(), "content mismatch");
+    let used: Vec<&(String, u64)> = status
+        .per_egress_bytes
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect();
+    assert_eq!(
+        used.len(),
+        2,
+        "两条出口都应参与下载，实际进度: {:?}",
+        status.per_egress_bytes
+    );
+
+    let _ = std::fs::remove_file(&expected);
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(&host);
+    let _ = server.join();
+}
+
 /// N-06：取消必须终止在飞的 curl 子进程。
 ///
 /// 本地服务器接受连接但永不响应，curl 会一直阻塞在读响应头；取消后

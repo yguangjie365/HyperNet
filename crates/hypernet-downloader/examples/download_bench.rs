@@ -1,10 +1,10 @@
 //! 单文件下载基准：直接驱动 DownloadManager，便于对比浏览器 / curl / 不同参数。
 //!
 //! 用法：
-//!   cargo run -p hypernet-downloader --release --example download_bench -- <url> [egress_ip] [filename]
+//!   cargo run -p hypernet-downloader --release --example download_bench -- <url> [egress_ip[,egress_ip...]] [filename]
 //!
 //! 环境变量：
-//!   HYPERNET_DL_WORKERS=8  连接复用路径 worker 数（1..=32）
+//!   HYPERNET_DL_WORKERS=8  **每个出口**的连接复用 worker 数（1..=32）
 //!   HYPERNET_DL_POOLED=0   强制走 curl 分块路径
 //!
 //! 输出：每秒瞬时速率 + 结束时峰值/平均/出口贡献。
@@ -17,8 +17,15 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let url = args
         .next()
-        .expect("用法: download_bench <url> [egress_ip] [filename]");
-    let egress = args.next().filter(|s| !s.trim().is_empty());
+        .expect("用法: download_bench <url> [egress_ip[,egress_ip...]] [filename]");
+    // 逗号分隔的多个出口源 IP，模拟多网卡聚合（如 "192.168.1.2,10.0.0.5"）。
+    let egress: Option<Vec<String>> = args.next().filter(|s| !s.trim().is_empty()).map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
     let filename = args
         .next()
         .unwrap_or_else(|| format!("bench-{}.bin", std::process::id()));
@@ -31,7 +38,7 @@ fn main() {
         url: url.clone(),
         filename: filename.clone(),
         target_dir: dir.clone(),
-        egress: egress.map(|ip| vec![ip]),
+        egress,
         ..Default::default()
     };
 

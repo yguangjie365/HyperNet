@@ -848,31 +848,25 @@ fn run_download(
     let ranged_ok = match plan {
         ChunkPlan::Ranged { chunks, .. } => {
             let validator_changed = Arc::new(AtomicBool::new(false));
-            // v4.76：单出口优先走 reqwest 连接池路径。
+            // v4.79：连接复用路径已支持多出口。
             //
             // 旧路径每块一个 curl 子进程 → 每块一次完整 DNS+TCP+TLS 握手
             //（约 1s），而 2MB 块的传输只要 0.13s，握手开销是传输的 8 倍。
-            // 新路径用同一个 reqwest Client，连接在块之间 keep-alive 复用，
-            // 只有首块付握手成本（对齐 FluxDown / MDM / aria2 的做法）。
+            // 新路径**每个出口一个 reqwest Client**（连接池按源 IP 隔离），
+            // 块间 keep-alive 复用，只有首块付握手成本；分块从共享队列竞争
+            // 领取，预分配首块保证每条链路参与（对齐 FluxDown / MDM / aria2）。
             //
             // 失败即回退：任何异常都重置进度后走既有 curl 路径，保证行为不变。
             let mut fast_result: Option<Result<crate::fastpath::FastOutcome, crate::http::HttpError>> =
                 None;
-            if crate::fastpath::supports_single_egress(egress.len())
-                && !chunks.is_empty()
-                && crate::fastpath::pooled_enabled()
-            {
-                let ip = egress
-                    .first()
-                    .map(|s| s.as_str())
-                    .filter(|s| !s.trim().is_empty());
+            if !chunks.is_empty() && crate::fastpath::pooled_enabled() {
                 fast_result = Some(crate::fastpath::run_ranged_pooled(
                     &head.final_url,
                     &chunks,
                     &part_path,
                     cancel,
                     downloaded,
-                    ip,
+                    &egress,
                     progress,
                     &resume_set,
                     if_range.as_deref(),
@@ -882,7 +876,10 @@ fn run_download(
 
             let ranged = match fast_result {
                 Some(Ok(crate::fastpath::FastOutcome::Done)) => {
-                    crate::log("分块下载完成（连接复用路径，单出口）");
+                    crate::log(format!(
+                        "分块下载完成（连接复用路径，{} 出口）",
+                        egress.len().max(1)
+                    ));
                     Ok(true)
                 }
                 Some(Ok(crate::fastpath::FastOutcome::Partial { completed, reason })) => {

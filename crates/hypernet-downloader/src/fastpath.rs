@@ -1,4 +1,4 @@
-//! 单链路「连接复用」快速路径（v4.78 强化）。
+//! 多出口「连接复用」快速路径（v4.79）。
 //!
 //! ## 为什么需要它
 //!
@@ -11,28 +11,33 @@
 //! 连接：reqwest 的 `Client` 内置连接池，同一 Client 对同一 host 的多个
 //! Range 请求会复用同一条 TCP（HTTP/1.1 keep-alive），只有首块付握手成本。
 //!
-//! ## 与 v4.76 PoC 的差异
+//! ## 多出口如何聚合
+//!
+//! 多链路要求每个出口绑定不同的源 IP（`local_address`），而连接池是
+//! Client 级的——因此**每个出口一个 Client**，各自维护独立的长连接池。
+//! 分块仍放在共享队列里由 worker 竞争领取：快链路完成得快、领取得多，
+//! 自然形成按实测吞吐的加权分配；每个出口第一个块预分配，保证每条链路
+//! 都能立即参与（弱链路不会被强链路饿死）。
+//!
+//! 每个出口有独立的并发闸门与爬升控制器：4 条连接起步，实测增益才翻倍到
+//! 8；限流/塌陷时单独回退，互不牵连。连接级连续失败 3 次判定出口死亡，
+//! 其未完成块放回共享队列交给健康链路，避免每块白等超时。
+//!
+//! ## 其它强化（沿用 v4.78）
 //!
 //! 1. **完整浏览器上下文**：Referer / Cookie / 额外请求头 / 真实 UA 全部带入
-//!    reqwest。旧实现只带 UA，遇到需要登录态或反爬校验的 CDN 会 403/挑战页。
+//!    reqwest。只带 UA 时，遇到需要登录态或反爬校验的 CDN 会 403/挑战页。
 //! 2. **逐块重试，不再一块失败就整体回退**：200（Range 被忽略）才整体回退；
 //!    403/429/503 降并发后重试，传输错误重试；已完成块保留，由引擎只补剩余块。
-//! 3. **动态并发**：从 4 条连接起步，按吞吐增益翻倍，吞吐崩塌时回滚；遇到
-//!    限流状态立即减半。对应 FluxDown 的 ramp / collapse 保护。
-//! 4. **缓冲写盘**：每 256 KiB 落盘一次，减少 Windows `WriteFile` 与进度锁开销。
-//! 5. **每块单次 `block_on` 请求 + 流式读取**，避免逐 piece `block_on` 的调度开销。
-//!
-//! ## 为什么只做单链路
-//!
-//! 多链路要求**每个出口绑定不同的源 IP**（`local_address`），而连接池是
-//! Client 级的——多出口 = 多 Client = 多套池。先证明「单出口连接复用确实
-//! 有效」，再处理多 Client 的复杂度。
+//! 3. **缓冲写盘**：每 256 KiB 落盘一次，减少 Windows `WriteFile` 与进度锁开销。
+//! 4. **每块单次 `block_on` 请求 + 流式读取**，避免逐 piece `block_on` 的调度开销。
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -49,21 +54,23 @@ const BLOCK_TIMEOUT: Duration = Duration::from_secs(300);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 建连超时，与 curl 的 `--connect-timeout 15` 对齐。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 并发上限默认值（`HYPERNET_DL_WORKERS` 可覆盖，1..=32）。
+/// **每个出口**的并发上限默认值（`HYPERNET_DL_WORKERS` 可覆盖，1..=32）。
 const MAX_WORKERS: usize = 8;
-/// 起步并发：4 条连接，与 Chrome / Edge 并行下载的连接数量级一致。
+/// 每个出口的起步并发：4 条连接，与 Chrome / Edge 并行下载的连接数量级一致。
 /// 首窗只建立基线；只有实测增益才翻倍到 8，出现塌陷再回退到 4。
 /// 不对 1→2→4 做逐级爬升——那会让 661 MB 级文件损失 3~4 MB/s 平均速度。
 const INITIAL_WORKERS: usize = 4;
 /// 并发爬升评估窗口。1 秒窗口在 30 MB/s 下已有 ~30 MB 样本，
 /// 足以判断增益，同时让 4→8 的翻倍最多等 1 秒。
 const RAMP_WINDOW: Duration = Duration::from_secs(1);
-/// 单块最多尝试次数（含首次）。
+/// 单块最多尝试次数（含首次），**跨出口共享**计数。
 const MAX_ATTEMPTS: u32 = 3;
+/// 出口连续连接级失败达到该次数即判死，未完成块转交其它链路。
+const EGRESS_DEAD_AFTER: u32 = 3;
 /// 写盘缓冲：减少小写入与进度锁次数。
 const WRITE_BUFFER: usize = 256 * 1024;
 
-/// 单链路快速路径的结果。
+/// 快速路径的结果。
 pub enum FastOutcome {
     /// 全部块完成。
     Done,
@@ -91,7 +98,7 @@ fn write_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()
     }
 }
 
-/// 实际并发上限：环境变量覆盖，默认 8，最多 32。
+/// 每个出口的并发上限：环境变量覆盖，默认 8，最多 32。
 fn worker_cap(chunks: usize) -> usize {
     let want = std::env::var("HYPERNET_DL_WORKERS")
         .ok()
@@ -195,10 +202,25 @@ enum ChunkFailure {
     Throttled(u16),
     /// 传输层或可重试的服务端错误。
     Retryable(String),
+    /// 链路级失败（建连失败/连接超时/传输中连接断开）。
+    LinkFailed(String),
     /// 不可重试（416、路径/IO 等）。
     Fatal(String),
     /// 用户取消。
     Cancelled,
+}
+
+impl ChunkFailure {
+    fn describe(&self) -> String {
+        match self {
+            Self::RangeUnsupported => "服务端返回 200（Range 被忽略）".to_string(),
+            Self::Throttled(status) => format!("HTTP {status}（限流）"),
+            Self::Retryable(reason) => reason.clone(),
+            Self::LinkFailed(reason) => format!("链路失败: {reason}"),
+            Self::Fatal(reason) => reason.clone(),
+            Self::Cancelled => "已取消".to_string(),
+        }
+    }
 }
 
 /// 状态码分类（纯函数，便于单测）。206 由调用方单独处理。
@@ -265,13 +287,46 @@ fn build_cookie_jar(ctx: &RequestContext, url: &str) -> Arc<reqwest::cookie::Jar
             continue;
         }
         let value = format!("{}={}", cookie.name, cookie.value);
-        let _ = jar.add_cookie_str(&value, &parsed);
+        jar.add_cookie_str(&value, &parsed);
     }
     jar
 }
 
+/// 为一个出口创建独立 Client：连接池按源 IP 隔离，互不串用。
+fn build_client(
+    local: Option<IpAddr>,
+    headers: &HeaderMap,
+    ua: &str,
+    jar: &Arc<reqwest::cookie::Jar>,
+    pool_cap: usize,
+) -> Result<reqwest::Client, HttpError> {
+    let mut builder = reqwest::Client::builder()
+        // 刻意只用 HTTP/1.1：HTTP/2 会把多个分块复用到同一条 TCP，
+        // 既失去"每 worker 一条真实连接"的并行度，也绕不开单连接限速。
+        .http1_only()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(60))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(pool_cap.max(8))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent(ua)
+        .default_headers(headers.clone())
+        // 下载引擎是独立直连通道，必须忽略 HTTP_PROXY / 系统代理。
+        .no_proxy()
+        // 所有出口共享同一 Cookie Jar：任一链路收到的 Set-Cookie 对其它
+        // 链路同样可见，避免会话被拆散导致部分请求 403。
+        .cookie_provider(Arc::clone(jar));
+    if let Some(ip) = local {
+        builder = builder.local_address(Some(ip));
+    }
+    builder
+        .build()
+        .map_err(|e| HttpError::Io(format!("创建 HTTP 客户端失败: {e}")))
+}
+
 /// 下载一个块。返回值 `Err((failure, written))` 携带本次已写字节，
-/// worker 会在重试前回滚 `downloaded` 与该块的进度列。
+/// worker 会在重试前回滚 `downloaded` / 出口字节 / 该块的进度列。
 ///
 /// 请求、流式读取与写盘全部放在一次 `block_on` 内完成：旧实现每个 piece
 /// 调一次 `block_on`，16 MB 块会产生上千次 runtime 调度；合并后只在块边界
@@ -284,6 +339,7 @@ fn fetch_chunk(
     chunk: &Chunk,
     file: &std::fs::File,
     downloaded: &AtomicU64,
+    slot_bytes: &AtomicU64,
     progress: &Mutex<BTreeMap<String, Vec<u64>>>,
     ip_key: &str,
     n_chunks: usize,
@@ -310,7 +366,17 @@ fn fetch_chunk(
     rt.block_on(async {
         let resp = match tokio::time::timeout(BLOCK_TIMEOUT, req.send()).await {
             Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => return Err((ChunkFailure::Retryable(e.to_string()), 0)),
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                // 连接阶段失败（连不上/建连超时/绑定源地址失败）属于链路
+                // 问题，累计到阈值后把出口判死；其余错误按普通可重试处理。
+                let failure = if e.is_connect() || e.is_timeout() {
+                    ChunkFailure::LinkFailed(msg)
+                } else {
+                    ChunkFailure::Retryable(msg)
+                };
+                return Err((failure, 0));
+            }
             Err(_) => return Err((ChunkFailure::Retryable("请求超时".into()), 0)),
         };
 
@@ -343,6 +409,7 @@ fn fetch_chunk(
                             &mut written,
                             chunk,
                             downloaded,
+                            slot_bytes,
                             progress,
                             ip_key,
                             n_chunks,
@@ -351,7 +418,10 @@ fn fetch_chunk(
                     }
                 }
                 Ok(Some(Err(e))) => {
-                    return Err((ChunkFailure::Retryable(format!("块读取失败: {e}")), written));
+                    return Err((
+                        ChunkFailure::LinkFailed(format!("块读取失败: {e}")),
+                        written,
+                    ));
                 }
                 Ok(None) => break,
                 Err(_) => {
@@ -365,6 +435,7 @@ fn fetch_chunk(
             &mut written,
             chunk,
             downloaded,
+            slot_bytes,
             progress,
             ip_key,
             n_chunks,
@@ -391,6 +462,7 @@ fn flush(
     written: &mut u64,
     chunk: &Chunk,
     downloaded: &AtomicU64,
+    slot_bytes: &AtomicU64,
     progress: &Mutex<BTreeMap<String, Vec<u64>>>,
     ip_key: &str,
     n_chunks: usize,
@@ -401,6 +473,7 @@ fn flush(
     write_at(file, buf, chunk.start + *written)?;
     *written += buf.len() as u64;
     downloaded.fetch_add(buf.len() as u64, Ordering::AcqRel);
+    slot_bytes.fetch_add(buf.len() as u64, Ordering::AcqRel);
     if let Ok(mut pg) = progress.lock() {
         let col = pg
             .entry(ip_key.to_string())
@@ -413,9 +486,78 @@ fn flush(
     Ok(())
 }
 
-/// 用 reqwest + 连接池下载全部分块（**仅限单出口**）。
+/// 一个出口的运行时状态：独立 Client、并发闸门、字节计数与死亡标记。
+struct Slot {
+    /// 进度表键 / 日志标识；空串表示默认路由直连。
+    ip_key: String,
+    client: reqwest::Client,
+    limiter: Arc<Limiter>,
+    /// 本出口已交付字节，供独立爬升控制器测量。
+    bytes: AtomicU64,
+    /// 连续链路级失败次数；成功一次即清零。
+    link_fails: AtomicU32,
+    dead: AtomicBool,
+    /// 预分配给本出口的首块，保证每条链路都能立即参与。
+    seed: Mutex<Option<usize>>,
+}
+
+impl Slot {
+    /// 日志用的出口显示名：空串键表示默认路由直连。
+    fn label(&self) -> &str {
+        if self.ip_key.is_empty() {
+            "直连"
+        } else {
+            self.ip_key.as_str()
+        }
+    }
+}
+
+/// 每个出口独立的爬升/回退状态。
+struct SlotRamp {
+    last_at: Instant,
+    last_bytes: u64,
+    window_start: Instant,
+    prev_bps: f64,
+    baseline_bps: Option<f64>,
+    prev_limit: usize,
+    frozen: bool,
+}
+
+impl SlotRamp {
+    fn new(initial: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            last_at: now,
+            last_bytes: 0,
+            window_start: now,
+            prev_bps: 0.0,
+            baseline_bps: None,
+            prev_limit: initial,
+            frozen: false,
+        }
+    }
+}
+
+/// 把尚未被取走的预分配块放回共享队列（出口判死/worker 提前退出时）。
+fn requeue_seed(slot: &Slot, queue: &Mutex<Vec<usize>>) {
+    if let Ok(mut seed) = slot.seed.lock() {
+        if let Some(idx) = seed.take() {
+            queue.lock().unwrap_or_else(|e| e.into_inner()).push(idx);
+        }
+    }
+}
+
+fn set_first_err(first_err: &Mutex<Option<String>>, reason: String) {
+    let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(reason);
+    }
+}
+
+/// 用 reqwest + 每出口独立连接池下载全部分块。
 ///
-/// `egress_ip` 为空时走默认路由（不绑定源地址）。
+/// `egress` 为空时走默认路由（不绑定源地址）；否则每个 IP 一个 Client，
+/// 分块从共享队列竞争领取，预分配首块保证每条链路参与。
 #[allow(clippy::too_many_arguments)]
 pub fn run_ranged_pooled(
     url: &str,
@@ -423,7 +565,7 @@ pub fn run_ranged_pooled(
     part_path: &Path,
     cancel: &Arc<AtomicBool>,
     downloaded: &Arc<AtomicU64>,
-    egress_ip: Option<&str>,
+    egress: &[String],
     progress: &Arc<Mutex<BTreeMap<String, Vec<u64>>>>,
     resume_set: &HashSet<usize>,
     if_range: Option<&str>,
@@ -433,288 +575,429 @@ pub fn run_ranged_pooled(
         return Ok(FastOutcome::Done);
     }
 
-    let cap = worker_cap(chunks.len());
-    let initial = initial_workers(cap, chunks.len());
+    // 过滤空白项：空列表 = 默认路由直连。
+    let egress_list: Vec<String> = egress
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let local_ips: Vec<Option<IpAddr>> = if egress_list.is_empty() {
+        vec![None]
+    } else {
+        let mut out = Vec::with_capacity(egress_list.len());
+        for raw in &egress_list {
+            match raw.parse::<IpAddr>() {
+                Ok(ip) => out.push(Some(ip)),
+                // 出口地址无法解析时整条快速路径退出，交回 curl：在没有
+                // 可靠源地址的情况下静默改用默认路由会造成归属错误。
+                Err(_) => return Err(HttpError::Io(format!("连接复用出口地址无法解析: {raw}"))),
+            }
+        }
+        out
+    };
+    let ip_keys: Vec<String> = if egress_list.is_empty() {
+        vec![String::new()]
+    } else {
+        egress_list
+    };
+    let n_slots = local_ips.len();
+
+    let to_download = chunks
+        .iter()
+        .filter(|c| !resume_set.contains(&c.index))
+        .count();
+    if to_download == 0 {
+        return Ok(FastOutcome::Done);
+    }
+
+    let per_slot_cap = worker_cap(chunks.len());
+    let per_slot_initial = initial_workers(per_slot_cap, to_download);
+    // 线程数按实际待下块数收敛：只有 1 块时不必为每个出口拉起 8 条空线程。
+    let workers_per_slot = per_slot_cap.min(to_download.max(1)).min(chunks.len());
+    let total_workers = workers_per_slot * n_slots;
     crate::log(format!(
-        "连接复用路径：块数 {}，并发上限 {cap}，起步 {initial}",
+        "连接复用路径：出口 {n_slots}（{}），块数 {}，每出口并发上限 {per_slot_cap}，起步 {per_slot_initial}",
+        if ip_keys[0].is_empty() {
+            "直连".to_string()
+        } else {
+            ip_keys.join(", ")
+        },
         chunks.len()
     ));
-    let ip_key = egress_ip.unwrap_or("").to_string();
-    let local: Option<IpAddr> = egress_ip.and_then(|s| s.trim().parse().ok());
 
     let (headers, ua) = build_headers(ctx, url);
+    // 所有 Client 共享同一 Cookie Jar，登录态/挑战 Cookie 跨链路一致。
     let jar = build_cookie_jar(ctx, url);
-    let mut builder = reqwest::Client::builder()
-        // 刻意只用 HTTP/1.1：HTTP/2 会把多个分块复用到同一条 TCP，
-        // 既失去"每 worker 一条真实连接"的并行度，也绕不开单连接限速。
-        .http1_only()
-        .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(60))
-        .connect_timeout(CONNECT_TIMEOUT)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(cap.max(8))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent(ua)
-        .default_headers(headers)
-        // 下载引擎是独立直连通道，必须忽略 HTTP_PROXY / 系统代理。
-        .no_proxy()
-        .cookie_provider(jar);
-    if let Some(ip) = local {
-        builder = builder.local_address(Some(ip));
+
+    let mut slots: Vec<Arc<Slot>> = Vec::with_capacity(n_slots);
+    for (i, local) in local_ips.iter().enumerate() {
+        let client = build_client(*local, &headers, &ua, &jar, per_slot_cap)?;
+        slots.push(Arc::new(Slot {
+            ip_key: ip_keys[i].clone(),
+            client,
+            limiter: Arc::new(Limiter::new(per_slot_initial)),
+            bytes: AtomicU64::new(0),
+            link_fails: AtomicU32::new(0),
+            dead: AtomicBool::new(false),
+            seed: Mutex::new(None),
+        }));
     }
-    let client = builder
-        .build()
-        .map_err(|e| HttpError::Io(format!("创建 HTTP 客户端失败: {e}")))?;
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads((cap / 2).clamp(2, 4))
+            .worker_threads((total_workers / 4).clamp(2, 8))
             .enable_all()
             .build()
             .map_err(|e| HttpError::Io(format!("创建下载运行时失败: {e}")))?,
     );
 
-    let queue: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(
-        chunks
-            .iter()
-            .map(|c| c.index)
-            .filter(|i| !resume_set.contains(i))
-            .collect(),
-    ));
+    // 预分配首块：每个出口至少一块，避免共享队列被单一快链路瞬间抽空，
+    // 慢链路只拿到空队列直接退出（多链路聚合失去意义）。
+    let mut seeds: Vec<Option<usize>> = vec![None; n_slots];
+    let mut rest: Vec<usize> = Vec::new();
+    let mut cursor = 0usize;
+    for chunk in chunks {
+        if resume_set.contains(&chunk.index) {
+            continue;
+        }
+        if cursor < n_slots {
+            seeds[cursor] = Some(chunk.index);
+            cursor += 1;
+        } else {
+            rest.push(chunk.index);
+        }
+    }
+    for (slot, seed) in slots.iter().zip(seeds) {
+        *slot.seed.lock().unwrap_or_else(|e| e.into_inner()) = seed;
+    }
+
+    let queue: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(rest));
     let chunks = Arc::new(chunks.to_vec());
-    let limiter = Arc::new(Limiter::new(initial));
     let finished: Arc<Vec<AtomicBool>> =
         Arc::new((0..chunks.len()).map(|_| AtomicBool::new(false)).collect());
+    // 每块跨出口共享的尝试次数：失败块放回队列换一条链路，但总次数有上限，
+    // 避免单块在「队列↔worker」之间无限循环。
+    let attempts: Arc<Vec<AtomicU32>> =
+        Arc::new((0..chunks.len()).map(|_| AtomicU32::new(0)).collect());
     let fatal = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let remaining = Arc::new(AtomicUsize::new(cap));
+    let remaining = Arc::new(AtomicUsize::new(total_workers));
     let resume = Arc::new(resume_set.clone());
     let if_range = if_range.map(str::to_string);
 
-    let mut handles = Vec::with_capacity(cap);
-    for _ in 0..cap {
-        let client = client.clone();
-        let rt = Arc::clone(&rt);
-        let queue = Arc::clone(&queue);
-        let limiter = Arc::clone(&limiter);
-        let finished = Arc::clone(&finished);
-        let fatal = Arc::clone(&fatal);
-        let stop = Arc::clone(&stop);
-        let first_err = Arc::clone(&first_err);
-        let remaining = Arc::clone(&remaining);
-        let resume = Arc::clone(&resume);
-        let chunks = Arc::clone(&chunks);
-        let cancel = Arc::clone(cancel);
-        let downloaded = Arc::clone(downloaded);
-        let progress = Arc::clone(progress);
-        let part_path = PathBuf::from(part_path);
-        let url = url.to_string();
-        let ip_key = ip_key.clone();
-        let if_range = if_range.clone();
-        let n_chunks = chunks.len();
+    let mut handles = Vec::with_capacity(total_workers);
+    for slot in &slots {
+        for _ in 0..workers_per_slot {
+            let slot = Arc::clone(slot);
+            let rt = Arc::clone(&rt);
+            let queue = Arc::clone(&queue);
+            let finished = Arc::clone(&finished);
+            let attempts = Arc::clone(&attempts);
+            let fatal = Arc::clone(&fatal);
+            let stop = Arc::clone(&stop);
+            let first_err = Arc::clone(&first_err);
+            let remaining = Arc::clone(&remaining);
+            let resume = Arc::clone(&resume);
+            let chunks = Arc::clone(&chunks);
+            let cancel = Arc::clone(cancel);
+            let downloaded = Arc::clone(downloaded);
+            let progress = Arc::clone(progress);
+            let part_path = PathBuf::from(part_path);
+            let url = url.to_string();
+            let if_range = if_range.clone();
+            let n_chunks = chunks.len();
 
-        let handle = std::thread::spawn(move || {
-            let _guard = RemainingGuard(Arc::clone(&remaining));
-            let file = match std::fs::OpenOptions::new().write(true).open(&part_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    *first_err.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(format!("打开分块写盘句柄失败: {e}"));
-                    fatal.store(true, Ordering::Release);
-                    limiter.close();
-                    return;
-                }
-            };
-
-            loop {
-                if cancel.load(Ordering::Acquire) || fatal.load(Ordering::Acquire) {
-                    break;
-                }
-                if !limiter.acquire() {
-                    break;
-                }
-                let next = {
-                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    q.pop()
+            let handle = std::thread::spawn(move || {
+                let _guard = RemainingGuard(Arc::clone(&remaining));
+                let file = match std::fs::OpenOptions::new().write(true).open(&part_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        set_first_err(&first_err, format!("打开分块写盘句柄失败: {e}"));
+                        fatal.store(true, Ordering::Release);
+                        return;
+                    }
                 };
-                let Some(idx) = next else {
-                    limiter.release();
-                    break;
-                };
-                if resume.contains(&idx) || finished[idx].load(Ordering::Acquire) {
-                    limiter.release();
-                    continue;
-                }
 
-                let chunk = &chunks[idx];
-                let mut done = false;
-                for attempt in 1..=MAX_ATTEMPTS {
-                    if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                loop {
+                    if cancel.load(Ordering::Acquire)
+                        || stop.load(Ordering::Acquire)
+                        || fatal.load(Ordering::Acquire)
+                    {
                         break;
                     }
-                    match fetch_chunk(
+                    if slot.dead.load(Ordering::Acquire) {
+                        requeue_seed(&slot, &queue);
+                        break;
+                    }
+                    if !slot.limiter.acquire() {
+                        break;
+                    }
+                    if slot.dead.load(Ordering::Acquire) {
+                        slot.limiter.release();
+                        requeue_seed(&slot, &queue);
+                        break;
+                    }
+                    // 先取本出口的预分配块，再竞争共享队列。
+                    let next = {
+                        let mut seed = slot.seed.lock().unwrap_or_else(|e| e.into_inner());
+                        match seed.take() {
+                            Some(idx) => Some(idx),
+                            None => queue.lock().unwrap_or_else(|e| e.into_inner()).pop(),
+                        }
+                    };
+                    let Some(idx) = next else {
+                        slot.limiter.release();
+                        break;
+                    };
+                    if resume.contains(&idx) || finished[idx].load(Ordering::Acquire) {
+                        slot.limiter.release();
+                        continue;
+                    }
+
+                    let chunk = &chunks[idx];
+                    let outcome = fetch_chunk(
                         &rt,
-                        &client,
+                        &slot.client,
                         &url,
                         chunk,
                         &file,
                         &downloaded,
+                        &slot.bytes,
                         &progress,
-                        &ip_key,
+                        &slot.ip_key,
                         n_chunks,
                         if_range.as_deref(),
                         &cancel,
                         &stop,
-                    ) {
+                    );
+                    slot.limiter.release();
+
+                    let failure = match outcome {
                         Ok(()) => {
+                            // 成功即证明本链路可用：连续失败计数清零。
+                            slot.link_fails.store(0, Ordering::Release);
                             finished[idx].store(true, Ordering::Release);
-                            done = true;
+                            None
+                        }
+                        Err((failure, written)) => {
+                            rollback_chunk(
+                                &downloaded,
+                                &slot.bytes,
+                                &progress,
+                                &slot.ip_key,
+                                idx,
+                                written,
+                            );
+                            Some(failure)
+                        }
+                    };
+                    let Some(failure) = failure else {
+                        if slot.dead.load(Ordering::Acquire) {
                             break;
                         }
-                        Err((ChunkFailure::Cancelled, written)) => {
-                            rollback_chunk(&downloaded, &progress, &ip_key, idx, written);
+                        continue;
+                    };
+
+                    // 全局终止类失败：立即退出，不再重试/回队。
+                    match &failure {
+                        ChunkFailure::Cancelled => {
                             cancel.store(true, Ordering::Release);
                             break;
                         }
-                        Err((ChunkFailure::RangeUnsupported, written)) => {
-                            rollback_chunk(&downloaded, &progress, &ip_key, idx, written);
+                        ChunkFailure::RangeUnsupported => {
                             stop.store(true, Ordering::Release);
-                            limiter.close();
                             break;
                         }
-                        Err((ChunkFailure::Fatal(reason), written)) => {
-                            rollback_chunk(&downloaded, &progress, &ip_key, idx, written);
-                            let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(reason);
+                        ChunkFailure::Fatal(reason) => {
+                            set_first_err(&first_err, reason.clone());
+                            break;
+                        }
+                        ChunkFailure::Throttled(status) => {
+                            // 限流只影响本出口：单独收缩，其它链路不受牵连。
+                            slot.limiter.shrink();
+                            crate::log(format!(
+                                "连接复用出口 {} 块 {idx} 被限流（HTTP {status}），并发降到 {}",
+                                slot.label(),
+                                slot.limiter.limit()
+                            ));
+                        }
+                        ChunkFailure::LinkFailed(reason) => {
+                            let fails = slot
+                                .link_fails
+                                .fetch_add(1, Ordering::AcqRel)
+                                .saturating_add(1);
+                            crate::log(format!(
+                                "连接复用出口 {} 块 {idx} 链路失败（{reason}），连续 {fails} 次",
+                                slot.label()
+                            ));
+                            if fails >= EGRESS_DEAD_AFTER {
+                                slot.dead.store(true, Ordering::Release);
+                                slot.limiter.close();
+                                crate::log(format!(
+                                    "连接复用出口 {} 连续 {fails} 次链路失败，判定不可用，未完成块转交其它链路",
+                                    slot.label()
+                                ));
                             }
+                        }
+                        ChunkFailure::Retryable(reason) => {
+                            crate::log(format!(
+                                "连接复用出口 {} 块 {idx} 失败（{reason}），重试",
+                                slot.label()
+                            ));
+                        }
+                    }
+
+                    let tries = attempts[idx].fetch_add(1, Ordering::AcqRel) + 1;
+                    if tries >= MAX_ATTEMPTS {
+                        set_first_err(
+                            &first_err,
+                            format!(
+                                "出口 {} 的块 {idx} 重试 {MAX_ATTEMPTS} 次后仍未完成（{}）",
+                                slot.label(),
+                                failure.describe()
+                            ),
+                        );
+                        if slot.dead.load(Ordering::Acquire) {
                             break;
                         }
-                        Err((ChunkFailure::Throttled(status), written)) => {
-                            rollback_chunk(&downloaded, &progress, &ip_key, idx, written);
-                            // 限流：立即收缩并发，再退避重试该块。
-                            limiter.shrink();
-                            crate::log(format!(
-                                "连接复用块 {idx} 被限流（HTTP {status}，第 {attempt} 次），并发降到 {}",
-                                limiter.limit()
-                            ));
-                            std::thread::sleep(Duration::from_millis(200 * attempt as u64));
-                        }
-                        Err((ChunkFailure::Retryable(reason), written)) => {
-                            rollback_chunk(&downloaded, &progress, &ip_key, idx, written);
-                            crate::log(format!(
-                                "连接复用块 {idx} 第 {attempt} 次失败（{reason}），重试"
-                            ));
-                            std::thread::sleep(Duration::from_millis(200 * attempt as u64));
-                        }
+                        continue;
+                    }
+                    // 失败块放回共享队列：由其它（或本）出口重新领取，
+                    // 避免一块失败就整体作废。已写字节已回滚。
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).push(idx);
+                    thread::sleep(Duration::from_millis(100 * tries as u64));
+                    if slot.dead.load(Ordering::Acquire) {
+                        break;
                     }
                 }
-                limiter.release();
-                if !done && !cancel.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-                    let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.is_none() {
-                        *slot = Some(format!("块 {idx} 重试 {MAX_ATTEMPTS} 次后仍未完成"));
-                    }
-                }
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        });
-        handles.push(handle);
+            });
+            handles.push(handle);
+        }
     }
 
-    // 并发爬升/回退控制器：首个窗口建立 4 连接基线，之后只有实测增益
-    // 才翻倍；吞吐跌破基线或出现塌陷时回退。
-    let mut last_at = Instant::now();
-    let mut last_bytes = downloaded.load(Ordering::Acquire);
-    let mut prev_bps = 0.0f64;
-    let mut baseline_bps: Option<f64> = None;
-    let mut prev_limit = initial;
-    let mut frozen = false;
-    let mut window_start = Instant::now();
+    // 每出口独立的并发爬升/回退控制器：首个窗口建立基线，之后只有实测
+    // 增益才翻倍；吞吐跌破基线或出现塌陷时回退。慢链路不会被快链路拖累。
+    let mut ramps: Vec<SlotRamp> = (0..n_slots)
+        .map(|_| SlotRamp::new(per_slot_initial))
+        .collect();
     while remaining.load(Ordering::Acquire) > 0 {
         // 100ms 粒度轮询：小文件下载完成时最多多等 100ms，而不是一个完整窗口。
         std::thread::sleep(Duration::from_millis(100));
-        if remaining.load(Ordering::Acquire) == 0 || fatal.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire)
+            || fatal.load(Ordering::Acquire)
+            || stop.load(Ordering::Acquire)
+        {
+            // 唤醒阻塞在闸门上的 worker，避免取消/终止时等满一个请求超时。
+            for slot in &slots {
+                slot.limiter.close();
+            }
             break;
         }
-        if window_start.elapsed() < RAMP_WINDOW {
-            continue;
+        if remaining.load(Ordering::Acquire) == 0 {
+            break;
         }
-        let now = Instant::now();
-        let bytes = downloaded.load(Ordering::Acquire);
-        let dt = now.duration_since(last_at).as_secs_f64().max(0.001);
-        let bps = (bytes.saturating_sub(last_bytes)) as f64 / dt;
-        last_at = now;
-        last_bytes = bytes;
-        window_start = now;
 
-        let current = limiter.limit();
-        let active = limiter.active();
-        let pending = {
-            let q = queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.len() + active
-        };
-        if pending <= current || frozen {
-            prev_bps = bps;
+        // 全局剩余工作量不超过总并发容量时，不需要再爬升。
+        let queue_len = queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let active_total: usize = slots.iter().map(|s| s.limiter.active()).sum();
+        let limit_total: usize = slots.iter().map(|s| s.limiter.limit()).sum();
+        if queue_len + active_total <= limit_total {
             continue;
         }
 
-        let baseline = *baseline_bps.get_or_insert(bps);
-        if baseline <= 0.0 {
-            // 首窗没有有效样本（建连/重定向/服务端慢），下一窗再评估。
-            prev_bps = bps;
-            continue;
-        }
-        if bps > 0.0 && bps < baseline * 0.9 && current > INITIAL_WORKERS {
-            limiter.set_limit(INITIAL_WORKERS);
-            frozen = true;
-            crate::log(format!(
-                "连接复用并发回退 {current}→{INITIAL_WORKERS}（{:.1} MB/s 低于 {INITIAL_WORKERS} 连接基线 {:.1} MB/s）",
-                bps / 1_048_576.0,
-                baseline / 1_048_576.0
-            ));
-        } else if prev_bps == 0.0 {
-            // 首窗：4 条连接只建立基线，不立即翻倍。
-            crate::log(format!(
-                "连接复用 {INITIAL_WORKERS} 连接基线 {:.1} MB/s",
-                baseline / 1_048_576.0
-            ));
-        } else if bps > prev_bps * 1.1 {
-            let next = (current * 2).min(cap);
-            if next > current {
-                prev_limit = current;
-                limiter.set_limit(next);
+        for (i, slot) in slots.iter().enumerate() {
+            if slot.dead.load(Ordering::Acquire) {
+                continue;
+            }
+            if ramps[i].window_start.elapsed() < RAMP_WINDOW {
+                continue;
+            }
+            let now = Instant::now();
+            let bytes = slot.bytes.load(Ordering::Acquire);
+            let dt = now
+                .duration_since(ramps[i].last_at)
+                .as_secs_f64()
+                .max(0.001);
+            let bps = bytes.saturating_sub(ramps[i].last_bytes) as f64 / dt;
+            ramps[i].last_at = now;
+            ramps[i].last_bytes = bytes;
+            ramps[i].window_start = now;
+
+            if ramps[i].frozen {
+                ramps[i].prev_bps = bps;
+                continue;
+            }
+            // 首窗没有有效样本（建连/重定向/服务端慢），跳过本窗口；
+            // 不能把 0 写进 baseline，否则后续窗口永远无法建立有效基线。
+            if bps <= 0.0 {
+                ramps[i].prev_bps = bps;
+                continue;
+            }
+            let baseline = match ramps[i].baseline_bps {
+                Some(v) => v,
+                None => {
+                    ramps[i].baseline_bps = Some(bps);
+                    ramps[i].prev_bps = bps;
+                    crate::log(format!(
+                        "连接复用出口 {} 建立 {per_slot_initial} 连接基线 {:.1} MB/s",
+                        slot.label(),
+                        bps / 1_048_576.0
+                    ));
+                    continue;
+                }
+            };
+
+            let current = slot.limiter.limit();
+            if bps < baseline * 0.9 && current > per_slot_initial {
+                slot.limiter.set_limit(per_slot_initial);
+                ramps[i].frozen = true;
                 crate::log(format!(
-                    "连接复用并发爬升 {current}→{next}（{:.1}→{:.1} MB/s）",
-                    prev_bps / 1_048_576.0,
+                    "连接复用出口 {} 并发回退 {current}→{per_slot_initial}（{:.1} MB/s 低于基线 {:.1} MB/s）",
+                    slot.label(),
+                    bps / 1_048_576.0,
+                    baseline / 1_048_576.0
+                ));
+            } else if bps > ramps[i].prev_bps * 1.1 && current < per_slot_cap {
+                let next = (current * 2).min(per_slot_cap);
+                if next > current {
+                    ramps[i].prev_limit = current;
+                    slot.limiter.set_limit(next);
+                    crate::log(format!(
+                        "连接复用出口 {} 并发爬升 {current}→{next}（{:.1}→{:.1} MB/s）",
+                        slot.label(),
+                        ramps[i].prev_bps / 1_048_576.0,
+                        bps / 1_048_576.0
+                    ));
+                } else {
+                    ramps[i].frozen = true;
+                }
+            } else if bps < ramps[i].prev_bps * 0.5 && current > ramps[i].prev_limit {
+                slot.limiter.set_limit(ramps[i].prev_limit);
+                ramps[i].frozen = true;
+                crate::log(format!(
+                    "连接复用出口 {} 并发回退 {current}→{}（吞吐 {:.1}→{:.1} MB/s，判定塌陷）",
+                    slot.label(),
+                    ramps[i].prev_limit,
+                    ramps[i].prev_bps / 1_048_576.0,
                     bps / 1_048_576.0
                 ));
             } else {
-                frozen = true;
+                ramps[i].frozen = true;
+                crate::log(format!(
+                    "连接复用出口 {} 并发冻结在 {current}（增益不足，{:.1}→{:.1} MB/s）",
+                    slot.label(),
+                    ramps[i].prev_bps / 1_048_576.0,
+                    bps / 1_048_576.0
+                ));
             }
-        } else if bps < prev_bps * 0.5 && current > prev_limit {
-            limiter.set_limit(prev_limit);
-            frozen = true;
-            crate::log(format!(
-                "连接复用并发回退 {current}→{prev_limit}（吞吐 {:.1}→{:.1} MB/s，判定塌陷）",
-                prev_bps / 1_048_576.0,
-                bps / 1_048_576.0
-            ));
-        } else {
-            frozen = true;
-            crate::log(format!(
-                "连接复用并发冻结在 {current}（增益不足，{:.1}→{:.1} MB/s）",
-                prev_bps / 1_048_576.0,
-                bps / 1_048_576.0
-            ));
+            ramps[i].prev_bps = bps;
         }
-        prev_bps = bps;
     }
 
-    limiter.close();
+    for slot in &slots {
+        slot.limiter.close();
+    }
     for handle in handles {
         let _ = handle.join();
     }
@@ -752,6 +1035,7 @@ pub fn run_ranged_pooled(
 
 fn rollback_chunk(
     downloaded: &AtomicU64,
+    slot_bytes: &AtomicU64,
     progress: &Mutex<BTreeMap<String, Vec<u64>>>,
     ip_key: &str,
     idx: usize,
@@ -761,6 +1045,7 @@ fn rollback_chunk(
         return;
     }
     downloaded.fetch_sub(written, Ordering::AcqRel);
+    slot_bytes.fetch_sub(written, Ordering::AcqRel);
     if let Ok(mut pg) = progress.lock() {
         if let Some(col) = pg.get_mut(ip_key) {
             if idx < col.len() {
@@ -768,11 +1053,6 @@ fn rollback_chunk(
             }
         }
     }
-}
-
-/// 供调试：确认本路径会启用（当前仅单出口）。
-pub fn supports_single_egress(egress_len: usize) -> bool {
-    egress_len <= 1
 }
 
 /// 是否启用池化快速路径。
@@ -789,6 +1069,12 @@ pub fn pooled_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type PooledRunResult = (
+        FastOutcome,
+        Arc<AtomicU64>,
+        Arc<Mutex<BTreeMap<String, Vec<u64>>>>,
+    );
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
@@ -875,28 +1161,39 @@ mod tests {
         None
     }
 
+    fn run_pooled_with_egress(
+        port: u16,
+        chunks: &[Chunk],
+        part: &Path,
+        resume: &HashSet<usize>,
+        egress: &[String],
+    ) -> PooledRunResult {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(Mutex::new(BTreeMap::<String, Vec<u64>>::new()));
+        let out = run_ranged_pooled(
+            &format!("http://127.0.0.1:{port}/f.bin"),
+            chunks,
+            part,
+            &cancel,
+            &downloaded,
+            egress,
+            &progress,
+            resume,
+            None,
+            &RequestContext::default(),
+        )
+        .expect("download should succeed");
+        (out, downloaded, progress)
+    }
+
     fn run_pooled(
         port: u16,
         chunks: &[Chunk],
         part: &Path,
         resume: &HashSet<usize>,
     ) -> FastOutcome {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let downloaded = Arc::new(AtomicU64::new(0));
-        let progress = Arc::new(Mutex::new(BTreeMap::<String, Vec<u64>>::new()));
-        run_ranged_pooled(
-            &format!("http://127.0.0.1:{port}/f.bin"),
-            chunks,
-            part,
-            &cancel,
-            &downloaded,
-            None,
-            &progress,
-            resume,
-            None,
-            &RequestContext::default(),
-        )
-        .expect("download should succeed")
+        run_pooled_with_egress(port, chunks, part, resume, &[]).0
     }
 
     /// 核心验证：**块数多于 worker 数时，TCP 连接被复用而非每块重建**，
@@ -937,6 +1234,62 @@ mod tests {
             "连接必须被复用：16 块却 accept 了 {n_accept} 次（旧 curl 路径为 16 次）"
         );
         println!("accept={n_accept}（块数 {N}）——连接复用生效");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v4.79：多出口时每个出口一个独立 Client，分块按竞争队列分配，
+    /// 每条链路都有贡献，且各 Client 内部仍复用连接。
+    #[test]
+    fn pooled_multi_egress_distributes_and_reuses() {
+        const CHUNK: usize = 256 * 1024;
+        const N: usize = 16;
+        let data: Vec<u8> = (0..CHUNK * N).map(|i| (i % 241) as u8).collect();
+        let data = Arc::new(data);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let port = spawn_range_server(Arc::clone(&data), Arc::clone(&accepts), 0);
+        let chunks: Vec<Chunk> = (0..N)
+            .map(|i| Chunk {
+                index: i,
+                start: (i * CHUNK) as u64,
+                end: ((i + 1) * CHUNK - 1) as u64,
+            })
+            .collect();
+
+        let dir = std::env::temp_dir().join(format!("hn-fastpath-multi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let part = dir.join("t.part");
+        let f = std::fs::File::create(&part).expect("create");
+        f.set_len((CHUNK * N) as u64).expect("set_len");
+        drop(f);
+
+        // Windows 上整个 127.0.0.0/8 都是回环地址，可用两个源地址模拟
+        // 两条真实链路（同一服务器、不同源 IP = 不同出口绑定）。
+        let egress = vec!["127.0.0.1".to_string(), "127.0.0.2".to_string()];
+        let (out, downloaded, progress) =
+            run_pooled_with_egress(port, &chunks, &part, &HashSet::new(), &egress);
+        assert!(matches!(out, FastOutcome::Done), "多出口应完成全部块");
+        assert_eq!(downloaded.load(Ordering::Acquire), data.len() as u64);
+
+        let got = std::fs::read(&part).expect("read");
+        assert!(got == *data, "多出口并发写盘后内容必须与源一致");
+
+        let pg = progress.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(pg.len(), 2, "两个出口都应写入进度: {pg:?}");
+        for (ip, column) in pg.iter() {
+            assert!(
+                column.iter().sum::<u64>() > 0,
+                "出口 {ip} 应至少完成一个分块"
+            );
+        }
+        let total: u64 = pg.values().flat_map(|c| c.iter().copied()).sum();
+        assert_eq!(total, data.len() as u64, "每出口进度之和必须等于文件大小");
+
+        let n_accept = accepts.load(Ordering::SeqCst);
+        assert!(
+            n_accept < N,
+            "两个 Client 各自复用连接：16 块应少于 16 次 accept，实际 {n_accept}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1036,5 +1389,26 @@ mod tests {
         assert_eq!(limiter.limit(), 1);
         limiter.set_limit(8);
         assert_eq!(limiter.limit(), 8);
+    }
+
+    /// 预分配块必须保证每条出口都有活可干；判死出口的种子块要回队，
+    /// 不能随线程退出而丢失。
+    #[test]
+    fn seed_chunks_are_requeued_when_slot_dies() {
+        let slot = Slot {
+            ip_key: "127.0.0.9".to_string(),
+            // Client 构建需要有效 TLS 后端；这里只测队列逻辑，构造一个
+            // 不发起请求的默认 Client 即可。
+            client: reqwest::Client::new(),
+            limiter: Arc::new(Limiter::new(1)),
+            bytes: AtomicU64::new(0),
+            link_fails: AtomicU32::new(0),
+            dead: AtomicBool::new(true),
+            seed: Mutex::new(Some(7)),
+        };
+        let queue = Mutex::new(Vec::new());
+        requeue_seed(&slot, &queue);
+        assert_eq!(*queue.lock().unwrap(), vec![7]);
+        assert!(slot.seed.lock().unwrap().is_none());
     }
 }
