@@ -667,6 +667,18 @@ pub async fn download_clear_completed() -> Result<usize, String> {
     }
 }
 
+/// 清除单条终态接管任务（v4.81）。活跃任务由 Core 拒绝，UI 侧应先取消。
+#[tauri::command]
+pub async fn download_clear(task_id: String) -> Result<(), String> {
+    let result = run_with_timeout(FAST_TIMEOUT, move || {
+        rpc_call(
+            proto::methods::DOWNLOAD_CLEAR,
+            serde_json::json!({ "taskId": task_id }),
+        )
+    });
+    result.map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// 在系统文件管理器中打开目录（用于「完成后打开文件夹」/「保存位置」）。
 ///
 /// T-19：仅接受**已存在且可证实为本应用任务落盘目录或用户下载目录**的路径。

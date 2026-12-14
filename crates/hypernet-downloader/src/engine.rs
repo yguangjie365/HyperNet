@@ -679,6 +679,40 @@ impl DownloadManager {
         }
         removed_ids.len()
     }
+
+    /// 清除**单条**终态任务（v4.81：任务列表支持「指定清除已完成」）。
+    ///
+    /// 只允许终态：活跃任务必须走 `cancel`，否则会留下一个没有句柄、
+    /// 仍在后台写盘的孤儿任务。返回是否真的删掉。
+    pub fn clear_one(&self, id: &str) -> bool {
+        let terminal = |s: &TaskState| {
+            matches!(s, TaskState::Completed | TaskState::Failed | TaskState::Canceled)
+        };
+        let removable = {
+            let tasks = self.tasks.lock().expect("tasks lock");
+            tasks
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| terminal(&t.status().state))
+                .unwrap_or(false)
+        };
+        if !removable {
+            return false;
+        }
+        {
+            let mut tasks = self.tasks.lock().expect("tasks lock");
+            tasks.retain(|t| t.id != id);
+        }
+        {
+            let mut by_request = self.by_request.lock().expect("by_request lock");
+            by_request.retain(|_, t| t.id != id);
+        }
+        {
+            let mut by_target = self.by_target.lock().expect("by_target lock");
+            by_target.retain(|_, t| t.id != id);
+        }
+        true
+    }
 }
 
 /// 执行真实下载：Range 探测 → 分块计划 → 并发下载 → 校验 → 原子发布。

@@ -368,6 +368,7 @@ fn dispatch(
         req.method.as_str(),
         TUNNEL_START | TUNNEL_STOP | PROXY_START | PROXY_STOP | ENGINE_SHUTDOWN
         | DOWNLOAD_START | DOWNLOAD_CANCEL | DOWNLOAD_PROBE | DOWNLOAD_CLEAR_COMPLETED
+        | DOWNLOAD_CLEAR
     ) {
         if !trusted {
             logging::warn(format!(
@@ -1380,6 +1381,34 @@ fn dispatch(
             )
         }
 
+        // v4.81：任务列表的「指定清除」。只接受终态任务，活跃任务返回错误，
+        // 避免 UI 误删正在写盘的任务（那会留下无句柄的孤儿下载）。
+        proto::methods::DOWNLOAD_CLEAR => {
+            let task_id = req
+                .params
+                .get("taskId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if task_id.is_empty() {
+                return proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::INVALID_PARAMS,
+                    "download.clear 缺少 taskId",
+                );
+            }
+            if state.downloads.clear_one(&task_id) {
+                logging::info(format!("已清除接管任务 {task_id}"));
+                proto::Response::ok(req.id.clone(), serde_json::json!({ "removed": 1 }))
+            } else {
+                proto::Response::err(
+                    req.id.clone(),
+                    proto::errors::TASK_NOT_FOUND,
+                    "任务不存在或仍在进行中（进行中的任务请先取消）",
+                )
+            }
+        }
+
         other => proto::Response::err(
             req.id.clone(),
             proto::errors::UNKNOWN_METHOD,
@@ -1662,6 +1691,53 @@ mod tests {
         let mut auth_ok3 = true;
         let resp3 = dispatch(&req, &state, &mut authed3, &mut auth_ok3, &mut sid, &mut challenge, 1, true, None);
         assert!(resp3.error.is_none(), "受信且已认证应允许清除");
+    }
+
+    #[test]
+    fn download_clear_single_requires_trust_and_rejects_active_or_missing() {
+        // v4.81：单条清除同样是变更操作，必须受信 + 两阶段认证。
+        // 授权通过后，空任务表应返回 TASK_NOT_FOUND（而不是 UNAUTHORIZED），
+        // 证明确实走到了 handler 而不是被门禁挡住。
+        let state = std::sync::Arc::new(CoreState::new("console"));
+        let req = proto::Request {
+            id: "c2".into(),
+            method: proto::methods::DOWNLOAD_CLEAR.into(),
+            params: serde_json::json!({ "taskId": "dl-missing" }),
+        };
+        let mut authed = true;
+        let mut auth_ok = true;
+        let mut sid = "s".to_string();
+        let mut challenge = "c".to_string();
+        let resp = dispatch(&req, &state, &mut authed, &mut auth_ok, &mut sid, &mut challenge, 1, false, None);
+        assert_eq!(
+            resp.error.map(|e| e.code),
+            Some(proto::errors::UNAUTHORIZED.to_string()),
+            "未受信客户端不得清除任务"
+        );
+
+        let mut authed2 = true;
+        let mut auth_ok2 = true;
+        let resp2 = dispatch(&req, &state, &mut authed2, &mut auth_ok2, &mut sid, &mut challenge, 1, true, None);
+        assert_eq!(
+            resp2.error.map(|e| e.code),
+            Some(proto::errors::TASK_NOT_FOUND.to_string()),
+            "受信且已认证后应进入 handler：不存在的任务返回 TASK_NOT_FOUND"
+        );
+
+        // 缺 taskId 属于参数错误，不能静默变成「全清」。
+        let mut authed3 = true;
+        let mut auth_ok3 = true;
+        let bad = proto::Request {
+            id: "c3".into(),
+            method: proto::methods::DOWNLOAD_CLEAR.into(),
+            params: serde_json::json!({}),
+        };
+        let resp3 = dispatch(&bad, &state, &mut authed3, &mut auth_ok3, &mut sid, &mut challenge, 1, true, None);
+        assert_eq!(
+            resp3.error.map(|e| e.code),
+            Some(proto::errors::INVALID_PARAMS.to_string()),
+            "缺 taskId 必须报参数错误"
+        );
     }
 
     #[test]

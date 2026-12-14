@@ -10,6 +10,7 @@
  */
 import './dom-shim'
 import { createDownloads } from '../crates/hypernet-app/ui/src/views/downloads'
+import { app } from '../crates/hypernet-app/ui/src/lib/app'
 import type { Snapshot, DownloadTask } from '../crates/hypernet-app/ui/src/lib/types'
 
 const El = (globalThis as any).El
@@ -62,16 +63,22 @@ function assertSnapshotShape(s: Snapshot): void {
 console.log('\n[下载页] 任务 → 空状态 → 新任务')
 const view = createDownloads()
 assertSnapshotShape(snapshot([]))
+// v4.81：下载页改为「列表 → 详情」，需先聚焦才显示详情（列表本身已由
+// verify-ui-task-strip 覆盖），这里继续验证详情区与空态的互切。
+app.setFocusTask('dl-old')
 view.update(snapshot([dl('dl-old', 1000 * 1024 * 1024, 'active')]))
 ok('阶段1 文件头显示任务名', view.el.querySelector('.file-head')!.visibleText.includes('dl-old.exe'))
 
+app.setFocusTask('dl-old')
 view.update(snapshot([dl('dl-old', 1024 * 1024 * 1024, 'complete')]))
 // v4.27：完成后不再隐藏，而是保留任务卡供回看聚合统计
 ok('阶段2 任务完成后仍显示统计卡', view.el.querySelector('.file-head')!.style.display !== 'none' && view.el.visibleText.includes('已完成'))
 // 真正无任务时才隐藏
+app.setFocusTask(null)
 view.update(snapshot([]))
 ok('阶段2b 无任何下载任务时显示空状态', view.el.querySelector('.file-head')!.style.display === 'none' && view.el.visibleText.includes('当前没有进行中的下载接管任务'))
 
+app.setFocusTask('dl-new')
 view.update(snapshot([dl('dl-new', 300 * 1024 * 1024, 'active')]))
 const head = view.el.querySelector('.file-head')!
 ok('阶段3 新任务文件头重新显示', head.style.display !== 'none' && head.visibleText.includes('dl-new.exe'))

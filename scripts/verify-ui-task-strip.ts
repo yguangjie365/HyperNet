@@ -44,6 +44,13 @@ const dl = (id: string, status: DownloadTask['status']): DownloadTask => ({
   streams: [],
 })
 
+// app.source 需要初始化才能测试「删除」按钮；shim 下 initTheme 等若报错则忽略。
+try {
+  app.init([], true, false)
+} catch {
+  /* shim 无完整 DOM，初始化副作用失败不影响断言 */
+}
+
 const link = (id: Link['id'], name: string): Link => ({
   id,
   name,
@@ -112,31 +119,46 @@ ok(
   tasksWrap.visibleText,
 )
 
-console.log('\n[B2] 下载接管页任务条')
+console.log('\n[B2] 下载接管：列表 → 详情，批量/单条清除')
 const downloads = createDownloads()
+const listWrap = () => downloads.el.querySelector('.task-cards') as any
+const head = () => downloads.el.querySelector('.file-head') as any
+
+// 无聚焦 → 列表模式
 downloads.update(snapshot([dl('dl-done', 'complete'), dl('dl-active', 'active')], links2))
-const strip = downloads.el.querySelector('.task-strip') as any
-ok('多任务时任务条可见', strip.style.display !== 'none')
-ok('任务条含两条任务 + 清除按钮', strip.children.length === 3, `children=${strip.children.length}`)
-ok('任务条保留「清除已完成」（原在总览）', strip.visibleText.includes('清除已完成'))
-ok(
-  '任务条标注终态',
-  strip.visibleText.includes('已完成') && strip.visibleText.includes('进行中'),
-  strip.visibleText,
-)
-// 点击已完成任务的卡片：应把聚焦切到该任务（详情跟随）。
-const doneChip = strip.children.find((c: any) => c.visibleText.includes('dl-done.exe'))
-doneChip?.dispatch('click')
-ok('点击已完成任务卡片切换聚焦', app.focusedTaskId === 'dl-done', String(app.focusedTaskId))
+ok('默认进入任务列表而非详情', head().style.display === 'none')
+ok('列表含两条任务卡片', listWrap().children.length === 2, `children=${listWrap().children.length}`)
+ok('列表统计含进行中/已完成', downloads.el.visibleText.includes('进行中 1') && downloads.el.visibleText.includes('已完成 1'))
+ok('列表提供「清除已完成」', downloads.el.visibleText.includes('清除已完成'))
+const doneCard = listWrap().children.find((c: any) => c.visibleText.includes('dl-done.exe'))
+ok('已完成任务出现在列表', !!doneCard)
+ok('终态卡有单条删除按钮', doneCard?.visibleText.includes('删除') === true)
+
+// 点击终态卡的删除按钮：不应进入详情（stopPropagation）
+doneCard?.children.find((c: any) => c.className?.includes('card-del'))?.dispatch('click')
+ok('删除按钮不触发进入详情', app.focusedTaskId === null, String(app.focusedTaskId))
+
+// 点击卡片本体 → 详情
+doneCard?.dispatch('click')
+ok('点击卡片进入详情', app.focusedTaskId === 'dl-done', String(app.focusedTaskId))
 downloads.update(snapshot([dl('dl-done', 'complete'), dl('dl-active', 'active')], links2))
+ok('详情显示被点任务', head().style.display !== 'none' && head().visibleText.includes('dl-done.exe'))
 ok(
-  '详情跟随切换后的任务',
-  downloads.el.querySelector('.file-head')!.visibleText.includes('dl-done.exe'),
+  '详情态隐藏任务列表',
+  (downloads.el.querySelector('.task-list-view') as any).style.display === 'none',
 )
 
-app.setFocusTask(null)
-downloads.update(snapshot([dl('dl-only', 'active')], links2))
-ok('单任务时任务条隐藏', (downloads.el.querySelector('.task-strip') as any).style.display === 'none')
+// 返回列表
+head().children.find((c: any) => c.visibleText?.includes('列表'))?.dispatch('click')
+ok('返回按钮释放聚焦', app.focusedTaskId === null, String(app.focusedTaskId))
+
+// 无终态任务时不出「清除已完成」
+downloads.update(snapshot([dl('dl-active', 'active')], links2))
+ok('无终态任务时隐藏批量清除', !downloads.el.visibleText.includes('清除已完成'))
+
+// 空任务表：列表用空态占位
+downloads.update(snapshot([], links2))
+ok('空列表显示空态', listWrap().visibleText.includes('当前没有进行中的下载接管任务') || downloads.el.visibleText.includes('当前没有进行中的下载接管任务'))
 
 console.log('\n[B3] 单网卡卡片不被拉满整行')
 const linksView = createLinks()
@@ -147,9 +169,10 @@ ok(
 )
 linksView.update(snapshot([], links1))
 ok(
-  '单网卡标记 single 以限制宽度',
+  '单网卡标记 single 以撑满整行',
   linksView.el.querySelector('.link-cards')!.className.includes('single'),
 )
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
-if (fail > 0) process.exit(1)
+// app.init 会注册 interval/RAF，进程不会自然退出；断言结束即强制退出。
+process.exit(fail > 0 ? 1 : 0)

@@ -117,12 +117,40 @@ export function createDownloads(): View {
   let current: DownloadTask | null = null
 
   /**
-   * 任务条：总览只列进行中的任务，已完成/失败的历史任务改由这里切换回看。
-   * 旧实现下载页只能看到「聚焦项 / 进行中 / 最近一条」，多任务完成后无法
-   * 再选回第二条去核对每链路贡献（用户批注：点任务卡片显示详情）。
+   * v4.81：下载接管改为「任务列表 → 详情」两级。
+   *
+   * 打开页面先给任务卡片列表（进行中 + 已完成），点卡片才进详情；列表页可
+   * 批量清除已完成，也可对单条终态任务指定清除。这样历史任务不再只能看
+   * 「最近一条」，也不会一进页面就把详情顶在最上面。
    */
-  const taskStrip = h('div', { class: 'task-strip', role: 'group' })
-  taskStrip.style.display = 'none'
+  const listMeta = h('div', { class: 'meta' })
+  const clearAllBtn = h(
+    'button',
+    {
+      class: 'btn sm sec',
+      title: '清除所有已完成/失败/取消的接管任务（不删除已下载的文件）',
+      onclick: () => app.source.clearCompletedDownloads(),
+    },
+    '清除已完成',
+  )
+  clearAllBtn.style.display = 'none'
+  const taskCards = h('div', { class: 'task-cards' })
+  const listView = h(
+    'div',
+    { class: 'view-scroll task-list-view' },
+    h(
+      'div',
+      { class: 'sec-head task-list-head' },
+      h('div', { class: 'ttl' }, h('div', { class: 'lbl-cn' }, '接管任务'), listMeta),
+      clearAllBtn,
+    ),
+    taskCards,
+  )
+  const backBtn = h(
+    'button',
+    { class: 'btn sm sec', title: '返回任务列表', onclick: () => app.setFocusTask(null) },
+    '← 列表',
+  )
 
   const body = h(
     'div',
@@ -187,10 +215,10 @@ export function createDownloads(): View {
   const el = h(
     'section',
     { class: 'view', id: 'p2' },
-    h('div', { class: 'file-head' }, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed, rateExtra)),
     truncatedNotice,
     egressNotice,
-    taskStrip,
+    listView,
+    h('div', { class: 'file-head' }, backBtn, ext, h('div', null, name, meta), h('div', { class: 'rt' }, h('div', { class: 'lbl-cn', style: { marginBottom: '5px' } }, '当前速率'), bigSpeed, rateExtra)),
     scroll,
     footbar,
   )
@@ -209,48 +237,74 @@ export function createDownloads(): View {
     return `所选链路（${names}）全部处于冷却/故障状态，Core 已拒绝接管，下载已交回浏览器原生通道（文件不会丢失）。请在「设置 → 流量入口」恢复链路或勾选其他可用网卡后重试。`
   }
 
-  /** 任务条渲染：仅在存在 ≥2 条任务时出现，避免单任务时多出一行噪声。 */
-  function renderTaskStrip(list: DownloadTask[], activeId: string | null): void {
-    if (list.length < 2) {
-      taskStrip.style.display = 'none'
-      taskStrip.replaceChildren()
+  /** 任务卡片：整卡可点进入详情；终态卡右侧提供单条「删除」。 */
+  function taskCard(t: DownloadTask, active: boolean): HTMLElement {
+    const terminal = TERMINAL_STATUS.has(t.status)
+    const pctVal = progressPct(t.doneBytes, t.totalBytes, t.status === 'complete')
+    const open = (): void => app.setFocusTask(t.id)
+    const card = h(
+      'div',
+      {
+        class: `task-card${active ? ' on' : ''}`,
+        role: 'button',
+        tabindex: '0',
+        title: `${t.name} · 点击查看详情`,
+        onclick: open,
+        onkeydown: (e: KeyboardEvent) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            open()
+          }
+        },
+      },
+      h('div', { class: 'ex' }, t.ext),
+      h(
+        'div',
+        { class: 'mid' },
+        h('div', { class: 'nm' }, t.name),
+        h(
+          'div',
+          { class: 'meta' },
+          `${fmtBytes(t.doneBytes)} / ${fmtBytes(t.totalBytes)} · ${STATUS_LABEL[t.status] ?? t.status}`,
+        ),
+        h('div', { class: 'bar' }, h('i', { style: { width: `${pctVal}%` } })),
+      ),
+      h(
+        'div',
+        { class: 'rt' },
+        h('div', { class: 'pct' }, `${pctVal}%`),
+        h('div', { class: 'sp' }, terminal ? '' : fmtSpeed(t.speed)),
+      ),
+      // 只有终态才允许删除：活跃任务必须先在详情页取消，
+      // 否则 Core 仍在写盘而列表已经失去这条任务的句柄。
+      terminal
+        ? h(
+            'button',
+            {
+              class: 'btn sm dgr card-del',
+              title: '从列表清除这条任务（不删除已下载的文件）',
+              onclick: (e: MouseEvent) => {
+                e.stopPropagation()
+                app.source.clearDownload(t.id)
+              },
+            },
+            '删除',
+          )
+        : null,
+    )
+    return card
+  }
+
+  /** 列表视图：任务表为空时用空态占位（与详情页空态同款视觉）。 */
+  function renderList(list: DownloadTask[], activeId: string | null): void {
+    const done = list.filter((t) => TERMINAL_STATUS.has(t.status)).length
+    listMeta.textContent = `${list.length} 项 · 进行中 ${list.length - done} · 已完成 ${done}`
+    clearAllBtn.style.display = done > 0 ? '' : 'none'
+    if (list.length === 0) {
+      taskCards.replaceChildren(emptyState())
       return
     }
-    taskStrip.style.display = ''
-    // 只列最近 8 条：Core 已按帧预算裁剪任务表，这里再做一次视觉上限，
-    // 避免任务很多时任务条把详情区挤下去。
-    const chips = list.slice(0, 8).map((t) => {
-      const label = STATUS_LABEL[t.status] ?? t.status
-      const on = t.id === activeId
-      return h(
-        'button',
-        {
-          class: `task-chip${on ? ' on' : ''}`,
-          'aria-pressed': on ? 'true' : 'false',
-          title: `${t.name} · ${label}`,
-          onclick: () => app.setFocusTask(t.id),
-        },
-        h('span', { class: 'n' }, t.name),
-        h('span', { class: 's' }, label),
-      )
-    })
-    // 「清除已完成」原在总览头部，总览不再展示终态任务后迁到这里，
-    // 否则该能力将无处可达（只清历史记录，不影响进行中的任务）。
-    const hasTerminal = list.some((t) => TERMINAL_STATUS.has(t.status))
-    if (hasTerminal) {
-      chips.push(
-        h(
-          'button',
-          {
-            class: 'task-chip act',
-            title: '清除所有已完成/失败/取消的接管任务（不影响进行中的任务）',
-            onclick: () => app.source.clearCompletedDownloads(),
-          },
-          '清除已完成',
-        ),
-      )
-    }
-    taskStrip.replaceChildren(...chips)
+    taskCards.replaceChildren(...list.map((t) => taskCard(t, t.id === activeId)))
   }
 
   function update(s: Snapshot): void {
@@ -271,26 +325,25 @@ export function createDownloads(): View {
     // 第二次更新后回退到 downloads[0]，表现为「点第二个却显示第一个」。
     const focusId = app.focusedTaskId
     const focused = focusId ? downloads.find((t) => t.id === focusId) : undefined
-    // 选中任务已被清理：释放选中，避免一直落在默认项上却看不出原因。
+    // 选中任务已被清理：释放选中，避免详情页停在一个已不存在的任务上。
     if (focusId && !focused) app.setFocusTask(null)
-    const dl = focused ?? downloads.find((t) => t.status === 'active' || t.status === 'paused') ?? downloads[0]
-
-    if (!dl) {
+    // v4.81：列表恒常渲染（返回时无需重建），详情只在有聚焦项时显示。
+    renderList(downloads, focused?.id ?? null)
+    const inDetail = !!focused
+    listView.style.display = inDetail ? 'none' : ''
+    const fileHead = el.querySelector<HTMLElement>('.file-head')!
+    fileHead.style.display = inDetail ? '' : 'none'
+    scroll.style.display = inDetail ? '' : 'none'
+    footbar.style.display = inDetail ? '' : 'none'
+    if (!inDetail) {
       current = null
-      renderTaskStrip(downloads, null)
-      body.style.display = 'none'
-      emptyEl.style.display = ''
-      el.querySelector<HTMLElement>('.file-head')!.style.display = 'none'
-      footbar.style.display = 'none'
+      emptyEl.style.display = 'none'
       return
     }
-
+    const dl = focused
     current = dl
-    renderTaskStrip(downloads, dl.id)
     body.style.display = ''
     emptyEl.style.display = 'none'
-    el.querySelector<HTMLElement>('.file-head')!.style.display = ''
-    footbar.style.display = ''
 
     const isDone = dl.status === 'complete'
     // N-20：失败是终态，不应继续显示速率/剩余时间，也不应提供暂停/取消。

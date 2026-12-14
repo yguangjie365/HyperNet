@@ -111,6 +111,8 @@ pub mod methods {
     pub const DOWNLOAD_LIST: &str = "download.list";
     /// 清除所有终态任务（完成/失败/取消），供 UI 手动清理任务列表。
     pub const DOWNLOAD_CLEAR_COMPLETED: &str = "download.clear_completed";
+    /// 清除单条终态任务（`{ taskId }`）。活跃任务会被拒绝，需先 cancel。
+    pub const DOWNLOAD_CLEAR: &str = "download.clear";
     /// 进程级连接与速率统计（应用加速页数据源，只读）。
     pub const APP_STATS: &str = "app.stats";
     /// 一键诊断包：汇总网卡/隧道/代理/调度快照（P3 §8.1，只读）。

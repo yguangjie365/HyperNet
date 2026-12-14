@@ -57,6 +57,7 @@ pub fn run() {
             core_bridge::engine_config,
             core_bridge::download_cancel,
             core_bridge::download_clear_completed,
+            core_bridge::download_clear,
             core_bridge::reveal_path,
             core_bridge::bridge_status
         ])
