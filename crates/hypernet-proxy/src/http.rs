@@ -271,10 +271,11 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
     out.extend_from_slice(
         format!("{} {} {}\r\n", req.method, req.origin, req.version).as_bytes(),
     );
+    let hop = hop_by_hop_names(&headers);
     let mut has_host = false;
     for h in &headers {
         let name = h.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-        if name == "connection" || name == "proxy-connection" || name == "proxy-authorization" {
+        if hop.iter().any(|n| n == &name) {
             continue;
         }
         if name == "host" {
@@ -312,6 +313,39 @@ fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()>
         adapter.ipv4
     ));
     Ok(())
+}
+
+/// v4.82（R4-05）：逐跳头完整清单。除固定集合外，还要剔除 `Connection`
+/// 字段里逐项列出的头（RFC 7230 §6.1）。旧实现只删三四个，`Keep-Alive`/
+/// `TE`/`Trailer`/`Upgrade` 会原样转发给上游，与强制 `Connection: close`
+/// 语义冲突。
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "proxy-connection",
+    "proxy-authorization",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// 计算应剔除的头名集合（固定清单 + `Connection` 中列出的自定义头）。
+fn hop_by_hop_names(headers: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = HOP_BY_HOP.iter().map(|s| s.to_string()).collect();
+    for h in headers {
+        let Some((n, v)) = h.split_once(':') else {
+            continue;
+        };
+        if n.trim().eq_ignore_ascii_case("connection") {
+            for t in v.split(',') {
+                let t = t.trim().to_ascii_lowercase();
+                if !t.is_empty() && !names.contains(&t) {
+                    names.push(t);
+                }
+            }
+        }
+    }
+    names
 }
 
 #[cfg(test)]
@@ -367,5 +401,34 @@ mod tests {
         assert!(read_capped_line(&mut c, MAX_REQUEST_LINE_BYTES)
             .unwrap()
             .is_none());
+    }
+    #[test]
+    fn hop_by_hop_strips_fixed_set_and_connection_tokens() {
+        let headers: Vec<String> = vec![
+            "Host: example.com".into(),
+            "Connection: keep-alive, X-Custom-Hop".into(),
+            "Keep-Alive: timeout=5".into(),
+            "TE: trailers".into(),
+            "Trailer: X-Foo".into(),
+            "Upgrade: websocket".into(),
+            "Proxy-Authorization: Basic x".into(),
+            "X-Custom-Hop: secret".into(),
+            "X-Keep: 1".into(),
+        ]
+        .into_iter()
+        .collect();
+        let names = hop_by_hop_names(&headers);
+        for expect in [
+            "connection",
+            "keep-alive",
+            "te",
+            "trailer",
+            "upgrade",
+            "proxy-authorization",
+            "x-custom-hop",
+        ] {
+            assert!(names.iter().any(|n| n == expect), "应剔除 {expect}: {names:?}");
+        }
+        assert!(!names.iter().any(|n| n == "host" || n == "x-keep"));
     }
 }

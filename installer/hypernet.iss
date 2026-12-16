@@ -1,6 +1,6 @@
 ; HyperNet Inno Setup 脚本（P3 产品化框架）
 ; 目标：Windows 10/11 x64。构建方式：
-;   iscc installer\hypernet.iss /DAppVersion=0.1.0-v4.80 /DSourceDir=<release目录>
+;   iscc installer\hypernet.iss /DAppVersion=0.1.0-v4.82 /DSourceDir=<release目录>
 ; 说明：本脚本为框架，安装前后的高权限动作（服务注册、DACL、Native Messaging、
 ;       tun2socks 哈希校验）统一交给 hypernet-core.exe --install 与 scripts/*.ps1，
 ;       安装程序本身不重复实现，避免两套逻辑漂移。

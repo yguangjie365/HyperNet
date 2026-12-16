@@ -50,7 +50,8 @@ pub fn handle(mut client: TcpStream, pool: Arc<EgressPool>) {
     }
 }
 
-fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {    negotiate(client)?;
+fn run(client: &mut TcpStream, pool: &Arc<EgressPool>, peer: &str) -> Result<()> {
+    negotiate(client)?;
 
     // ---- 请求头：VER CMD RSV ATYP ----
     let mut head = [0u8; 4];

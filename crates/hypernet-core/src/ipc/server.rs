@@ -1233,6 +1233,7 @@ fn dispatch(
             if state.downloads.cancel(&params.task_id) {
                 let result = proto::DownloadStatusResult {
                     task_id: params.task_id.clone(),
+                    started_at: 0,
                     state: proto::DownloadState::Canceled,
                     downloaded: 0,
                     total: None,
@@ -1431,6 +1432,7 @@ fn task_status_to_proto(
     };
     proto::DownloadStatusResult {
         task_id,
+        started_at: st.started_at,
         state: state_code,
         downloaded: st.downloaded,
         total: st.total,
@@ -1581,6 +1583,7 @@ mod tests {
         // v4.56 R-04：单条任务超帧预算时降级摘要，统计/归属字段必须保留。
         let mut st = proto::DownloadStatusResult {
             task_id: "dl-1".into(),
+            started_at: 0,
             state: proto::DownloadState::Running,
             downloaded: 1024,
             total: Some(4096),

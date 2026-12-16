@@ -68,6 +68,8 @@ export interface DownloadTask {
   doneBytes: number
   speed: number
   status: DownloadStatus
+  /** 任务开始时刻（Unix 秒，0=未知）。v4.82：给「最近」语义提供真实时间。 */
+  startedAt?: number
   savePath: string
   resumable: boolean
   /**

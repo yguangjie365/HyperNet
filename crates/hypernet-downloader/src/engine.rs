@@ -81,6 +81,9 @@ pub struct TaskStatus {
     pub avg_speed_bps: u64,
     /// 每出口 (ip, 累计字节, 峰值, 平均)。
     pub per_egress_perf: Vec<(String, u64, u64, u64)>,
+    /// 任务开始时刻（Unix 秒，0 = 未知）。v4.82（R4-10）：UI 需要「最近」
+    /// 的语义，不再拿 doneBytes 大小冒充时间。
+    pub started_at: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +318,11 @@ impl DownloadTask {
             })
             .collect();
 
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .saturating_sub(self.started.elapsed().as_secs());
         TaskStatus {
             task_id: self.id.clone(),
             state,
@@ -332,6 +340,7 @@ impl DownloadTask {
             peak_speed_bps,
             avg_speed_bps,
             per_egress_perf,
+            started_at,
         }
     }
 
@@ -851,14 +860,24 @@ fn run_download(
     let mut resume_progress: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     // P2-03：续传块携带的强校验器（If-Range）。弱 ETag `strong_etag()` 返回 None。
     let mut if_range: Option<String> = None;
-    if let ChunkPlan::Ranged { chunks, .. } = &plan {
+    if let ChunkPlan::Ranged {
+        chunks, chunk_size, ..
+    } = &plan
+    {
         if let Ok(bytes) = std::fs::read(&meta_path) {
             if let Ok(old) = serde_json::from_slice::<PartMetadata>(&bytes) {
                 if old.total_bytes == total && old.final_url == head.final_url {
                     // 先用客户端校验器比对筛出候选块；含弱 ETag 时 decide_resume
                     // 直接降级，resumable_chunks 返回空，天然满足"弱 ETag 不跨会话"。
+                    // v4.82（R4-06）：同时校验分块布局（chunk_size）一致，避免
+                    // 两次运行出口数变化但块数巧合相同时按旧索引错位跳块。
                     let candidates: std::collections::HashSet<usize> = old
-                        .resumable_chunks(&validator, head.supports_range, chunks.len())
+                        .resumable_chunks(
+                            &validator,
+                            head.supports_range,
+                            chunks.len(),
+                            *chunk_size,
+                        )
                         .into_iter()
                         .collect();
                     let strong = old.validator.strong_etag();
@@ -925,7 +944,9 @@ fn run_download(
     let total_connections = DEFAULT_CONCURRENCY * egress.len().max(1);
 
     let ranged_ok = match plan {
-        ChunkPlan::Ranged { chunks, .. } => {
+        ChunkPlan::Ranged {
+            chunks, chunk_size, ..
+        } => {
             let validator_changed = Arc::new(AtomicBool::new(false));
             // v4.79：连接复用路径已支持多出口。
             //
@@ -1034,7 +1055,14 @@ fn run_download(
                 }
             };
             // 无论成败都落盘进度：取消/超时后下次只重下未完成块。
-            write_progress_meta(&meta_path, &head.final_url, total, &validator, progress);
+            write_progress_meta(
+                &meta_path,
+                &head.final_url,
+                total,
+                chunk_size,
+                &validator,
+                progress,
+            );
             let mut ok = ranged?;
             if validator_changed.load(Ordering::Acquire) {
                 // P2-03：续传途中服务端校验器变更。探测阶段的 If-Range 已通过，
@@ -1063,7 +1091,14 @@ fn run_download(
                     None,
                     &Arc::new(AtomicBool::new(false)),
                 )?;
-                write_progress_meta(&meta_path, &head.final_url, total, &validator, progress);
+                write_progress_meta(
+                    &meta_path,
+                    &head.final_url,
+                    total,
+                    chunk_size,
+                    &validator,
+                    progress,
+                );
                 ok = retry;
             }
             if !ok {
@@ -1265,6 +1300,7 @@ fn write_progress_meta(
     path: &Path,
     final_url: &str,
     total: u64,
+    chunk_size: u64,
     validator: &Validator,
     progress: &Arc<std::sync::Mutex<BTreeMap<String, Vec<u64>>>>,
 ) {
@@ -1280,7 +1316,10 @@ fn write_progress_meta(
         version: 1,
         final_url: final_url.to_string(),
         total_bytes: total,
-        chunk_size: 1 << 20,
+        // v4.82（R4-06）：写**实际分块布局**，不是占位常量。旧实现硬编码
+        // 1 MiB，导致续传按错误块长判定完成（16 MiB 块只下了 2 MiB 也会被
+        // 当成已完成跳过），布局变化时还会静默错位。
+        chunk_size,
         validator: validator.clone(),
         completed,
         progress: pg,

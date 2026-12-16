@@ -129,6 +129,8 @@ export interface CoreStatusProbe {
     per_egress_perf?: { ip: string; bytes: number; peak_bps: number; avg_bps: number }[]
     chunks_total: number
     chunks_done: number
+    /** 任务开始时刻（Unix 秒）。旧 Core 无此字段。 */
+    started_at?: number
   }[]
   /** download.list 因 64 KiB 帧预算被裁剪/摘要化时为 true。 */
   downloads_truncated?: boolean
@@ -416,6 +418,7 @@ function realDownloadTask(
     doneBytes,
     speed,
     status: stateToStatus[t.state] ?? 'active',
+    startedAt: t.started_at ?? 0,
     savePath,
     // T-13：引擎虽支持跨会话续传，但当前 UI 没有对应的续传/暂停操作，
     // Core 也无 download.pause/resume RPC。如实显示 false，不承诺「可续传」。
@@ -867,8 +870,10 @@ class MockSource implements DataSource {
 
   clearCompletedDownloads(): void {
     // 乐观移除终态任务；Core 确认后完成，失败则由下次 core_probe 自然回填。
+    // v4.82（R4-09）：UI 状态只有 active/paused/complete/error 四态
+    //（Core 的 canceled 在 realDownloadTask 里映射为 error），'canceled' 是死分支。
     const done = (t: { kind: string; status?: string }): boolean =>
-      t.kind === 'download' && (t.status === 'complete' || t.status === 'error' || t.status === 'canceled')
+      t.kind === 'download' && (t.status === 'complete' || t.status === 'error')
     this.state.tasks = this.state.tasks.filter((t) => !done(t))
     for (const fn of this.listeners) fn(this.state)
     if (this.tauri) {

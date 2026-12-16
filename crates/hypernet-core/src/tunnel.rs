@@ -213,6 +213,10 @@ impl TunnelManager {
 
     /// start 的实际执行体。失败时必须先 cleanup（rollback + kill）再返回 Err。
     fn start_inner(&self, cfg: &TunnelConfig, my_gen: u64) -> Result<TunnelStatus> {
+        // v4.82（R4-01）：上次进程异常退出可能在系统路由表留下指向同名适配器
+        // 的 /1 路由（内存回滚表随进程消失）。启动前先按适配器名做孤儿清理，
+        // 否则即便本次启动成功，残留路由也会把一部分流量继续导进黑洞。
+        cleanup_orphan_tunnel_routes(&cfg.tun_name);
         // ---- 1. 内置代理（幂等：端口与出口集合相同则复用）----
         self.ensure_proxy(&cfg.if_indices, cfg.proxy_port, false)?;
         if self.cancelled() {
@@ -388,8 +392,15 @@ impl TunnelManager {
     }
 
     /// 启动失败统一清理：回滚已登记的网络资源 + 终止 tun2socks（审查 MJ-3/MJ-4）。
+    ///
+    /// v4.82（R4-01）：取消场景使用强制回滚——`stop()` 超时路径可能已先做过
+    /// 一轮清理并把幂等门置位，若这里仍走幂等版本，竞态中新登记的路由会漏删。
     fn cleanup_failed_start(&self) {
-        rollback_net(&self.inner);
+        if self.cancelled() {
+            rollback_net_forced(&self.inner);
+        } else {
+            rollback_net(&self.inner);
+        }
         let mut g = self.inner.child.lock().unwrap();
         if let Some(mut child) = g.take() {
             let _ = child.kill();
@@ -414,8 +425,15 @@ impl TunnelManager {
                 Phase::Starting => {
                     self.inner.stop_requested.store(true, Ordering::SeqCst);
                     if Instant::now() >= deadline {
+                        // v4.82（R4-01）：原来只 bail，把回滚责任留给可能已卡死的
+                        // 启动线程；进程退出后内存里的路由登记表一起消失，/1 路由
+                        // 会残留在磁盘上造成整机断网。这里改为先强制清理再报错。
+                        logging::error(
+                            "启动流程未在 5s 内响应取消，执行强制清理（R4-01）后返回",
+                        );
+                        self.force_cleanup();
                         bail!(
-                            "启动取消请求已发出，但启动流程未在 5s 内退出，请稍后重试"
+                            "启动流程未在 5s 内退出，已强制清理网络配置；请检查是否仍有残留"
                         );
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -456,6 +474,52 @@ impl TunnelManager {
         }
         logging::info("数据面已停止");
         Ok(self.status())
+    }
+
+    /// 强制 best-effort 清理（v4.82 R4-01）。
+    ///
+    /// 给两条"常规路径来不及回滚"的出口兜底：
+    /// 1. `stop()` 在 Starting 阶段等待 5s 超时——启动线程可能卡在某个阻塞
+    ///    调用里，它登记的 IP/路由只在本进程内存中，进程随后退出就无据可查；
+    /// 2. 进程/服务退出时 `stop()` 返回 Err——调用方必须再调一次本函数，
+    ///    不能只记一行日志就放行。
+    ///
+    /// 与 `rollback_net` 的区别：忽略幂等门，并在两次 drain 之间留出调度
+    /// 窗口，兜住启动线程在竞态中刚登记的路由。返回是否做了实际清理。
+    pub fn force_cleanup(&self) -> bool {
+        let mut did = false;
+        // 先杀 tun2socks：让卡在 wait_adapter / 子进程相关调用里的启动线程尽快退出。
+        if let Some(mut child) = self.inner.child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            did = true;
+            logging::warn("强制清理：已终止 tun2socks 子进程");
+        }
+        for round in 0..2 {
+            if rollback_net_forced(&self.inner) {
+                did = true;
+            }
+            if round == 0 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            if g.phase != Phase::Stopped {
+                did = true;
+            }
+            g.phase = Phase::Stopped;
+            g.if_index = None;
+            g.tun_ip = None;
+            g.luid = None;
+            g.tun2socks_pid = None;
+            g.nte_ctx = None;
+            g.routes.clear();
+        }
+        if did {
+            logging::error("已执行强制清理：请检查路由表与 HyperNet 适配器是否还有残留");
+        }
+        did
     }
 
     pub fn status(&self) -> TunnelStatus {
@@ -860,11 +924,21 @@ fn resolve_tun2socks(explicit: Option<&str>, allow_user_path: bool) -> Result<St
     if let Ok(p) = std::env::var("HYPERNET_TUN2SOCKS") {
         let path = std::path::Path::new(&p);
         if path.exists() && is_tun2socks_name(path) {
-            return Ok(p);
+            // v4.82（R4-02）：环境变量入口必须与显式路径同等待遇。服务模式
+            // 下若只校验「存在且叫 tun2socks.exe」，指向 %TEMP% 即可绕过
+            // 受信目录约束（设置服务环境变量已需管理员，属纵深防御缺口）。
+            if !allow_user_path && !is_trusted_tun2socks_dir(path) {
+                logging::warn(format!(
+                    "HYPERNET_TUN2SOCKS 指向非受信目录，服务模式拒绝: {p}（改用默认路径）"
+                ));
+            } else {
+                return Ok(p);
+            }
+        } else {
+            logging::warn(format!(
+                "HYPERNET_TUN2SOCKS 指向的文件不存在或不是 tun2socks.exe: {p}，改用默认路径"
+            ));
         }
-        logging::warn(format!(
-            "HYPERNET_TUN2SOCKS 指向的文件不存在或不是 tun2socks.exe: {p}，改用默认路径"
-        ));
     }
     // 安装包/构建产物同目录优先：服务模式下这是默认的受控位置
     if let Ok(exe) = std::env::current_exe() {
@@ -1152,13 +1226,72 @@ fn proxy_connect_check(
     }
 }
 
+/// 是否为 TUN 接管使用的两条 /1 分割路由（0.0.0.0/1 与 128.0.0.0/1）。
+/// 孤儿清理只碰这两条：绝不按范围误删用户的其它路由。
+fn is_tunnel_split_route(dest: Ipv4Addr, prefix: u8) -> bool {
+    prefix == 1
+        && (dest.is_unspecified() || dest == Ipv4Addr::new(128, 0, 0, 0))
+}
+
+/// 启动前清理上次异常退出遗留的 TUN 分割路由（v4.82 R4-01）。
+///
+/// 仅当同名适配器仍存在时执行；只删该适配器 LUID 上的 /1 路由。
+/// 任何失败都只记日志——清理是尽力而为，不能阻断正常启动。
+fn cleanup_orphan_tunnel_routes(tun_name: &str) {
+    let Ok(list) = hypernet_nics::enumerate_adapters() else {
+        return;
+    };
+    let Some(a) = list.iter().find(|a| a.name.eq_ignore_ascii_case(tun_name)) else {
+        return;
+    };
+    let Ok(luid) = route::if_index_to_luid(a.if_index) else {
+        return;
+    };
+    let Ok(routes) = route2::dump_routes() else {
+        return;
+    };
+    let stale: Vec<(Ipv4Addr, u8, Ipv4Addr)> = routes
+        .iter()
+        .filter(|r| r.interface_luid == luid && is_tunnel_split_route(r.destination, r.prefix_length))
+        .map(|r| (r.destination, r.prefix_length, r.next_hop))
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    logging::warn(format!(
+        "发现上次遗留的 TUN 路由 {} 条（适配器 {tun_name}），启动前清理",
+        stale.len()
+    ));
+    for (dest, prefix, hop) in stale {
+        match route2::delete_route(luid, dest, prefix, hop, route2::PROTO_NETMGMT) {
+            Ok(()) => logging::info(format!("已清理遗留路由 {dest}/{prefix}")),
+            Err(e) => logging::warn(format!("清理遗留路由 {dest}/{prefix} 失败: {e}")),
+        }
+    }
+}
+
 /// 回滚网络配置（幂等，重复调用安全）。
 fn rollback_net(inner: &Arc<Inner>) {
     if inner.net_rolled_back.swap(true, Ordering::SeqCst) {
         return;
     }
+    rollback_net_drain(inner);
+}
+
+/// 强制回滚（v4.82 R4-01）：忽略 `net_rolled_back` 幂等门，按当前内存登记
+/// 状态再清一遍。用于 stop() 在 Starting 阶段超时后的兜底——启动线程可能
+/// 在常规回滚之后才登记/添加新路由，普通幂等回滚会直接跳过。
+fn rollback_net_forced(inner: &Arc<Inner>) -> bool {
+    inner.net_rolled_back.store(true, Ordering::SeqCst);
+    rollback_net_drain(inner)
+}
+
+/// 真正执行撤销：撤销已登记的 IP 与路由，返回是否做了实际清理。
+fn rollback_net_drain(inner: &Arc<Inner>) -> bool {
+    let mut drained = false;
     let mut g = inner.state.lock().unwrap();
     if let Some(ctx) = g.nte_ctx.take() {
+        drained = true;
         if let Err(e) = route::remove_ipv4(ctx) {
             logging::warn(format!("撤销 IP 失败 (ctx={ctx}): {e}"));
         } else {
@@ -1167,6 +1300,7 @@ fn rollback_net(inner: &Arc<Inner>) {
     }
     let luid = g.luid;
     for (dest, prefix, hop) in g.routes.drain(..) {
+        drained = true;
         let luid = match luid {
             Some(v) => v,
             None => {
@@ -1181,6 +1315,7 @@ fn rollback_net(inner: &Arc<Inner>) {
         }
     }
     g.luid = None;
+    drained
 }
 
 /// 监控线程：每秒轮询子进程；每 3s 检查适配器/路由/代理健康。
@@ -1372,6 +1507,17 @@ fn thread_read_stderr(stderr: std::process::ChildStderr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphan_cleanup_only_matches_tunnel_split_routes() {
+        // v4.82（R4-01）：孤儿清理只允许命中 0.0.0.0/1 与 128.0.0.0/1。
+        assert!(is_tunnel_split_route(std::net::Ipv4Addr::UNSPECIFIED, 1));
+        assert!(is_tunnel_split_route(std::net::Ipv4Addr::new(128, 0, 0, 0), 1));
+        // 不能误伤默认路由 / 其它前缀 / 正常网段
+        assert!(!is_tunnel_split_route(std::net::Ipv4Addr::UNSPECIFIED, 0));
+        assert!(!is_tunnel_split_route(std::net::Ipv4Addr::new(128, 0, 0, 0), 2));
+        assert!(!is_tunnel_split_route(std::net::Ipv4Addr::new(192, 168, 1, 0), 24));
+    }
 
     #[test]
     fn tun2socks_path_must_be_named_tun2socks_exe() {

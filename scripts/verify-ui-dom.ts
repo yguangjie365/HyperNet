@@ -13,6 +13,21 @@ import { createDownloads } from '../crates/hypernet-app/ui/src/views/downloads'
 import { app } from '../crates/hypernet-app/ui/src/lib/app'
 import type { Snapshot, DownloadTask } from '../crates/hypernet-app/ui/src/lib/types'
 
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+
+// v4.82（R4-12）：所有回归入口统一先过构建产物新鲜度门（extension + ui）。
+// 用 cwd 定位脚本：本文件经 esbuild 打包到临时目录执行，import.meta.url 不可靠。
+const _fresh = spawnSync(
+  process.execPath,
+  [join(process.cwd(), 'scripts', 'check-build-freshness.mjs')],
+  { stdio: 'inherit' },
+)
+if (_fresh.status !== 0) {
+  console.error('[verify] 构建产物过期，已中止回归：先构建 extension 与 ui 再重跑。')
+  process.exit(1)
+}
+
 const El = (globalThis as any).El
 
 let pass = 0, fail = 0

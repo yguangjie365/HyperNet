@@ -18,31 +18,39 @@
  *   node scripts/check-build-freshness.mjs --warn          # 仅告警，exit 0
  */
 
-import { readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TOLERANCE_MS = 60_000;
 
-/** @type {{name:string, src:string, out:string, build:string}[]} */
+/** @type {{name:string, src:string, out:string, build:string, extra?:string[]}[]} */
 const TARGETS = [
   {
     name: "extension",
     src: join(ROOT, "extension", "src"),
     out: join(ROOT, "extension", "js"),
     build: "cd extension && npm run build（或 tsc）",
+    // 构建配置改动同样会让产物过期（v4.82 R4-12）
+    extra: [join(ROOT, "extension", "package.json"), join(ROOT, "extension", "tsconfig.json")],
   },
   {
     name: "ui",
     src: join(ROOT, "crates", "hypernet-app", "ui", "src"),
     out: join(ROOT, "crates", "hypernet-app", "ui", "dist"),
     build: "cd crates/hypernet-app/ui && npm run build",
+    // 根 html / vite 配置 / 依赖清单都会改变产物，旧输入集漏掉它们会假通过
+    extra: [
+      join(ROOT, "crates", "hypernet-app", "ui", "index.html"),
+      join(ROOT, "crates", "hypernet-app", "ui", "vite.config.ts"),
+      join(ROOT, "crates", "hypernet-app", "ui", "package.json"),
+    ],
   },
 ];
 
 const SKIP_DIRS = new Set(["node_modules", ".git", "target"]);
-const SRC_EXT = new Set([".ts", ".tsx", ".js", ".jsx", ".css", ".html"]);
+const SRC_EXT = new Set([".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".json"]);
 /** 产物侧只比对「由构建生成」的代码文件：字体/图片是原样拷贝，mtime 保留源文件
  *  时间，纳入比较会恒定误报（vite 不会重写 woff2）。 */
 const OUT_EXT = new Set([".js", ".mjs", ".css", ".html"]);
@@ -84,6 +92,10 @@ const problems = [];
 for (const target of TARGETS) {
   if (only.length > 0 && !only.includes(target.name)) continue;
   const srcFiles = walk(target.src, (n) => SRC_EXT.has(n.slice(n.lastIndexOf("."))));
+  // 根配置文件比 src 目录浅，单独补进输入集（不存在则忽略）。
+  for (const f of target.extra ?? []) {
+    if (existsSync(f)) srcFiles.push(f);
+  }
   const outFiles = walk(target.out, (n) => OUT_EXT.has(n.slice(n.lastIndexOf("."))));
   if (srcFiles.length === 0) continue; // 该模块不在本工作区，跳过
   if (outFiles.length === 0) {

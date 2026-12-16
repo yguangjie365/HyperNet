@@ -12,7 +12,7 @@ const IC_EMPTY_DOWNLOAD =
   '<path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/>'
 
 /** 终态：总览不展示，历史回看只在下载页任务条里。 */
-const TERMINAL_STATUS = new Set(['complete', 'error', 'canceled'])
+const TERMINAL_STATUS = new Set(['complete', 'error'])
 
 /** 任务条状态文案（与详情页头部口径一致，避免两处措辞不同）。 */
 const STATUS_LABEL: Record<string, string> = {
@@ -20,7 +20,6 @@ const STATUS_LABEL: Record<string, string> = {
   paused: '已暂停',
   complete: '已完成',
   error: '失败',
-  canceled: '已取消',
 }
 
 function emptyState(): HTMLElement {

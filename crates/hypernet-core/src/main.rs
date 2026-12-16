@@ -200,7 +200,12 @@ fn run_console() -> i32 {
     }
     // CR-2：控制台退出同样必须停数据面（同 service.rs 注释）
     if let Err(e) = state.tunnel.stop() {
-        logging::info(format!("收尾停数据面: {e:#}"));
+        // v4.82（R4-01）：stop() 失败不能只记日志就放行——退出后内存回滚表
+        // 消失，残留 /1 路由会让整机断网。这里补一次强制清理并留下醒目告警。
+        logging::error(format!("收尾停数据面失败: {e:#}；执行强制清理"));
+        if state.tunnel.force_cleanup() {
+            logging::error("强制清理已执行：请检查路由表与 HyperNet 适配器残留");
+        }
     }
     ipc::server::poke(proto::CORE_PIPE_PATH);
     let _ = ipc_thread.join();

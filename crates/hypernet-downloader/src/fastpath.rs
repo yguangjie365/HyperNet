@@ -309,7 +309,17 @@ fn build_client(
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(pool_cap.max(8))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        // v4.82（R4-04）：重定向逐跳过 URL 策略。旧实现交给 reqwest 自动跟随
+        // 最多 5 跳，中间跳的 Location 从不经 check_url，可被 302 到环回/内网。
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("重定向次数超过上限");
+            }
+            match crate::policy::check_url(attempt.url().as_str()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(format!("重定向目标被安全策略拒绝: {reason}")),
+            }
+        }))
         .user_agent(ua)
         .default_headers(headers.clone())
         // 下载引擎是独立直连通道，必须忽略 HTTP_PROXY / 系统代理。
@@ -820,7 +830,11 @@ pub fn run_ranged_pooled(
                             break;
                         }
                         ChunkFailure::Fatal(reason) => {
+                            // v4.82（R4-03）：Fatal 名为全局终止，旧实现只让当前
+                            // worker break，其余 worker 会继续取块/请求/写盘。
+                            // 置共享 fatal，主循环 100ms 内唤醒并关闭所有闸门。
                             set_first_err(&first_err, reason.clone());
+                            fatal.store(true, Ordering::Release);
                             break;
                         }
                         ChunkFailure::Throttled(status) => {

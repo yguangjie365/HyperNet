@@ -173,7 +173,7 @@ export function createOverview(): View {
   // 总览只列**进行中**的任务。已完成/失败/取消的任务属于历史结果，
   // 全部收在「下载接管」页（顶部任务条可切换回看），避免总览被终态任务
   // 长期占位（用户批注：总览的「活跃任务」里出现了已下载完成的任务）。
-  const TERMINAL_STATUS = new Set(['complete', 'error', 'canceled'])
+  const TERMINAL_STATUS = new Set(['complete', 'error'])
 
   // 审查项 12：预建 3 张链路卡（a/b/c），update 时按真实链路数显示，
   // 第三条链路不再在总览不可见。

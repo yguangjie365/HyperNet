@@ -248,6 +248,9 @@ pub fn enable(port: u16) -> Result<(), String> {
             "ProxyServer",
             &format!("http=127.0.0.1:{port};https=127.0.0.1:{port}"),
         )
+        // v4.82（R4-08）：旧备份分支漏写 ProxyOverride，历史版本或崩溃残留
+        // 会让 bypass 列表缺失/过期（本机流量被送进代理）。与首次启用对齐。
+        .and_then(|_| set_sz(h, "ProxyOverride", BYPASS))
         .and_then(|_| set_dword(h, "ProxyEnable", 1));
         unsafe {
             RegCloseKey(h);
@@ -317,12 +320,11 @@ pub fn disable() -> Result<(), String> {
     let config_port = hypernet_config::EngineConfig::load().proxy_port;
     if let Ok(st) = status() {
         let actual_port = backup.as_ref().and_then(|b| b.port).unwrap_or(config_port);
+        // v4.82（R4-08）：旧版备份没记端口，但不能因此把「任何指向
+        // 127.0.0.1:任意端口」的代理都认成自己（会误关其他工具的本地代理）。
+        // 退而只认与配置端口一致者。
         let legacy_backup = backup.as_ref().map(|b| b.port.is_none()).unwrap_or(false)
-            && st
-                .server
-                .as_deref()
-                .map(|s| s.contains("127.0.0.1:"))
-                .unwrap_or(false);
+            && server_uses_port(st.server.as_deref(), config_port);
         let ours = server_uses_port(st.server.as_deref(), actual_port) || legacy_backup;
         if !st.enabled || !ours {
             eprintln!(

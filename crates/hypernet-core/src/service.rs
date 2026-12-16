@@ -101,7 +101,12 @@ fn run_service() -> Result<()> {
     // 但上游 SOCKS5 不可达——整机断网且无法自愈。
     // "未在运行"属正常（服务停止前用户已手动停掉），忽略即可。
     if let Err(e) = state.tunnel.stop() {
-        logging::info(format!("收尾停数据面: {e:#}"));
+        // v4.82（R4-01）：stop() 失败不能只记日志就放行——退出后内存回滚表
+        // 消失，残留 /1 路由会让整机断网。这里补一次强制清理并留下醒目告警。
+        logging::error(format!("收尾停数据面失败: {e:#}；执行强制清理"));
+        if state.tunnel.force_cleanup() {
+            logging::error("强制清理已执行：请检查路由表与 HyperNet 适配器残留");
+        }
     }
 
     // 再 poke 一次，确保 accept 循环被唤醒（可能有竞态）

@@ -525,6 +525,9 @@ pub enum DownloadState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadStatusResult {
     pub task_id: String,
+    /// 任务开始时刻（Unix 秒，0 = 未知）。UI「最近任务」排序用。
+    #[serde(default)]
+    pub started_at: u64,
     pub state: DownloadState,
     pub downloaded: u64,
     #[serde(default)]

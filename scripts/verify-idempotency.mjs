@@ -7,6 +7,18 @@
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 
+import { spawnSync as _freshSync } from "node:child_process";
+import { join as _freshJoin } from "node:path";
+const _freshRes = _freshSync(
+  process.execPath,
+  [_freshJoin(process.cwd(), "scripts", "check-build-freshness.mjs")],
+  { stdio: "inherit" },
+);
+if (_freshRes.status !== 0) {
+  console.error("[verify] 构建产物过期，已中止回归：先构建 extension 与 ui 再重跑。");
+  process.exit(1);
+}
+
 const ROOT = new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 const SEND = `${ROOT}target/debug/examples/send.exe`;
 const URL_TARGET = "https://www.python.org/robots.txt";

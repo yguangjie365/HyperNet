@@ -157,11 +157,19 @@ impl PartMetadata {
         current: &Validator,
         supports_range: bool,
         chunk_count: usize,
+        chunk_size: u64,
     ) -> Vec<usize> {
         if decide_resume(&self.validator, current, supports_range) != IntegrityDecision::Accept {
             return Vec::new();
         }
         if self.final_url.is_empty() || chunk_count == 0 || self.total_bytes == 0 {
+            return Vec::new();
+        }
+        // v4.82（R4-06）：布局必须完全一致。只比块数不够——500 MiB 文件在
+        // 1 出口(16 MiB×32) 与 2 出口(15.625 MiB×32) 下块数相同但切片错位。
+        // 旧 meta（硬编码 chunk_size=1 MiB）大多会在这里被拒绝，整盘重下，
+        // 这是安全侧优先的正确取舍。
+        if self.chunk_size == 0 || self.chunk_size != chunk_size {
             return Vec::new();
         }
         let mut sums = vec![0u64; chunk_count];
@@ -326,13 +334,47 @@ mod tests {
             progress,
             complete: false,
         };
-        assert_eq!(meta.resumable_chunks(&v, true, 3), vec![0, 2]);
+        assert_eq!(meta.resumable_chunks(&v, true, 3, 10), vec![0, 2]);
         // 校验器变更：全部作废。
         let changed = Validator::new(Some("\"v2\"".into()), None);
-        assert!(meta.resumable_chunks(&changed, true, 3).is_empty());
+        assert!(meta.resumable_chunks(&changed, true, 3, 10).is_empty());
         // 列长度不符：防御性作废。
         let mut bad = meta.clone();
         bad.progress.insert("10.0.0.5".into(), vec![4u64]);
-        assert!(bad.resumable_chunks(&v, true, 3).is_empty());
+        assert!(bad.resumable_chunks(&v, true, 3, 10).is_empty());
+    }
+    #[test]
+    fn resumable_chunks_rejects_layout_mismatch() {
+        let v = Validator::new(Some("\"v1\"".into()), None);
+        let mut progress = BTreeMap::new();
+        // 16 MiB 块只下了 2 MiB：旧实现用 meta 硬编码 1 MiB 算块长，
+        // 会误判为「已完成」而跳过，留下 14 MiB 零洞。
+        progress.insert("ip".to_string(), vec![2u64 * 1024 * 1024, 0]);
+        let meta = PartMetadata {
+            version: 1,
+            final_url: "https://x/f".into(),
+            total_bytes: 32 * 1024 * 1024,
+            chunk_size: 16 * 1024 * 1024,
+            validator: v.clone(),
+            completed: vec![],
+            progress: progress.clone(),
+            complete: false,
+        };
+        assert!(
+            meta.resumable_chunks(&v, true, 2, 16 * 1024 * 1024).is_empty(),
+            "部分下载的块不得因旧式 1 MiB 块长被误判为完成"
+        );
+        // 块数与总长相同但块长不同（出口数变化）→ 布局不一致，拒绝续传。
+        assert!(
+            meta.resumable_chunks(&v, true, 2, 8 * 1024 * 1024).is_empty(),
+            "布局不一致必须整盘重下，不能按旧索引跳块"
+        );
+        // 满块则允许跳过。
+        progress.insert("ip".to_string(), vec![16u64 * 1024 * 1024, 0]);
+        let full = PartMetadata { progress, ..meta };
+        assert_eq!(
+            full.resumable_chunks(&v, true, 2, 16 * 1024 * 1024),
+            vec![0]
+        );
     }
 }

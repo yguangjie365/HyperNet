@@ -178,23 +178,41 @@ async function probeByCore(url, referrer, ctx) {
         return null;
     }
 }
+/** Native Host 单次往返上限（v4.82 R4-16）：Core 挂起时不至于永不 settle。 */
+const BRIDGE_TIMEOUT_MS = 30_000;
 /** 每次 Native Host 连接都是短生命周期：发一条消息即断开。 */
 function sendToBridge(message) {
     return new Promise((resolve, reject) => {
         const port = chrome.runtime.connectNative(NATIVE_HOST);
         let settled = false;
+        const timer = setTimeout(() => {
+            if (settled)
+                return;
+            settled = true;
+            try {
+                port.disconnect();
+            }
+            catch {
+                /* 已断开 */
+            }
+            reject(new Error(`bridge 响应超时（${BRIDGE_TIMEOUT_MS / 1000}s）`));
+        }, BRIDGE_TIMEOUT_MS);
+        const done = (fn) => {
+            clearTimeout(timer);
+            fn();
+        };
         port.onMessage.addListener((reply) => {
             if (settled)
                 return;
             settled = true;
+            done(() => resolve(reply));
             port.disconnect();
-            resolve(reply);
         });
         port.onDisconnect.addListener(() => {
             if (settled)
                 return;
             settled = true;
-            reject(new Error(chrome.runtime.lastError?.message ?? "native host disconnected"));
+            done(() => reject(new Error(chrome.runtime.lastError?.message ?? "native host disconnected")));
         });
         port.postMessage(message);
     });
@@ -530,9 +548,22 @@ function toPending(item) {
 // Chromium：挂起另存为对话框，直到 Core 探测+阈值判定完成。
 safeListen(chrome.downloads.onDeterminingFilename, (item, suggest) => {
     void diag("CREATED", `id=${item.id} url=${item.finalUrl || item.url} total=${item.totalBytes ?? "unknown"}`);
-    void capture(item).then((taken) => {
+    // v4.82（R4-07）：原实现只有 .then 没有 .catch。capture 内部一旦抛出
+    // （storage.get 拒绝、消息端口异常等），Promise reject 无人处理且
+    // suggest() 永不执行，浏览器下载项停在 determining 状态。
+    void capture(item)
+        .then((taken) => {
         if (!taken)
             suggest();
+    })
+        .catch((err) => {
+        void diag("CAPTURE", `capture 异常，回退浏览器下载: ${String(err)}`);
+        try {
+            suggest();
+        }
+        catch {
+            /* suggest 已失效（页面/项已消失） */
+        }
     });
     return true;
 }, "downloads.onDeterminingFilename");
@@ -542,7 +573,9 @@ safeListen(chrome.downloads.onCreated, (item) => {
         return;
     void diag("CREATED", `id=${item.id} url=${item.url} total=${item.totalBytes ?? "unknown"}`);
     pending.set(item.id, toPending(item));
-    void capture(item);
+    void capture(item).catch((err) => {
+        void diag("CAPTURE", `onCreated capture 异常，放行浏览器下载: ${String(err)}`);
+    });
 }, "downloads.onCreated");
 safeListen(chrome.downloads.onChanged, (delta) => {
     const current = delta.totalBytes?.current;

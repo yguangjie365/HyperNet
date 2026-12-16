@@ -32,7 +32,15 @@ export const Msg = {
  */
 export const DEFAULT_THRESHOLD_BYTES = 100 * 1024 * 1024;
 export async function loadSettings() {
-    const values = await chrome.storage.local.get(["enabled", "thresholdBytes"]);
+    // v4.82（R4-07）：storage.get 可 reject（扩展更新、配额/权限异常）。
+    // 旧实现直接抛出，导致 capture 拒绝且无回退；设置读取失败不应阻断下载。
+    let values = {};
+    try {
+        values = (await chrome.storage.local.get(["enabled", "thresholdBytes"])) ?? {};
+    }
+    catch {
+        values = {};
+    }
     const rawEnabled = values["enabled"];
     const rawThreshold = values["thresholdBytes"];
     return {

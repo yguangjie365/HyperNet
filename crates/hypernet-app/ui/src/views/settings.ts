@@ -623,10 +623,16 @@ export function createSettings(): View {
     setTunnelErrorNote(tunnelError || t?.error || '')
     // 流量入口区的 TUN 开关与数据面真实状态同步
     entryTunnelSw.classList.toggle('on', tRunning)
-    // 保存位置：从最近一次接管任务的真实落盘路径回填
+    // 保存位置：从最近一次接管任务的真实落盘路径回填。
+    // v4.82（R4-10）：旧实现按 doneBytes 大小排序，把「下载量最大的」当成
+    // 「最近的」；改为按 startedAt 时间倒序，无时间字段时退化为 doneBytes。
     const latestDl = [...s.tasks]
       .filter((t) => t.kind === 'download' && !!t.savePath && t.savePath !== 'HyperNet 接管下载')
-      .sort((a, b) => (a.kind === 'download' && b.kind === 'download' ? b.doneBytes - a.doneBytes : 0))[0]
+      .sort((a, b) => {
+        if (a.kind !== 'download' || b.kind !== 'download') return 0
+        const dt = (b.startedAt ?? 0) - (a.startedAt ?? 0)
+        return dt !== 0 ? dt : b.doneBytes - a.doneBytes
+      })[0]
     if (latestDl && latestDl.kind === 'download') {
       // datasource 已把 Core 的最终文件路径收敛为目录，这里直接展示，不再二次截断。
       latestSaveDir = latestDl.savePath

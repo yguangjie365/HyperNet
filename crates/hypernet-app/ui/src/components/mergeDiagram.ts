@@ -34,7 +34,10 @@ export function createMergeDiagram(): MergeDiagram {
   function render(links: Link[]): void {
     while (svg.firstChild) svg.removeChild(svg.firstChild)
 
-    const active = links.filter((l) => l.enabled && l.up).slice(0, 2)
+    // v4.82（R4-11）：旧实现只画前两条。三链路时按三行分布；超过三条
+    // 画前三条并在图底注明「其余 N 条已聚合」，不再静默丢弃。
+    const activeAll = links.filter((l) => l.enabled && l.up)
+    const active = activeAll.slice(0, 3)
 
     if (active.length === 0) {
       svg.appendChild(
@@ -54,8 +57,8 @@ export function createMergeDiagram(): MergeDiagram {
       return
     }
 
-    // 单链路时居中，双链路时上下分布
-    const ys = active.length === 1 ? [58] : [26, 90]
+    // 单链路居中、双链路上下、三链路三行
+    const ys = active.length === 1 ? [58] : active.length === 2 ? [26, 90] : [14, 52, 90]
     const nodeY = 58
     const nodeX = 180
 
@@ -107,9 +110,11 @@ export function createMergeDiagram(): MergeDiagram {
       )
 
       const ctrlY = y + (nodeY - y) * 0.55
+      const up = y < nodeY
+      const flat = y === nodeY
       svg.appendChild(
         el('path', {
-          d: `M96 ${y + (i === 0 ? 4 : -4)} C140 ${ctrlY} 150 ${nodeY} ${nodeX - 6} ${nodeY + (i === 0 ? -2 : 2)}`,
+          d: `M96 ${y + (flat ? 0 : up ? 4 : -4)} C140 ${ctrlY} 150 ${nodeY} ${nodeX - 6} ${nodeY + (flat ? 0 : up ? -2 : 2)}`,
           fill: 'none',
           stroke: colorOf(l.id),
           'stroke-width': 1.6,
@@ -155,6 +160,22 @@ export function createMergeDiagram(): MergeDiagram {
       }),
     )
 
+    if (activeAll.length > active.length) {
+      svg.appendChild(
+        el(
+          'text',
+          {
+            x: 19,
+            y: 112,
+            'font-family': 'Roboto Mono, monospace',
+            'font-size': 8,
+            'letter-spacing': 0.6,
+            fill: 'var(--text-tertiary)',
+          },
+          `+${activeAll.length - active.length} 条链路已聚合`,
+        ),
+      )
+    }
   }
 
   return { el: svg, update: render }

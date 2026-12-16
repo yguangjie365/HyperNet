@@ -19,10 +19,7 @@ import { fileURLToPath } from "node:url";
 // 改了 TS 却没编译时回归会拿旧 bundle 跑出"假通过"。
 const freshness = spawnSync(
   process.execPath,
-  [
-    fileURLToPath(new URL("./check-build-freshness.mjs", import.meta.url)),
-    "extension",
-  ],
+  [fileURLToPath(new URL("./check-build-freshness.mjs", import.meta.url))],
   { stdio: "inherit" },
 );
 if (freshness.status !== 0) {

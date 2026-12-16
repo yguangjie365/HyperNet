@@ -435,6 +435,7 @@ fn probe_head_once(
 ) -> Result<HeadInfo, HttpError> {
     let mut cmd = Command::new(exe);
     cmd.args(["-I", "-L"]);
+    add_safe_redirect_args(&mut cmd);
     // 强制直连：忽略 HTTP_PROXY/HTTPS_PROXY 环境变量（交接踩坑 P0-3），
     // 下载接管是独立通道，不能走系统代理。
     let _jar = base_args(&mut cmd, ctx);
@@ -556,6 +557,7 @@ fn probe_range_with(
     let mut cmd = Command::new(exe);
     // 不加 --fail：403 的响应头仍要读出来供诊断。
     cmd.args(["-L", "-r", "0-1023"]);
+    add_safe_redirect_args(&mut cmd);
     let _jar = base_args(&mut cmd, ctx);
     if let Some(validator) = if_range {
         cmd.args(["-H", &format!("If-Range: {validator}")]);
@@ -636,6 +638,7 @@ pub fn egress_probe(
     let mut cmd = Command::new(exe);
     // -I：HEAD，不下载正文；-L：跟随重定向（与真实下载一致）。
     cmd.args(["-I", "-L"]);
+    add_safe_redirect_args(&mut cmd);
     let _jar = base_args(&mut cmd, ctx);
     cmd.args(["--interface", interface_ip]);
     cmd.args(["--connect-timeout", "2", "--max-time", "3"]);
@@ -835,6 +838,7 @@ pub fn download_chunk_ctx(
     let header_path = temp_probe_paths().0;
     let mut cmd = Command::new(exe);
     cmd.args(["--fail", "-L"]);
+    add_safe_redirect_args(&mut cmd);
     let _jar = base_args(&mut cmd, ctx);
     if let Some(validator) = if_range {
         cmd.args(["-H", &format!("If-Range: {validator}")]);
@@ -916,6 +920,7 @@ pub fn download_whole_ctx(
     let attempt = |ip: Option<&str>| -> Result<(), HttpError> {
         let mut cmd = Command::new(exe);
         cmd.arg("--fail").arg("-L");
+        add_safe_redirect_args(&mut cmd);
         let _jar = base_args(&mut cmd, ctx);
         cmd.arg("--max-time").arg("3600");
         if let Some(ip) = ip {
@@ -946,8 +951,23 @@ pub fn download_whole_ctx(
     attempt(interface_ip)
 }
 
-/// 定位 curl：优先 PATH，其次 System32。
+/// v4.82（R4-04）：curl 自动跟随重定向（`-L`）时，只限制协议为 http/https、
+/// 跳数 ≤5；逐跳 URL 策略检查在 curl 内无法插入，属于已知残余（N-07）。
+/// fastpath（主路径）已改为逐跳 `check_url`。
+fn add_safe_redirect_args(cmd: &mut Command) {
+    cmd.args(["--proto-redir", "=http,https", "--max-redirs", "5"]);
+}
+
+/// 定位 curl：优先 **System32 绝对路径**，PATH 仅作最后回退（v4.82 R4-18）。
+///
+/// 旧实现先扫 PATH：控制台模式继承用户 PATH 时，用户可放同名 `curl.exe`
+/// 劫持下载管道（同权限级，非提权，但属于不必要的攻击面）。
 pub fn find_curl() -> Option<String> {
+    let system32 = std::env::var("WINDIR").unwrap_or_else(|_| "C:////Windows".to_string());
+    let candidate = Path::new(&system32).join("System32").join("curl.exe");
+    if candidate.exists() {
+        return Some(candidate.to_string_lossy().to_string());
+    }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join("curl.exe");
@@ -955,11 +975,6 @@ pub fn find_curl() -> Option<String> {
                 return Some(candidate.to_string_lossy().to_string());
             }
         }
-    }
-    let system32 = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let candidate = Path::new(&system32).join("System32").join("curl.exe");
-    if candidate.exists() {
-        return Some(candidate.to_string_lossy().to_string());
     }
     None
 }
